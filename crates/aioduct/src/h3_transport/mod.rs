@@ -22,6 +22,8 @@ use crate::body::{BoxBodyLocal, BoxBodySend};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::client::DispatchDeadline;
 #[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::clock::{LazyMonoClock, MonoClock};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::core::time::MonoTime;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::endpoint_discovery::membership::canonical_address;
@@ -120,6 +122,7 @@ mod transport_impl {
         pub(super) admission: admission::Admission,
         pub(super) control_sync: control_sync::ControlSync,
         pub(super) lifecycle: lifecycle::LifecycleHandle<B>,
+        pub(super) clock: MonoClock,
         #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         pub(super) active_streams: Arc<std::sync::atomic::AtomicUsize>,
         #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
@@ -137,11 +140,13 @@ mod transport_impl {
             #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
             let peer_settings_ready = send_request.peer_settings_ready();
             let control_sync = send_request.control_sync();
+            let clock = send_request.clock();
             Self {
                 send_request: lifecycle.core.requests.sender(send_request),
                 admission,
                 control_sync,
                 lifecycle,
+                clock,
                 #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active_streams,
                 #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
@@ -170,6 +175,7 @@ mod transport_impl {
                 admission: self.admission.clone(),
                 control_sync: self.control_sync.clone(),
                 lifecycle: self.lifecycle.clone(),
+                clock: self.clock,
                 #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active_streams: Arc::clone(&self.active_streams),
                 #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
@@ -325,12 +331,14 @@ mod transport_impl {
     {
         let handshake = lifecycle::HandshakeGuard::new(quic_conn);
         async move {
-            let prepared = prepare_h3_with_group::<R, SendMode>(
+            let clock = MonoClock::for_runtime::<R>();
+            let prepared = prepare_h3_with_group::<SendMode>(
                 handshake,
                 observation,
                 TaskGroup::default(),
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-                MonoTime::ZERO,
+                clock,
+                clock.now(),
             )
             .await?;
             match prepared.activate()? {
@@ -348,12 +356,14 @@ mod transport_impl {
     {
         let handshake = lifecycle::HandshakeGuard::new(quic_conn);
         async move {
-            let prepared = prepare_h3_with_group::<R, LocalMode>(
+            let clock = MonoClock::for_runtime::<R>();
+            let prepared = prepare_h3_with_group::<LocalMode>(
                 handshake,
                 observation,
                 TaskGroup::default(),
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-                MonoTime::ZERO,
+                clock,
+                clock.now(),
             )
             .await?;
             match prepared.activate()? {
@@ -395,11 +405,12 @@ mod transport_impl {
         }
     }
 
-    pub(super) async fn prepare_h3_with_group<R: RuntimeCompletion, M: H3TransportMode>(
+    pub(super) async fn prepare_h3_with_group<M: H3TransportMode>(
         handshake: lifecycle::HandshakeGuard<M::QuicConn>,
         observation: Option<ConnectionObservationOwner>,
         tasks: TaskGroup,
         max_field_section_size: u64,
+        clock: MonoClock,
         created_at: MonoTime,
     ) -> Result<PreparedH3Connection<M>, AioductError> {
         let driver_connection = handshake.connection.clone();
@@ -407,7 +418,7 @@ mod transport_impl {
         let lifecycle = lifecycle::LifecycleHandle::<M::BoxBody>::new(quic.driver().clone(), tasks);
         let result = lifecycle::until_driver_ends(
             &lifecycle.core.driver,
-            connection::H3ClientDriver::new(quic, max_field_section_size, R::now),
+            connection::H3ClientDriver::new(quic, max_field_section_size, clock),
         )
         .await;
         let (driver, send_request) = result
@@ -545,10 +556,18 @@ mod transport_impl {
             local: Option<IpAddr>,
             finite: bool,
         ) -> Result<Self, AioductError> {
-            Self::new_with::<R>(tls, UdpBindOptions::from_local(local), finite, None, None)
+            Self::new_with::<R>(
+                LazyMonoClock::for_runtime::<R>(),
+                tls,
+                UdpBindOptions::from_local(local),
+                finite,
+                None,
+                None,
+            )
         }
 
         pub(crate) fn new_with<R: RuntimePoll>(
+            clock: LazyMonoClock,
             tls: Arc<rustls::ClientConfig>,
             mut bind: UdpBindOptions<'_>,
             finite: bool,
@@ -564,7 +583,7 @@ mod transport_impl {
             let client = quic_client_config_with(tls, h3_config)?;
             bind.local = bind.local.map(|ip| ip.to_canonical());
             let runtime: Arc<dyn crate::quic::QuicRuntime> =
-                Arc::new(crate::quic::RuntimePollQuic::<R>::new());
+                Arc::new(crate::quic::RuntimePollQuic::<R>::with_clock(clock));
             if finite {
                 Ok(Self::Exclusive(ExclusiveConfig {
                     runtime,
@@ -625,10 +644,18 @@ mod transport_impl {
             local: Option<IpAddr>,
             finite: bool,
         ) -> Result<Self, AioductError> {
-            Self::new_with::<R>(tls, UdpBindOptions::from_local(local), finite, None, None)
+            Self::new_with::<R>(
+                LazyMonoClock::for_runtime::<R>(),
+                tls,
+                UdpBindOptions::from_local(local),
+                finite,
+                None,
+                None,
+            )
         }
 
         pub(crate) fn new_with<R: RuntimeLocal>(
+            clock: LazyMonoClock,
             tls: Arc<rustls::ClientConfig>,
             mut bind: UdpBindOptions<'_>,
             finite: bool,
@@ -644,7 +671,7 @@ mod transport_impl {
             let client = quic_client_config_with(tls, h3_config)?;
             bind.local = bind.local.map(|ip| ip.to_canonical());
             let runtime: Rc<dyn crate::quic::LocalQuicRuntime> =
-                Rc::new(crate::quic::RuntimeLocalQuic::<R>::new());
+                Rc::new(crate::quic::RuntimeLocalQuic::<R>::with_clock(clock));
             if finite {
                 Ok(Self::Exclusive(LocalExclusiveConfig {
                     runtime,
@@ -1159,13 +1186,15 @@ mod transport_impl {
         // As for TCP handshakes, let the membership race borrow the pinned
         // setup future instead of moving its full state through each wrapper.
         let id = candidate.physical_id();
+        let clock = dials.clock_for_runtime::<R>();
         let result = {
-            let setup = pin!(prepare_h3_with_group::<R, M>(
+            let setup = pin!(prepare_h3_with_group::<M>(
                 handshake,
                 observation,
                 candidate.group(),
                 max_field_section_size,
-                dials.now(),
+                clock,
+                clock.now(),
             ));
             let mut setup = pin!(dials.while_current::<R, _>(id, deadline, setup));
             poll_fn(|cx| {
@@ -1467,15 +1496,32 @@ mod transport_impl {
                 tokio::runtime::Handle::try_current().is_ok(),
                 "test must run inside an active Tokio runtime context"
             );
-            // Advance paused Tokio clock ahead of wall clock so `TokioRuntime::now()`
+            let smol_rt: Arc<dyn crate::quic::QuicRuntime> =
+                Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::SmolRuntime>::new());
+            let smol_t0 = smol_rt.now();
+            let tokio_clock_t0 = tokio::time::Instant::now();
+            #[cfg(feature = "tokio")]
+            let tokio_rt: Arc<dyn crate::quic::QuicRuntime> =
+                Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::TokioRuntime>::new());
+            #[cfg(feature = "tokio")]
+            let tokio_t0 = tokio_rt.now();
+
+            // Advance paused Tokio clock ahead of wall clock so paused Tokio time
             // diverges measurably from `SmolRuntime::now()`.
             tokio::time::advance(std::time::Duration::from_secs(30)).await;
-            let tokio_now = tokio::time::Instant::now().into_std();
-
-            let runtime: Arc<dyn crate::quic::QuicRuntime> =
-                Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::SmolRuntime>::new());
             assert!(
-                runtime.now() < tokio_now,
+                tokio_clock_t0.elapsed() >= std::time::Duration::from_secs(30),
+                "paused Tokio clock must have advanced"
+            );
+            #[cfg(feature = "tokio")]
+            assert!(
+                tokio_rt.now().saturating_duration_since(tokio_t0)
+                    >= std::time::Duration::from_secs(30),
+                "TokioRuntime's QuicRuntime must track paused Tokio time"
+            );
+            assert!(
+                smol_rt.now().saturating_duration_since(smol_t0)
+                    < std::time::Duration::from_secs(5),
                 "SmolRuntime's QuicRuntime must not inherit ambient paused Tokio time"
             );
 
@@ -1510,7 +1556,7 @@ mod transport_impl {
                 let t0 = runtime.now();
                 rt.advance(std::time::Duration::from_secs(5));
                 assert_eq!(
-                    runtime.now().duration_since(t0),
+                    runtime.now().saturating_duration_since(t0),
                     std::time::Duration::from_secs(5)
                 );
             });
@@ -1577,12 +1623,14 @@ mod transport_impl {
                 });
                 let observation = ConnectionObservationOwner::new(&observer);
                 let tasks = TaskGroup::default();
-                let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime, SendMode>(
+                let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
+                let prepared = prepare_h3_with_group::<SendMode>(
                     lifecycle::HandshakeGuard::new(client_conn),
                     observation,
                     tasks.clone(),
                     crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-                    MonoTime::ZERO,
+                    clock,
+                    clock.now(),
                 )
                 .await
                 .unwrap();
@@ -1667,11 +1715,13 @@ mod transport_impl {
                 tokio::join!(super::super::finish_connect(connecting), async {
                     endpoint.accept().await.unwrap().await.unwrap()
                 });
-            let mut prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime, SendMode>(
+            let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
+            let mut prepared = prepare_h3_with_group::<SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn.unwrap()),
                 None,
                 group,
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                clock,
                 pool.now(),
             )
             .await
@@ -1714,12 +1764,14 @@ mod transport_impl {
             let client_probe = client_conn.clone();
 
             let group = TaskGroup::default();
-            let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime, SendMode>(
+            let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
+            let prepared = prepare_h3_with_group::<SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn),
                 None,
                 group.clone(),
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-                MonoTime::ZERO,
+                clock,
+                clock.now(),
             )
             .await
             .unwrap();
@@ -1799,12 +1851,14 @@ mod transport_impl {
                     endpoint.accept().await.unwrap().await.unwrap()
                 });
             let group = TaskGroup::default();
-            let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime, SendMode>(
+            let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
+            let prepared = prepare_h3_with_group::<SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn.unwrap()),
                 None,
                 group.clone(),
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-                MonoTime::ZERO,
+                clock,
+                clock.now(),
             )
             .await
             .unwrap();
@@ -1856,12 +1910,14 @@ mod transport_impl {
             let quic_driver = client_conn.driver().clone();
 
             let group = TaskGroup::default();
-            let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime, SendMode>(
+            let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
+            let prepared = prepare_h3_with_group::<SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn),
                 None,
                 group.clone(),
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-                MonoTime::ZERO,
+                clock,
+                clock.now(),
             )
             .await
             .unwrap();
@@ -1932,12 +1988,14 @@ mod transport_impl {
                     .await;
                 let mut ctrl = server_conn.open_uni().await.unwrap();
                 ctrl.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
-                let prepared = prepare_h3_with_group::<crate::runtime::SmolRuntime, SendMode>(
+                let clock = MonoClock::for_runtime::<crate::runtime::SmolRuntime>();
+                let prepared = prepare_h3_with_group::<SendMode>(
                     lifecycle::HandshakeGuard::new(client_conn.unwrap()),
                     None,
                     TaskGroup::default(),
                     crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-                    MonoTime::ZERO,
+                    clock,
+                    clock.now(),
                 )
                 .await
                 .unwrap();

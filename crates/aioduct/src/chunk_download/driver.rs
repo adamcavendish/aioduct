@@ -350,7 +350,7 @@ where
     P::Lease: 'static,
 {
     type Body = LeasedBody<ResponseBody<M>, P::Lease>;
-    type Sleep = crate::runtime::time::DeadlineSleep<R>;
+    type Sleep = crate::runtime::time::SleepUntilMono<R>;
     type RequestFut<'a>
         = M::RequestFut<'a>
     where
@@ -375,7 +375,7 @@ where
     }
 
     fn sleep(&self, duration: Duration) -> Self::Sleep {
-        crate::runtime::time::DeadlineSleep::after(duration)
+        crate::runtime::time::SleepUntilMono::after(duration)
     }
 
     fn wall_now(&self) -> UnixTime {

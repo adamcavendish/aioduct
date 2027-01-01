@@ -28,7 +28,7 @@ pub(super) async fn unsent_before_driver<R: RuntimePoll>(bidi_credit: u32) {
     let (mut driver, sender) = H3ClientDriver::new(
         &client,
         crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-        R::now,
+        crate::clock::MonoClock::for_runtime::<R>(),
     )
     .await
     .unwrap();

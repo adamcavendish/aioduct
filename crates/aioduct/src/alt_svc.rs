@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use event_listener::Event;
@@ -10,6 +10,9 @@ use http::Version;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use lru::LruCache;
 
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+use crate::clock::{LazyMonoClock, MonoClock};
+use crate::core::time::MonoTime;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use crate::core::time::UnixTime;
 use crate::http_field::{
@@ -20,8 +23,6 @@ use crate::pool::{PoolKey, PoolOrigin};
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use crate::runtime::RuntimeCompletion;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-use crate::runtime::time::SleepUntil;
-#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use crate::timeout::race_deadline;
 
 const MAX_ALTERNATIVES: usize = 5000;
@@ -30,32 +31,32 @@ const MAX_ALTERNATIVES: usize = 5000;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 #[derive(Clone, Copy)]
 pub(crate) struct RequestTime {
-    started: Instant,
-    now: fn() -> Instant,
+    started: MonoTime,
+    clock: MonoClock,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl RequestTime {
     pub(crate) async fn measure<B, E>(
         enabled: bool,
-        now: fn() -> Instant,
+        clock: MonoClock,
         send: impl Future<Output = Result<crate::Response<B>, E>>,
     ) -> Result<crate::Response<B>, E> {
-        let started = enabled.then(now);
+        let started = enabled.then(|| clock.now());
         let mut response = send.await?;
-        Self::record(started, now, &mut response);
+        Self::record(started, clock, &mut response);
         Ok(response)
     }
 
     pub(crate) fn record<B>(
-        started: Option<Instant>,
-        now: fn() -> Instant,
+        started: Option<MonoTime>,
+        clock: MonoClock,
         response: &mut crate::Response<B>,
     ) {
         if let Some(started) = started
             && response.headers().contains_key(http::header::ALT_SVC)
         {
-            response.extensions_mut().insert(Self { started, now });
+            response.extensions_mut().insert(Self { started, clock });
         }
     }
 
@@ -65,7 +66,7 @@ impl RequestTime {
             .extensions()
             .get::<Self>()
             .map_or(Duration::ZERO, |time| {
-                (time.now)().saturating_duration_since(time.started)
+                time.clock.now().saturating_duration_since(time.started)
             })
     }
 
@@ -74,7 +75,7 @@ impl RequestTime {
             .extensions_mut()
             .remove::<Self>()
             .map_or(Duration::ZERO, |time| {
-                (time.now)().saturating_duration_since(time.started)
+                time.clock.now().saturating_duration_since(time.started)
             })
     }
 }
@@ -109,7 +110,7 @@ pub(crate) struct AltSvcEntry {
     pub host: Option<String>,
     pub port: u16,
     pub max_age: Duration,
-    pub recorded_at: Instant,
+    pub recorded_at: MonoTime,
 }
 
 /// Format an RFC 7838 §5 `Alt-Used` header value (`uri-host ":" port`) for the
@@ -131,7 +132,7 @@ pub(crate) fn format_alt_used_value(host: &str, port: u16) -> Option<http::Heade
 }
 
 impl AltSvcEntry {
-    fn is_expired(&self, now: Instant) -> bool {
+    fn is_expired(&self, now: MonoTime) -> bool {
         now.saturating_duration_since(self.recorded_at) >= self.max_age
     }
 
@@ -144,31 +145,31 @@ impl AltSvcEntry {
 #[derive(Clone)]
 pub(crate) struct AltSvcCache {
     inner: Arc<OnceLock<Mutex<Advertisements>>>,
-    now: fn() -> Instant,
+    clock: LazyMonoClock,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl AltSvcCache {
     #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn new() -> Self {
-        Self::new_with_clock(Instant::now)
+        Self::new_with_clock(MonoClock::system())
     }
 
-    pub(crate) fn new_with_clock(now: fn() -> Instant) -> Self {
+    pub(crate) fn new_with_clock(clock: impl Into<LazyMonoClock>) -> Self {
         Self {
             inner: Arc::default(),
-            now,
+            clock: clock.into(),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_clock(mut self, now: fn() -> Instant) -> Self {
-        self.now = now;
+    pub(crate) fn with_clock(mut self, clock: impl Into<LazyMonoClock>) -> Self {
+        self.clock = clock.into();
         self
     }
 
-    pub(crate) fn now(&self) -> Instant {
-        (self.now)()
+    pub(crate) fn now(&self) -> MonoTime {
+        self.clock.now()
     }
 
     pub fn insert(&self, origin: PoolOrigin, entries: VecDeque<AltSvcEntry>) {
@@ -183,11 +184,9 @@ impl AltSvcCache {
     }
 
     pub fn lookup_h3(&self, origin: &PoolOrigin) -> Option<(Option<String>, u16)> {
-        self.inner
-            .get()?
-            .lock()
-            .ok()?
-            .lookup_h3(origin, (self.now)(), |e| Some((e.host.clone(), e.port)))
+        let mut cache = self.inner.get()?.lock().ok()?;
+        let now = self.clock.now();
+        cache.lookup_h3(origin, now, |e| Some((e.host.clone(), e.port)))
     }
 
     /// Snapshot live HTTP/3 alternatives under the cache lock, then evaluate
@@ -200,7 +199,8 @@ impl AltSvcCache {
     ) -> Option<(Option<String>, u16)> {
         let candidates: Vec<(Option<String>, u16)> = {
             let mut cache = self.inner.get()?.lock().ok()?;
-            cache.live_h3_candidates(origin, (self.now)())
+            let now = self.clock.now();
+            cache.live_h3_candidates(origin, now)
         };
         candidates
             .into_iter()
@@ -236,15 +236,13 @@ impl AltSvcCache {
 
     /// Skip foreign services even when they precede a usable advertisement.
     pub(crate) fn origin_h3_port(&self, origin: &PoolOrigin) -> Option<u16> {
-        self.inner
-            .get()?
-            .lock()
-            .ok()?
-            .lookup_h3(origin, (self.now)(), |e| {
-                origin
-                    .matches_named_service(e.host.as_deref(), e.port)
-                    .then_some(e.port)
-            })
+        let mut cache = self.inner.get()?.lock().ok()?;
+        let now = self.clock.now();
+        cache.lookup_h3(origin, now, |e| {
+            origin
+                .matches_named_service(e.host.as_deref(), e.port)
+                .then_some(e.port)
+        })
     }
 
     fn current_origin_h3<T>(
@@ -254,7 +252,7 @@ impl AltSvcCache {
     ) -> Option<T> {
         let cache = self.inner.get()?.lock().ok()?;
         let services = cache.origins.peek(origin)?;
-        let now = (self.now)();
+        let now = self.clock.now();
         let entry = services.entries.iter().find(|e| {
             e.supports_h3()
                 && !e.is_expired(now)
@@ -270,11 +268,12 @@ impl AltSvcCache {
     /// Listen under the same lock as lookup. A refresh can extend the
     /// lifetime or leave a second matching service after the first expires.
     pub(crate) async fn origin_h3_withdrawn<R: RuntimeCompletion>(&self, origin: &PoolOrigin) {
+        self.clock.assert_runtime::<R>();
         while let Some((changed, until)) = self.current_origin_h3(origin, |entry, event| {
             (event.listen(), entry.recorded_at.checked_add(entry.max_age))
         }) {
             if let Some(until) = until {
-                let timer = SleepUntil::<R>::new(until);
+                let timer = self.clock.sleep_until::<R>(until);
                 let _ = race_deadline(changed, timer).await;
             } else {
                 changed.await;
@@ -289,7 +288,7 @@ impl AltSvcCache {
         let Some(cache) = self.inner.get().and_then(|cache| cache.lock().ok()) else {
             return !advertised;
         };
-        let now = (self.now)();
+        let now = self.clock.now();
         cache
             .origins
             .peek(&key.origin)
@@ -318,7 +317,7 @@ impl AltSvcCache {
             let Some(cache) = self.inner.get().and_then(|cache| cache.lock().ok()) else {
                 return !advertised;
             };
-            let now = (self.now)();
+            let now = self.clock.now();
             cache
                 .origins
                 .peek(&key.origin)
@@ -441,7 +440,7 @@ impl Advertisements {
     fn with_live_entries<T>(
         &mut self,
         origin: &PoolOrigin,
-        now: Instant,
+        now: MonoTime,
         f: impl FnOnce(&VecDeque<AltSvcEntry>) -> T,
     ) -> Option<T> {
         let entries = &mut self.origins.peek_mut(origin)?.entries;
@@ -461,7 +460,7 @@ impl Advertisements {
     fn lookup_h3<T>(
         &mut self,
         origin: &PoolOrigin,
-        now: Instant,
+        now: MonoTime,
         select: impl FnMut(&AltSvcEntry) -> Option<T>,
     ) -> Option<T> {
         self.with_live_entries(origin, now, |entries| {
@@ -472,7 +471,7 @@ impl Advertisements {
     fn live_h3_candidates(
         &mut self,
         origin: &PoolOrigin,
-        now: Instant,
+        now: MonoTime,
     ) -> Vec<(Option<String>, u16)> {
         self.with_live_entries(origin, now, |entries| {
             entries
@@ -510,7 +509,7 @@ pub(crate) fn parse_alt_svc_headers<'a>(
     header_values: impl IntoIterator<Item = &'a str>,
     age: Duration,
 ) -> Option<VecDeque<AltSvcEntry>> {
-    parse_alt_svc_headers_at(header_values, age, Instant::now())
+    parse_alt_svc_headers_at(header_values, age, MonoTime::ZERO)
 }
 
 /// Combine one or more `Alt-Svc` header field lines using an explicit monotonic
@@ -523,7 +522,7 @@ pub(crate) fn parse_alt_svc_headers<'a>(
 pub(crate) fn parse_alt_svc_headers_at<'a>(
     header_values: impl IntoIterator<Item = &'a str>,
     age: Duration,
-    recorded_at: Instant,
+    recorded_at: MonoTime,
 ) -> Option<VecDeque<AltSvcEntry>> {
     let mut entries = VecDeque::new();
     let mut recognized = false;
@@ -658,7 +657,7 @@ fn has_unterminated_quoted_string(s: &str) -> bool {
     feature = "__fuzz",
     all(feature = "http3", feature = "rustls", not(target_arch = "wasm32"))
 ))]
-fn parse_single_entry(s: &str, recorded_at: Instant) -> ParsedAltValue {
+fn parse_single_entry(s: &str, recorded_at: MonoTime) -> ParsedAltValue {
     if has_unterminated_quoted_string(s) {
         return ParsedAltValue::Invalid;
     }
@@ -909,8 +908,11 @@ mod tests {
         {
             let cache = AltSvcCache::new();
             let origin = https_origin("example.com");
-            cache.insert(origin.clone(), parse_fresh(r#"h3=":443""#).unwrap());
-            if let Some(entries) = parse_fresh("CLEAR") {
+            let entries =
+                parse_alt_svc_headers_at([r#"h3=":443""#], Duration::ZERO, cache.now()).unwrap();
+            cache.insert(origin.clone(), entries);
+            if let Some(entries) = parse_alt_svc_headers_at(["CLEAR"], Duration::ZERO, cache.now())
+            {
                 cache.insert(origin.clone(), entries);
             }
             assert_eq!(cache.lookup_h3(&origin), Some((None, 443)));
@@ -1033,11 +1035,17 @@ mod tests {
     fn zero_lifetime_replaces_the_list_and_keeps_only_fresh_alternatives() {
         let cache = AltSvcCache::new();
         let origin = https_origin("example.com");
-        let mixed = parse_fresh(r#"h3=":443"; ma=0, h3=":8443"; ma=60"#).unwrap();
+        let mixed = parse_alt_svc_headers_at(
+            [r#"h3=":443"; ma=0, h3=":8443"; ma=60"#],
+            Duration::ZERO,
+            cache.now(),
+        )
+        .unwrap();
         cache.insert(origin.clone(), mixed);
         assert_eq!(cache.lookup_h3(&origin), Some((None, 8443)));
 
-        let expired = parse_fresh(r#"h3=":8443"; ma=0"#).unwrap();
+        let expired =
+            parse_alt_svc_headers_at([r#"h3=":8443"; ma=0"#], Duration::ZERO, cache.now()).unwrap();
         cache.insert(origin.clone(), expired);
         // No further request to this origin is needed to discard the mapping.
         assert!(
@@ -1062,7 +1070,7 @@ mod tests {
             host: None,
             port: 443,
             max_age: Duration::from_secs(3600),
-            recorded_at: Instant::now(),
+            recorded_at: cache.now(),
         }];
         cache.insert(origin.clone(), entries.into());
 
@@ -1083,7 +1091,7 @@ mod tests {
             host: None,
             port: 443,
             max_age: Duration::from_secs(3600),
-            recorded_at: Instant::now(),
+            recorded_at: cache.now(),
         }];
         cache.insert(origin.clone(), entries.into());
         cache.insert(origin.clone(), VecDeque::new());
@@ -1101,7 +1109,7 @@ mod tests {
             host: None,
             port: 443,
             max_age: Duration::from_secs(0),
-            recorded_at: Instant::now() - Duration::from_secs(1),
+            recorded_at: cache.now().minus(Duration::from_secs(1)),
         }];
         cache.insert(origin.clone(), entries.into());
 
@@ -1118,7 +1126,7 @@ mod tests {
             host: None,
             port: 443,
             max_age: Duration::from_secs(3600),
-            recorded_at: Instant::now(),
+            recorded_at: cache.now(),
         }];
         cache.insert(origin.clone(), entries.into());
 
@@ -1140,9 +1148,9 @@ mod tests {
             host: None,
             port: 443,
             max_age: Duration::from_secs(3600),
-            recorded_at: Instant::now(),
+            recorded_at: MonoTime::ZERO,
         };
-        assert!(!entry.is_expired(Instant::now()));
+        assert!(!entry.is_expired(MonoTime::ZERO));
     }
 
     #[test]
@@ -1152,9 +1160,9 @@ mod tests {
             host: None,
             port: 443,
             max_age: Duration::from_secs(0),
-            recorded_at: Instant::now() - Duration::from_secs(1),
+            recorded_at: MonoTime::ZERO.minus(Duration::from_secs(1)),
         };
-        assert!(entry.is_expired(Instant::now()));
+        assert!(entry.is_expired(MonoTime::ZERO));
     }
 
     #[test]
@@ -1164,7 +1172,7 @@ mod tests {
             host: None,
             port: 443,
             max_age: Duration::from_secs(3600),
-            recorded_at: Instant::now(),
+            recorded_at: MonoTime::ZERO,
         };
         assert!(!entry.supports_h3());
     }
@@ -1180,7 +1188,7 @@ mod tests {
             host: None,
             port: 443,
             max_age: Duration::from_secs(3600),
-            recorded_at: Instant::now(),
+            recorded_at: cache.now(),
         }];
         cache.insert(origin.clone(), entries.into());
         assert!(cloned.lookup_h3(&origin).is_some());
@@ -1208,20 +1216,21 @@ mod tests {
     fn test_cache_mixed_h3_and_non_h3() {
         let cache = AltSvcCache::new();
         let origin = https_origin("example.com:443");
+        let now = cache.now();
         let entries = vec![
             AltSvcEntry {
                 protocol: Version::HTTP_2,
                 host: None,
                 port: 443,
                 max_age: Duration::from_secs(3600),
-                recorded_at: Instant::now(),
+                recorded_at: now,
             },
             AltSvcEntry {
                 protocol: Version::HTTP_3,
                 host: Some("alt.com".to_owned()),
                 port: 8443,
                 max_age: Duration::from_secs(3600),
-                recorded_at: Instant::now(),
+                recorded_at: now,
             },
         ];
         cache.insert(origin.clone(), entries.into());
@@ -1240,7 +1249,7 @@ mod tests {
             host: None,
             port: 443,
             max_age: Duration::from_secs(0),
-            recorded_at: Instant::now() - Duration::from_secs(1),
+            recorded_at: cache.now().minus(Duration::from_secs(1)),
         }];
         cache.insert(origin.clone(), entries.into());
         assert!(cache.lookup_h3(&origin).is_none());
@@ -1361,7 +1370,7 @@ mod tests {
             host: None,
             port: 443,
             max_age: Duration::from_secs(3600),
-            recorded_at: Instant::now(),
+            recorded_at: MonoTime::ZERO,
         };
         let cloned = entry.clone();
         assert_eq!(entry.protocol, cloned.protocol);
@@ -1397,7 +1406,8 @@ mod tests {
         use crate::runtime::fake::FakeRuntime;
 
         FakeRuntime::enter(|rt| {
-            let cache = AltSvcCache::new().with_clock(FakeRuntime::now);
+            let clock = LazyMonoClock::for_runtime::<FakeRuntime>();
+            let cache = AltSvcCache::new().with_clock(clock.clone());
             let origin = PoolOrigin::new(http::uri::Scheme::HTTPS, &"example.com".parse().unwrap());
             let entries =
                 parse_alt_svc_headers_at([r#"h3=":8443"; ma=30"#], Duration::ZERO, cache.now())
@@ -1452,11 +1462,12 @@ mod tests {
             );
 
             // RequestTime::measure and RequestTime::delay follow the runtime clock.
+            let request_clock = clock.clock_for_runtime::<FakeRuntime>();
             let response = rt
                 .block_on(RequestTime::measure::<
                     crate::ResponseBody,
                     crate::AioductError,
-                >(true, FakeRuntime::now, async {
+                >(true, request_clock, async {
                     use http_body_util::BodyExt as _;
                     FakeRuntime::sleep(Duration::from_secs(4)).await;
                     let body = crate::body::box_send_body(
@@ -1508,7 +1519,7 @@ mod tests {
             // `Instant::now()` read diverges visibly.
             rt.advance(Duration::from_secs(60));
 
-            let cache = AltSvcCache::new_with_clock(FakeRuntime::now);
+            let cache = AltSvcCache::new_with_clock(LazyMonoClock::for_runtime::<FakeRuntime>());
             let authority: http::uri::Authority = "example.com".parse().unwrap();
             let origin = PoolOrigin::new(http::uri::Scheme::HTTPS, &authority);
             let wakes = Arc::new(CountingWaker::default());
@@ -1606,7 +1617,99 @@ mod tests {
                 assert_eq!(rt.pending_timers(), 1);
             }
             assert_eq!(rt.pending_timers(), 0);
+
+            // 5. Lifetimes exceeding `MAX_SLEEP_SEGMENT` (24 days) segment cleanly
+            //    without firing early, then expire at the exact target.
+            let seg = crate::runtime::time::MAX_SLEEP_SEGMENT;
+            let long_ma = seg.as_secs() + 5;
+            let long_header = format!(r#"h3=":443"; ma={long_ma}"#);
+            let entries =
+                parse_alt_svc_headers_at([long_header.as_str()], Duration::ZERO, cache.now())
+                    .unwrap();
+            cache.insert(origin.clone(), entries);
+            wakes.0.store(0, Ordering::SeqCst);
+
+            let mut withdrawn = pin!(cache.origin_h3_withdrawn::<FakeRuntime>(&origin));
+            assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+
+            rt.advance(seg);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+            assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+            assert!(cache.still_advertises_origin_h3(&origin));
+
+            rt.advance(Duration::from_secs(5));
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 2);
+            assert!(withdrawn.as_mut().poll(&mut cx).is_ready());
+            assert_eq!(rt.pending_timers(), 0);
+            assert!(!cache.still_advertises_origin_h3(&origin));
+
+            // 6. Unbounded `ma` (parsed as `Duration::from_secs(u64::MAX)`) arms
+            //    bounded segments and wakes immediately on `clear` without overflow.
+            let huge = parse_alt_svc_headers_at(
+                [r#"h3=":443"; ma=99999999999999999999999999"#],
+                Duration::ZERO,
+                cache.now(),
+            )
+            .unwrap();
+            assert_eq!(huge[0].max_age, Duration::from_secs(u64::MAX));
+            cache.insert(origin.clone(), huge);
+            wakes.0.store(0, Ordering::SeqCst);
+
+            let mut withdrawn = pin!(cache.origin_h3_withdrawn::<FakeRuntime>(&origin));
+            assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+
+            cache.insert(origin.clone(), VecDeque::new());
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+            assert!(withdrawn.as_mut().poll(&mut cx).is_ready());
+            assert_eq!(rt.pending_timers(), 0);
+
+            // 7. Entry whose expiry overflows `MonoTime::MAX` parks on `changed`
+            //    without arming a timer or busy-spinning, and wakes on invalidation.
+            cache.insert(
+                origin.clone(),
+                VecDeque::from([AltSvcEntry {
+                    protocol: Version::HTTP_3,
+                    host: None,
+                    port: 443,
+                    max_age: Duration::from_secs(60),
+                    recorded_at: MonoTime::MAX,
+                }]),
+            );
+            wakes.0.store(0, Ordering::SeqCst);
+            let mut withdrawn = pin!(cache.origin_h3_withdrawn::<FakeRuntime>(&origin));
+            assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 0);
+            cache.insert(origin.clone(), VecDeque::new());
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+            assert!(withdrawn.as_mut().poll(&mut cx).is_ready());
         });
+    }
+
+    #[cfg(all(
+        debug_assertions,
+        feature = "http3",
+        feature = "rustls",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    #[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
+    fn origin_h3_withdrawn_panics_in_debug_on_runtime_mismatch() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Waker};
+
+        use crate::runtime::fake::FakeRuntime;
+
+        // `AltSvcCache::new()` uses `MonoClock::system()`; driving
+        // `origin_h3_withdrawn` with `FakeRuntime` must fail fast in debug builds.
+        let cache = AltSvcCache::new();
+        let origin = https_origin("example.com");
+        let mut fut = pin!(cache.origin_h3_withdrawn::<FakeRuntime>(&origin));
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = fut.as_mut().poll(&mut cx);
     }
 
     //= references/rfc/rfc7838.txt#section-3
@@ -1658,10 +1761,13 @@ mod tests {
         {
             let cache = AltSvcCache::new();
             let origin = https_origin("example.com");
-            cache.insert(origin.clone(), parse_fresh(r#"h3=":8443""#).unwrap());
+            let entries =
+                parse_alt_svc_headers_at([r#"h3=":8443""#], Duration::ZERO, cache.now()).unwrap();
+            cache.insert(origin.clone(), entries);
             assert_eq!(cache.lookup_h3(&origin), Some((None, 8443)));
 
-            let replacement = parse_fresh(r#"h3-29=":443""#).unwrap();
+            let replacement =
+                parse_alt_svc_headers_at([r#"h3-29=":443""#], Duration::ZERO, cache.now()).unwrap();
             cache.insert(origin.clone(), replacement);
             assert_eq!(cache.lookup_h3(&origin), None);
         }

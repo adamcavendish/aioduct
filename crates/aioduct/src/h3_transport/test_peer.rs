@@ -118,24 +118,32 @@ impl ServerUdpSocket for QuicUdpSocketAdapter {
     }
 }
 
-#[derive(Debug)]
-struct QuicServerRuntimeAdapter(Arc<dyn QuicRuntime>);
+struct QuicServerRuntimeAdapter<R: RuntimePoll>(std::marker::PhantomData<fn() -> R>);
 
-impl ServerRuntime for QuicServerRuntimeAdapter {
+impl<R: RuntimePoll> std::fmt::Debug for QuicServerRuntimeAdapter<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("QuicServerRuntimeAdapter")
+            .field(&std::any::type_name::<R>())
+            .finish()
+    }
+}
+
+impl<R: RuntimePoll> ServerRuntime for QuicServerRuntimeAdapter<R> {
     fn now(&self) -> Instant {
-        self.0.now()
+        R::now()
     }
 
     fn sleep_until(&self, deadline: Instant) -> BoxUnitFuture {
-        self.0.sleep_until(deadline)
+        Box::pin(R::sleep_until(deadline))
     }
 
     fn spawn(&self, future: BoxUnitFuture) {
-        self.0.spawn(future);
+        R::spawn_send(future);
     }
 
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn ServerUdpSocket>> {
-        let wrapped: Arc<dyn H3UdpSocket> = Arc::from(self.0.wrap_udp_socket(socket)?);
+        let wrapped: Arc<dyn H3UdpSocket> =
+            Arc::from(crate::quic::wrap_h3_udp_socket::<R>(socket)?);
         Ok(Arc::new(QuicUdpSocketAdapter(wrapped)))
     }
 }
@@ -222,9 +230,8 @@ pub(crate) fn endpoint_with_client_runtime<R: RuntimePoll>(
     bidi_credit: u32,
     idle_timeout: Option<Duration>,
 ) -> TestPeer {
-    let server_runtime: Arc<dyn ServerRuntime> = Arc::new(QuicServerRuntimeAdapter(Arc::new(
-        RuntimePollQuic::<R>::new(),
-    )));
+    let server_runtime: Arc<dyn ServerRuntime> =
+        Arc::new(QuicServerRuntimeAdapter::<R>(std::marker::PhantomData));
     let cert = localhost_cert();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert_der.clone()).unwrap();

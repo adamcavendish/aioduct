@@ -16,7 +16,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
 
 use atomic_waker::AtomicWaker;
 use bytes::Bytes;
@@ -34,13 +33,16 @@ use rustls::pki_types::CertificateDer;
 use super::compio_udp::CompioUdpSocket;
 use super::driver_state::{Driver, DriverRole, HandleOwner, SocketOperation, should_record_io};
 use super::endpoint::{EndpointCore, LocalUdpSocket, QuicDatagram};
-use super::runtime::{BoxUnitFuture, LocalBoxUnitFuture, LocalQuicRuntime, QuicRuntime};
+use super::runtime::{
+    BoxUnitFuture, LocalBoxUnitFuture, LocalQuicRuntime, QuicRuntime, QuinnInstantBridge,
+};
 use super::stream::{
     FinishRejection, QuicChunk, QuicRecvStream, QuicSendStream, ReadRejection, RecvState,
     WriteRejection,
 };
 use super::udp::ecn_from_proto;
 use super::udp_api::{H3UdpSender, H3UdpSocket};
+use crate::core::time::MonoTime;
 
 /// Maximum segments requested in a single GSO transmit batch (matches upstream
 /// `quinn` to bound per-connection buffer allocation and avoid kernel GSO limits).
@@ -129,6 +131,7 @@ impl fmt::Debug for ConnectionShared {
 
 struct ConnState {
     conn: Connection,
+    bridge: QuinnInstantBridge,
     inbox: VecDeque<ConnectionEvent>,
     connected: bool,
     pending_close: Option<(VarInt, Bytes)>,
@@ -278,7 +281,7 @@ impl ConnectionShared {
     /// due timeout, inbox events, endpoint events, and `quinn_proto::Connection`
     /// state transitions in one critical section and returns pure outputs for
     /// the calling I/O shell.
-    pub(super) fn step_protocol(&self, now: Instant, mut timeout_due: bool) -> ProtocolStep {
+    pub(super) fn step_protocol(&self, now: MonoTime, mut timeout_due: bool) -> ProtocolStep {
         let mut wakers = Vec::new();
         let mut ep_events = Vec::new();
         let mut ep_events_has_drained = false;
@@ -291,22 +294,23 @@ impl ConnectionShared {
             let mut state = self.state.lock();
             state.needs_drive = false;
             endpoint_lost = state.endpoint_lost;
+            let quinn_now = state.bridge.to_quinn(now);
 
             // Apply queued local close intent before timeouts and inbox events
             // so `quinn-proto` enters Closing with the caller's code/reason and
             // queues a `CONNECTION_CLOSE` packet before a peer packet can move
             // it to Draining.
             if let Some((code, reason)) = state.pending_close.take() {
-                state.conn.close(now, code, reason);
+                state.conn.close(quinn_now, code, reason);
             }
 
             // Handle any due timeout atomically inside the state lock BEFORE
             // polling `conn` so a concurrent `close()` cannot overwrite
             // `ConnectionError::TimedOut` with `LocallyClosed` and a due
             // deadline can never be lost across cooperative yields.
-            if timeout_due || state.conn.poll_timeout().is_some_and(|d| d <= now) {
+            if timeout_due || state.conn.poll_timeout().is_some_and(|d| d <= quinn_now) {
                 timeout_due = false;
-                state.conn.handle_timeout(now);
+                state.conn.handle_timeout(quinn_now);
             }
             let _ = timeout_due;
 
@@ -415,7 +419,7 @@ impl ConnectionShared {
     /// capacity) without exposing `quinn_proto` or locks to I/O backends.
     pub(super) fn poll_next_datagram(
         &self,
-        now: Instant,
+        now: MonoTime,
         max_socket_segments: usize,
         recycle_buf: &mut Vec<u8>,
     ) -> Option<QuicDatagram> {
@@ -423,9 +427,10 @@ impl ConnectionShared {
         buf.clear();
         let (tx, is_closed) = {
             let mut state = self.state.lock();
+            let quinn_now = state.bridge.to_quinn(now);
             let max_gso = bounded_gso_segments(max_socket_segments, state.conn.current_mtu());
             let is_closed = state.conn.is_closed();
-            match state.conn.poll_transmit(now, max_gso, &mut buf) {
+            match state.conn.poll_transmit(quinn_now, max_gso, &mut buf) {
                 Some(tx) => (tx, is_closed),
                 None => {
                     *recycle_buf = buf;
@@ -445,8 +450,12 @@ impl ConnectionShared {
         })
     }
 
-    fn poll_timeout(&self) -> Option<Instant> {
-        self.state.lock().conn.poll_timeout()
+    fn poll_timeout(&self) -> Option<MonoTime> {
+        let mut state = self.state.lock();
+        state
+            .conn
+            .poll_timeout()
+            .map(|deadline| state.bridge.to_mono(deadline))
     }
 
     #[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
@@ -913,6 +922,7 @@ impl QuicConnecting {
     pub(super) fn new(
         handle: ConnectionHandle,
         conn: Connection,
+        bridge: QuinnInstantBridge,
         endpoint: Weak<EndpointCore>,
         driver: Driver,
     ) -> (Self, Arc<ConnectionShared>) {
@@ -924,6 +934,7 @@ impl QuicConnecting {
             tx_flush_in_progress: AtomicBool::new(false),
             state: Mutex::new(ConnState {
                 conn,
+                bridge,
                 inbox: VecDeque::new(),
                 connected: false,
                 pending_close: None,
@@ -1623,10 +1634,10 @@ fn record_connection_exit<T: Future<Output = ()> + Unpin>(
 fn arm_or_check_timer<T: Future<Output = ()> + Unpin>(
     shared: &ConnectionShared,
     timer: &mut Option<T>,
-    timer_deadline: &mut Option<Instant>,
-    make_timer: impl FnOnce(Instant) -> T,
+    timer_deadline: &mut Option<MonoTime>,
+    make_timer: impl FnOnce(MonoTime) -> T,
     cx: &mut Context<'_>,
-    now: Instant,
+    now: MonoTime,
 ) -> bool {
     match shared.poll_timeout() {
         Some(deadline) if deadline <= now => {
@@ -1699,8 +1710,8 @@ trait PollDriverEnv: Unpin {
     type Task: Future<Output = ()> + Unpin;
     type Timer: Future<Output = ()> + Unpin;
 
-    fn now(&self) -> Instant;
-    fn sleep_until(&self, deadline: Instant) -> Self::Timer;
+    fn now(&self) -> MonoTime;
+    fn sleep_until(&self, deadline: MonoTime) -> Self::Timer;
     fn take_pending_attachment(&mut self, state: &mut ConnState) -> Option<Self::Task>;
     fn has_pending_attachment(&self, state: &ConnState) -> bool;
 }
@@ -1711,11 +1722,11 @@ impl PollDriverEnv for SendPollEnv {
     type Task = BoxUnitFuture;
     type Timer = BoxUnitFuture;
 
-    fn now(&self) -> Instant {
+    fn now(&self) -> MonoTime {
         self.0.now()
     }
 
-    fn sleep_until(&self, deadline: Instant) -> Self::Timer {
+    fn sleep_until(&self, deadline: MonoTime) -> Self::Timer {
         self.0.sleep_until(deadline)
     }
 
@@ -1737,11 +1748,11 @@ impl PollDriverEnv for LocalPollEnv {
     type Task = LocalBoxUnitFuture;
     type Timer = LocalBoxUnitFuture;
 
-    fn now(&self) -> Instant {
+    fn now(&self) -> MonoTime {
         self.runtime.now()
     }
 
-    fn sleep_until(&self, deadline: Instant) -> Self::Timer {
+    fn sleep_until(&self, deadline: MonoTime) -> Self::Timer {
         self.runtime.sleep_until(deadline)
     }
 
@@ -1762,7 +1773,7 @@ struct PollConnectionDriver<E: PollDriverEnv> {
     recycle_buf: Vec<u8>,
     attached_task: Option<E::Task>,
     timer: Option<E::Timer>,
-    timer_deadline: Option<Instant>,
+    timer_deadline: Option<MonoTime>,
     drained_sent: bool,
     finished: bool,
 }
@@ -1794,7 +1805,7 @@ impl<E: PollDriverEnv> PollConnectionDriver<E> {
     fn drive_transmits(
         &mut self,
         cx: &mut Context<'_>,
-        now: Instant,
+        now: MonoTime,
     ) -> Result<PollTxOutcome, io::Error> {
         let Some(max_segments) = self.tx_sink.max_transmit_segments() else {
             return Ok(PollTxOutcome::Idle);
@@ -2095,7 +2106,7 @@ struct CompioConnectionTeardown {
     local_attachment: LocalAttachSlot,
     attached_task: Option<LocalBoxUnitFuture>,
     timer: Option<LocalBoxUnitFuture>,
-    timer_deadline: Option<Instant>,
+    timer_deadline: Option<MonoTime>,
     drained_sent: bool,
     torn_down: bool,
     disposed: bool,

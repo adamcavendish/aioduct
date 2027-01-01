@@ -42,10 +42,11 @@ use super::driver_state::{
     Driver, DriverRole, DriverTermination, HandleOwner, SocketOperation, should_record_io,
 };
 use super::endpoint::QuicEndpoint;
-use super::runtime::{BoxUnitFuture, QuicRuntime};
+use super::runtime::{BoxUnitFuture, QuicRuntime, QuinnInstantBridge};
 use super::stream::{QuicRecvStream, QuicSendStream, QuicStopped};
 use super::udp::{MAX_POLL_SEND_RETRIES, ecn_from_proto, ecn_to_proto, poll_send_loop};
 use super::udp_api::{EcnCodepoint, H3UdpSender, H3UdpSocket, UdpRecvMeta, UdpTransmit};
+use crate::core::time::MonoTime;
 
 struct Cursor<'a> {
     bytes: &'a [u8],
@@ -702,9 +703,10 @@ impl H3UdpSocket for VirtualUdpSocket {
 }
 
 struct ManualQuicRuntime {
-    now: Mutex<Instant>,
+    now: Mutex<MonoTime>,
+    server_bridge: QuinnInstantBridge,
     tasks: Mutex<Vec<Option<BoxUnitFuture>>>,
-    timer_wakers: Mutex<Vec<(Instant, Waker)>>,
+    timer_wakers: Mutex<Vec<(MonoTime, Waker)>>,
 }
 
 impl fmt::Debug for ManualQuicRuntime {
@@ -718,16 +720,21 @@ impl fmt::Debug for ManualQuicRuntime {
 impl ManualQuicRuntime {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            now: Mutex::new(Instant::now()),
+            now: Mutex::new(MonoTime::ZERO),
+            server_bridge: QuinnInstantBridge::new(MonoTime::ZERO),
             tasks: Mutex::new(Vec::new()),
             timer_wakers: Mutex::new(Vec::new()),
         })
     }
 
+    fn server_now(&self) -> Instant {
+        self.server_bridge.to_quinn(*self.now.lock())
+    }
+
     fn advance(&self, delta: Duration) {
         let now = {
             let mut guard = self.now.lock();
-            *guard += delta;
+            *guard = guard.saturating_add(delta);
             *guard
         };
         let due: Vec<Waker> = {
@@ -781,7 +788,7 @@ impl ManualQuicRuntime {
 
 struct ManualSleep {
     rt: Arc<ManualQuicRuntime>,
-    deadline: Instant,
+    deadline: MonoTime,
 }
 
 impl Future for ManualSleep {
@@ -804,11 +811,11 @@ impl Future for ManualSleep {
 struct ArcManualRuntime(Arc<ManualQuicRuntime>);
 
 impl QuicRuntime for ArcManualRuntime {
-    fn now(&self) -> Instant {
+    fn now(&self) -> MonoTime {
         *self.0.now.lock()
     }
 
-    fn sleep_until(&self, deadline: Instant) -> BoxUnitFuture {
+    fn sleep_until(&self, deadline: MonoTime) -> BoxUnitFuture {
         Box::pin(ManualSleep {
             rt: Arc::clone(&self.0),
             deadline,
@@ -840,7 +847,7 @@ fn pump_pair(
     let mut packet_idx = 0u8;
     for _ in 0..16 {
         rt.poll_all();
-        let now = *rt.now.lock();
+        let now = rt.server_now();
         let mut moved = false;
 
         while let Some((_dst, pkt, ecn)) = client_sock.pop_tx() {
@@ -1427,7 +1434,7 @@ fn check_connection_and_streams(data: &[u8]) -> Result<(), String> {
                     conn.close(VarInt::from_u32(0x100), b"cli-close");
                 } else if let Some((_, sc)) = server_conn.as_mut() {
                     sc.close(
-                        *rt.now.lock(),
+                        rt.server_now(),
                         VarInt::from_u32(0x100),
                         Bytes::from_static(b"srv-close"),
                     );

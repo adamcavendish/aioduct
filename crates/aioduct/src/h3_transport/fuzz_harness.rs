@@ -7,12 +7,14 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body::{Body, Frame};
 
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::error::AioductError;
 use crate::h3_proto::error::{H3ConnectionClose, H3ErrorCode, H3StreamRejection};
 use crate::h3_proto::headers::{decode_response_headers, response_forbids_content};
@@ -81,14 +83,11 @@ impl DriverConnection {
 
 thread_local! {
     static VIRTUAL_OFFSET_NS: AtomicU64 = const { AtomicU64::new(0) };
-    static BASE_INSTANT: Instant = Instant::now();
 }
 
-fn virtual_now() -> Instant {
-    BASE_INSTANT.with(|base| {
-        let nanos = VIRTUAL_OFFSET_NS.with(|offset| offset.load(Ordering::Acquire));
-        *base + Duration::from_nanos(nanos)
-    })
+fn virtual_mono_now() -> MonoTime {
+    let nanos = VIRTUAL_OFFSET_NS.with(|offset| offset.load(Ordering::Acquire));
+    MonoTime::ZERO.saturating_add(Duration::from_nanos(nanos))
 }
 
 fn advance_virtual_clock(delta_ns: u64) {
@@ -1817,11 +1816,11 @@ pub fn check_lifecycle_error_handshake_and_request(
 pub fn run_stream_registry_sequence(ops: &[FuzzRegistryOp]) {
     reset_virtual_clock();
     let admission = Admission::default();
-    let progress = WriteProgress::with_clock(virtual_now);
+    let progress = WriteProgress::with_clock(MonoClock::from_mono_fn(virtual_mono_now));
     let goaway_slot = AtomicU64::new(NO_GOAWAY_ID);
     let mut expected_goaway = NO_GOAWAY_ID;
     let mut expected_bytes: u64 = 0;
-    let mut expected_first_headers: Option<Instant> = None;
+    let mut expected_first_headers: Option<MonoTime> = None;
     let mut gate = admission.opening();
     let mut admission_closed = false;
     let mut next_goaway: u64 = 1024;
@@ -2267,7 +2266,7 @@ pub fn run_in_memory_h3_connection_sequence(ops: &[FuzzInMemConnOp]) {
                 let stream_id = next_stream_id;
                 next_stream_id = next_stream_id.saturating_add(4);
                 opened_streams = opened_streams.saturating_add(1);
-                let progress = WriteProgress::with_clock(virtual_now);
+                let progress = WriteProgress::with_clock(MonoClock::from_mono_fn(virtual_mono_now));
                 let mut stored_opening = Some(opening_body);
                 if *first_byte_written {
                     let _ = progress.record_first_headers();

@@ -47,6 +47,7 @@ use super::{
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct H3BuildInputs<'a> {
+    clock: LazyMonoClock,
     enabled: bool,
     tls: Option<&'a crate::tls::RustlsConnector>,
     local_address: Option<IpAddr>,
@@ -102,6 +103,7 @@ impl<R: RuntimePoll> BuildEngineMode<R> for SendMode {
         #[cfg(target_os = "linux")]
         let bind = bind.with_interface(inputs.interface);
         Ok(Some(crate::h3_transport::Endpoints::new_with::<R>(
+            inputs.clock,
             tls.config().clone(),
             bind,
             inputs.has_max_connections_per_key,
@@ -141,6 +143,7 @@ impl<R: RuntimeLocal> BuildEngineMode<R> for LocalMode {
         #[cfg(target_os = "linux")]
         let bind = bind.with_interface(inputs.interface);
         Ok(Some(crate::h3_transport::LocalEndpoints::new_with::<R>(
+            inputs.clock,
             tls.config().clone(),
             bind,
             inputs.has_max_connections_per_key,
@@ -684,6 +687,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let h3_endpoint = M::build_h3_endpoint(H3BuildInputs {
+            clock: clock.clone(),
             enabled: self.h3_enabled,
             tls: tls.as_deref(),
             local_address: self.local_address,
@@ -708,6 +712,9 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
             .h2c_probe_ttl
             .map(|ttl| H2cProbeCache::with_ttl_and_clock(ttl, clock.clone()))
             .unwrap_or_else(|| H2cProbeCache::new_with_clock(clock.clone()));
+
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock.clone());
 
         Ok(HttpEngineInner {
             core: HttpEngineCore {
@@ -767,7 +774,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 prefer_h3: self.prefer_h3,
                 #[cfg(all(feature = "http3", feature = "rustls"))]
-                alt_svc_cache: crate::alt_svc::AltSvcCache::new_with_clock(R::now),
+                alt_svc_cache,
             },
             discovery,
             h1_returns: Default::default(),
