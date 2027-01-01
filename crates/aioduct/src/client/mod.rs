@@ -469,6 +469,10 @@ impl<R, C: Default, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObse
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Create a client configured for HTTP/3 with rustls.
+    ///
+    /// Shared OS UDP sockets bind eagerly and attach lazily to the active
+    /// runtime on the first HTTP/3 dial, so this constructor works outside an
+    /// active async runtime (including with blocking client wrappers).
     pub fn with_http3() -> Result<Self, AioductError>
     where
         M: EngineMode<R, C, crate::observer::NoopObserver>,
@@ -478,6 +482,10 @@ impl<R, C: Default, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObse
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Create a client that upgrades to HTTP/3 via Alt-Svc discovery.
+    ///
+    /// Shared OS UDP sockets bind eagerly and attach lazily to the active
+    /// runtime on the first HTTP/3 dial, so this constructor works outside an
+    /// active async runtime (including with blocking client wrappers).
     pub fn with_alt_svc_h3() -> Result<Self, AioductError>
     where
         M: EngineMode<R, C, crate::observer::NoopObserver>,

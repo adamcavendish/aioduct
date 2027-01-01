@@ -173,8 +173,8 @@ pub(crate) trait QuicRuntime: fmt::Debug + Send + Sync + 'static {
     /// Spawn a background QUIC driver task onto the executor.
     fn spawn(&self, future: BoxUnitFuture);
 
-    /// Verify that spawning a shared endpoint driver in the current thread
-    /// context is valid for this runtime.
+    /// Verify that attaching a socket and spawning an endpoint driver in the
+    /// current thread context is valid for this runtime.
     #[cfg(all(feature = "http3", feature = "rustls"))]
     fn ensure_spawn_context(&self) -> io::Result<()> {
         Ok(())
@@ -249,7 +249,7 @@ impl<R: RuntimePoll> QuicRuntime for RuntimePollQuic<R> {
         if is_tokio_runtime::<R>() && tokio::runtime::Handle::try_current().is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "HTTP/3 shared endpoint on TokioRuntime must be built inside a Tokio runtime",
+                "HTTP/3 endpoint on TokioRuntime requires an active Tokio runtime",
             ));
         }
         Ok(())

@@ -175,9 +175,37 @@ pub(crate) fn connect_local_endpoint(
         .map_err(|error| map_connect_error(endpoint.driver(), error))
 }
 
+enum SharedSlot {
+    /// Bound OS UDP socket awaiting lazy attachment to the active runtime on
+    /// first dial so `TokioClient::builder().http3(true).build()`,
+    /// `TokioClient::with_http3()`, and `BlockingTokioClient` work outside any
+    /// Tokio runtime context while still validating local addresses, Linux
+    /// `SO_BINDTODEVICE`, and address-family availability eagerly in `.build()`.
+    PendingStd(UdpSocket),
+    /// Bound custom `H3UdpSocketFactory` socket awaiting lazy endpoint spawn
+    /// on first dial.
+    PendingFactory(Arc<dyn H3UdpSocket>),
+    /// Attached and running QUIC endpoint.
+    Attached(QuicEndpoint),
+    /// Family unavailable on this host or excluded by local address binding.
+    Unavailable,
+}
+
+/// Thread-safe shared HTTP/3 UDP endpoints for [`SendMode`](crate::SendMode)
+/// clients.
+///
+/// Eagerly binds and validates OS UDP sockets (or custom factory sockets) at
+/// build time so invalid local addresses, Linux `SO_BINDTODEVICE` errors, and
+/// address-family availability fail fast during client construction, while
+/// deferring reactor registration and `EndpointDriver` spawning until the first
+/// QUIC dial inside an active runtime.
 pub struct SharedEndpoints {
-    pub(super) ipv4: Option<QuicEndpoint>,
-    pub(super) ipv6: Option<QuicEndpoint>,
+    pub(super) has_ipv4: bool,
+    pub(super) has_ipv6: bool,
+    ipv4: parking_lot::Mutex<SharedSlot>,
+    ipv6: parking_lot::Mutex<SharedSlot>,
+    runtime: Arc<dyn QuicRuntime>,
+    client: quinn_proto::ClientConfig,
     pub(super) max_field_section_size: u64,
     pub(super) sni_enabled: bool,
 }
@@ -208,45 +236,97 @@ impl SharedEndpoints {
         sni_enabled: bool,
     ) -> io::Result<Self> {
         let (ipv4, ipv6) = match socket_factory {
-            Some(factory) => shared_sockets(bind.local, |ip| factory.bind_shared(ip))?,
-            None => shared_sockets(bind.local, |ip| {
-                let boxed = runtime.wrap_udp_socket(bind_udp(
-                    ip,
-                    #[cfg(target_os = "linux")]
-                    bind.interface,
-                )?)?;
-                Ok(Arc::from(boxed))
-            })?,
-        };
-        let make_endpoint = |socket: Arc<dyn H3UdpSocket>| -> QuicEndpoint {
-            let mut endpoint = QuicEndpoint::new(
-                quinn_proto::EndpointConfig::default(),
-                socket,
-                runtime.clone(),
-            );
-            endpoint.set_default_client_config(config.clone());
-            endpoint
+            Some(factory) => {
+                let (v4, v6) = shared_sockets(bind.local, |ip| factory.bind_shared(ip))?;
+                (
+                    v4.map_or(SharedSlot::Unavailable, SharedSlot::PendingFactory),
+                    v6.map_or(SharedSlot::Unavailable, SharedSlot::PendingFactory),
+                )
+            }
+            None => {
+                let (v4, v6) = shared_sockets(bind.local, |ip| {
+                    bind_udp(
+                        ip,
+                        #[cfg(target_os = "linux")]
+                        bind.interface,
+                    )
+                })?;
+                (
+                    v4.map_or(SharedSlot::Unavailable, SharedSlot::PendingStd),
+                    v6.map_or(SharedSlot::Unavailable, SharedSlot::PendingStd),
+                )
+            }
         };
         Ok(Self {
-            ipv4: ipv4.map(make_endpoint),
-            ipv6: ipv6.map(make_endpoint),
+            has_ipv4: !matches!(ipv4, SharedSlot::Unavailable),
+            has_ipv6: !matches!(ipv6, SharedSlot::Unavailable),
+            ipv4: parking_lot::Mutex::new(ipv4),
+            ipv6: parking_lot::Mutex::new(ipv6),
+            runtime,
+            client: config.clone(),
             max_field_section_size,
             sni_enabled,
         })
     }
 
-    pub(crate) fn for_addr(&self, addr: SocketAddr) -> Result<&QuicEndpoint, crate::AioductError> {
-        let endpoint = if addr.is_ipv4() {
+    #[cfg(all(test, feature = "tokio"))]
+    pub(crate) fn is_attached(&self, ipv4: bool) -> bool {
+        let slot = if ipv4 { &self.ipv4 } else { &self.ipv6 };
+        matches!(&*slot.lock(), SharedSlot::Attached(_))
+    }
+
+    /// Return the [`QuicEndpoint`] for `addr`'s address family, lazily
+    /// attaching the pre-bound socket and spawning its background receive shell
+    /// once on first use.
+    pub(crate) fn for_addr(&self, addr: SocketAddr) -> Result<QuicEndpoint, crate::AioductError> {
+        let slot = if addr.is_ipv4() {
             &self.ipv4
         } else {
             &self.ipv6
         };
-        endpoint.as_ref().ok_or_else(|| {
-            crate::AioductError::Io(crate::error::IoError::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!("no compatible HTTP/3 endpoint for {addr}"),
-            ))
-        })
+        let mut guard = slot.lock();
+        match &*guard {
+            SharedSlot::Attached(endpoint) => return Ok(endpoint.clone()),
+            SharedSlot::Unavailable => {
+                return Err(crate::AioductError::Io(crate::error::IoError::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("no compatible HTTP/3 endpoint for {addr}"),
+                )));
+            }
+            SharedSlot::PendingStd(_) | SharedSlot::PendingFactory(_) => {}
+        }
+
+        // Verify the active runtime context BEFORE taking ownership of the
+        // pre-bound socket so an out-of-runtime dial fails cleanly without
+        // discarding the socket for subsequent in-runtime dials.
+        self.runtime.ensure_spawn_context()?;
+
+        let pending = std::mem::replace(&mut *guard, SharedSlot::Unavailable);
+        let socket: Arc<dyn H3UdpSocket> = match pending {
+            SharedSlot::PendingStd(std_socket) => {
+                Arc::from(self.runtime.wrap_udp_socket(std_socket)?)
+            }
+            SharedSlot::PendingFactory(sock) => sock,
+            SharedSlot::Attached(endpoint) => {
+                *guard = SharedSlot::Attached(endpoint.clone());
+                return Ok(endpoint);
+            }
+            SharedSlot::Unavailable => {
+                return Err(crate::AioductError::Io(crate::error::IoError::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("no compatible HTTP/3 endpoint for {addr}"),
+                )));
+            }
+        };
+
+        let mut endpoint = QuicEndpoint::new(
+            quinn_proto::EndpointConfig::default(),
+            socket,
+            Arc::clone(&self.runtime),
+        );
+        endpoint.set_default_client_config(self.client.clone());
+        *guard = SharedSlot::Attached(endpoint.clone());
+        Ok(endpoint)
     }
 
     pub(super) async fn connect<R: RuntimePoll>(
@@ -257,7 +337,7 @@ impl SharedEndpoints {
     ) -> Result<HandshakeGuard, crate::AioductError> {
         let endpoint = self.for_addr(addr)?;
         let (lifetime, returned) = ticket.start()?;
-        let connecting = connect_endpoint(endpoint, addr, server_name);
+        let connecting = connect_endpoint(&endpoint, addr, server_name);
         let _ = returned.send(());
         let connecting = match connecting {
             Ok(connecting) => connecting,
@@ -311,6 +391,7 @@ impl super::ExclusiveConfig {
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<HandshakeGuard, crate::AioductError> {
+        self.runtime.ensure_spawn_context()?;
         let receipt = BindReceipt(Some(ticket.start()?));
         let bind_ip = local_bind_ip(self.local, addr);
         let (socket, mut receipt) = if let Some(factory) = self.socket_factory.clone() {
@@ -914,7 +995,7 @@ mod tests {
         )
         .unwrap();
         let connecting =
-            connect_endpoint(shared.for_addr(remote).unwrap(), remote, "localhost").unwrap();
+            connect_endpoint(&shared.for_addr(remote).unwrap(), remote, "localhost").unwrap();
         tokio::time::timeout(Duration::from_secs(5), connecting.driver().disposed())
             .await
             .unwrap();

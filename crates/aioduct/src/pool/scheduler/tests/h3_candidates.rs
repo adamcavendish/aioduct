@@ -25,7 +25,7 @@ fn build_quic_endpoint(tls: Arc<rustls::ClientConfig>, local: IpAddr) -> QuicEnd
     .unwrap() else {
         unreachable!()
     };
-    endpoints.for_addr((local, 0).into()).unwrap().clone()
+    endpoints.for_addr((local, 0).into()).unwrap()
 }
 
 // Each ingress has one client and forwards a single QUIC connection.
