@@ -5,8 +5,8 @@
 //! resolution (`ServiceBindingQuery`) through one inline, structured-concurrency
 //! loop with zero internal `dyn Future` erasure. UDP exchanges and custom-runtime
 //! fallback exchanges run with zero detached background tasks, while pooled
-//! TCP, DoT, DoH HTTP/2, and DoQ connections on built-in runtimes delegate to
-//! runtime-scoped drivers inside [`super::pool`]. `rustc` automatically
+//! TCP, DoT, DoH HTTP/2, DoH3, and DoQ connections on built-in runtimes delegate
+//! to runtime-scoped drivers inside [`super::pool`]. `rustc` automatically
 //! derives `Send` for poll-based transports (`tokio`, `smol`, `async-io`) and
 //! `!Send` for completion-based transports (`compio`).
 
@@ -32,7 +32,7 @@ use pin_project_lite::pin_project;
 
 use super::GetrandomDnsRng;
 use super::pool::DnsConnPool;
-#[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+#[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, FramedDnsQuery, IpFamily, UDP_RECV_BUF_LEN};
 use crate::AioductError;
@@ -40,11 +40,13 @@ use crate::clock::MonoClock;
 use crate::core::time::{MonoTime, Timeline, UnixTime};
 use crate::dns::DnsError;
 use crate::dns::addr_select::SourceAddressInfo;
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", feature = "doh3"))]
 use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(any(feature = "dot", feature = "doq"))]
 use crate::dns::config::ValidatedTlsServerName;
 use crate::dns::config::{CurrentSystemConfig, NameServer};
+#[cfg(any(feature = "doh", feature = "doh3"))]
+use crate::dns::doh_response::DohExchangeReply;
 use crate::dns::machine::exchange::{LookupTime, QueryTransport, QueryTransportKind};
 use crate::dns::machine::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupMode, LookupResult, RouteProbeId,
@@ -762,7 +764,7 @@ enum ExchangeStep<T: DnsTransport> {
         store_clock: StoreClock,
         pool: Arc<DnsConnPool>,
         mdns_interfaces: Arc<MdnsInterfaceCache>,
-        #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+        #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
         tls: Arc<DnsTlsConfig>,
     },
     /// Continue receiving on the same connected ephemeral UDP socket and owned
@@ -818,10 +820,11 @@ enum ExchangeStepOutcome<T: DnsTransport> {
         transport: QueryTransportKind,
         packet: Vec<u8>,
     },
-    #[cfg(feature = "doh")]
+    #[cfg(any(feature = "doh", feature = "doh3"))]
     DohPacket {
         id: ExchangeId,
         from: SocketAddr,
+        transport: QueryTransportKind,
         packet: Vec<u8>,
         age_secs: u32,
     },
@@ -904,7 +907,7 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
             store_clock,
             pool,
             mdns_interfaces,
-            #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+            #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             tls,
         } => match transport {
             QueryTransport::Udp => run_udp_start::<T>(id, server.addr, packet, deadline).await,
@@ -940,6 +943,17 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
                 id,
                 server: server.addr,
                 transport: QueryTransportKind::DoH,
+                error: DnsError::UnsupportedTransport,
+            },
+            #[cfg(feature = "doh3")]
+            QueryTransport::DoH3 { endpoint } => {
+                run_doh3_exchange::<T>(id, server.addr, endpoint, packet, deadline, tls, pool).await
+            }
+            #[cfg(not(feature = "doh3"))]
+            QueryTransport::DoH3 { .. } => ExchangeStepOutcome::TransportError {
+                id,
+                server: server.addr,
+                transport: QueryTransportKind::DoH3,
                 error: DnsError::UnsupportedTransport,
             },
             QueryTransport::Mdns => {
@@ -1649,6 +1663,48 @@ async fn run_dot_exchange<T: DnsTransport>(
     .await
 }
 
+#[cfg(any(feature = "doh", feature = "doh3"))]
+async fn run_doh_family_exchange<T, Fut>(
+    id: ExchangeId,
+    server_addr: SocketAddr,
+    transport: QueryTransportKind,
+    deadline: MonoDeadline,
+    exchange: impl FnOnce() -> Fut,
+) -> ExchangeStepOutcome<T>
+where
+    T: DnsTransport,
+    Fut: Future<Output = Result<DohExchangeReply, DnsError>>,
+{
+    if deadline.is_expired::<T>() {
+        return ExchangeStepOutcome::Timeout { id };
+    }
+    if let Err(error) = validate_server_target(server_addr) {
+        return ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport,
+            error,
+        };
+    }
+
+    match deadline.race::<T, _>(exchange()).await {
+        Some(Ok(reply)) => ExchangeStepOutcome::DohPacket {
+            id,
+            from: server_addr,
+            transport,
+            packet: reply.packet,
+            age_secs: reply.age_secs,
+        },
+        Some(Err(error)) => ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport,
+            error,
+        },
+        None => ExchangeStepOutcome::Timeout { id },
+    }
+}
+
 #[cfg(feature = "doh")]
 async fn run_doh_exchange<T: DnsTransport>(
     id: ExchangeId,
@@ -1659,42 +1715,26 @@ async fn run_doh_exchange<T: DnsTransport>(
     tls: Arc<DnsTlsConfig>,
     pool: Arc<DnsConnPool>,
 ) -> ExchangeStepOutcome<T> {
-    if deadline.is_expired::<T>() {
-        return ExchangeStepOutcome::Timeout { id };
-    }
-    if let Err(error) = validate_server_target(server_addr) {
-        return ExchangeStepOutcome::TransportError {
-            id,
-            server: server_addr,
-            transport: QueryTransportKind::DoH,
-            error,
-        };
-    }
+    run_doh_family_exchange::<T, _>(id, server_addr, QueryTransportKind::DoH, deadline, || {
+        T::pooled_doh_exchange(&pool, server_addr, &endpoint, &packet, &tls)
+    })
+    .await
+}
 
-    match deadline
-        .race::<T, _>(T::pooled_doh_exchange(
-            &pool,
-            server_addr,
-            &endpoint,
-            &packet,
-            &tls,
-        ))
-        .await
-    {
-        Some(Ok(reply)) => ExchangeStepOutcome::DohPacket {
-            id,
-            from: server_addr,
-            packet: reply.packet,
-            age_secs: reply.age_secs,
-        },
-        Some(Err(error)) => ExchangeStepOutcome::TransportError {
-            id,
-            server: server_addr,
-            transport: QueryTransportKind::DoH,
-            error,
-        },
-        None => ExchangeStepOutcome::Timeout { id },
-    }
+#[cfg(feature = "doh3")]
+async fn run_doh3_exchange<T: DnsTransport>(
+    id: ExchangeId,
+    server_addr: SocketAddr,
+    endpoint: Arc<ValidatedDohEndpoint>,
+    packet: Vec<u8>,
+    deadline: MonoDeadline,
+    tls: Arc<DnsTlsConfig>,
+    pool: Arc<DnsConnPool>,
+) -> ExchangeStepOutcome<T> {
+    run_doh_family_exchange::<T, _>(id, server_addr, QueryTransportKind::DoH3, deadline, || {
+        T::pooled_doh3_exchange(&pool, server_addr, &endpoint, &packet, &tls)
+    })
+    .await
 }
 
 #[cfg(feature = "doq")]
@@ -1871,6 +1911,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                             transport,
                             QueryTransport::DoT { .. }
                                 | QueryTransport::DoH { .. }
+                                | QueryTransport::DoH3 { .. }
                                 | QueryTransport::DoQ { .. }
                         );
                         let route_protected = !is_mdns
@@ -1899,7 +1940,12 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                             store_clock: lookup_clock.store,
                             pool: Arc::clone(&state.pool),
                             mdns_interfaces: Arc::clone(&state.mdns_interfaces),
-                            #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+                            #[cfg(any(
+                                feature = "dot",
+                                feature = "doh",
+                                feature = "doq",
+                                feature = "doh3"
+                            ))]
                             tls: Arc::clone(&state.tls),
                         })),
                     });
@@ -2213,10 +2259,11 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                     );
                 });
             }
-            #[cfg(feature = "doh")]
+            #[cfg(any(feature = "doh", feature = "doh3"))]
             DriverWake::Exchange(ExchangeStepOutcome::DohPacket {
                 id,
                 from,
+                transport,
                 packet,
                 age_secs,
             }) => {
@@ -2224,19 +2271,24 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 state.with_shared_state(|cache, tracker| {
                     let event_now = lookup_clock.sample::<T>();
                     let event_wall = sample_wall_time::<T>(dnssec_validating);
-                    machine.handle_event(
+                    let event = if transport == QueryTransportKind::DoH3 {
+                        LookupEvent::ExchangeDoh3Response {
+                            id,
+                            from,
+                            packet: &packet,
+                            age_secs,
+                            now: event_now,
+                        }
+                    } else {
                         LookupEvent::ExchangeDohResponse {
                             id,
                             from,
                             packet: &packet,
                             age_secs,
                             now: event_now,
-                        },
-                        cache,
-                        tracker,
-                        &mut rng,
-                        event_wall,
-                    );
+                        }
+                    };
+                    machine.handle_event(event, cache, tracker, &mut rng, event_wall);
                 });
             }
             DriverWake::Exchange(ExchangeStepOutcome::Timeout { id }) => {
@@ -2934,6 +2986,13 @@ mod tests {
                     crate::dns::config::parse_tls_server_name("dns.example").unwrap(),
                 ),
             },
+            #[cfg(not(feature = "doh3"))]
+            QueryTransport::DoH3 {
+                endpoint: Arc::new(
+                    crate::dns::config::parse_doh_endpoint_url("https://dns.example/dns-query")
+                        .unwrap(),
+                ),
+            },
         ];
         let pool = Arc::new(DnsConnPool::new());
         smol::block_on(async {
@@ -2946,7 +3005,12 @@ mod tests {
                     packet: vec![0u8; 12],
                     deadline,
                     store_clock: StoreClock::Transport(timeline),
-                    #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+                    #[cfg(any(
+                        feature = "dot",
+                        feature = "doh",
+                        feature = "doq",
+                        feature = "doh3"
+                    ))]
                     tls: Arc::new(DnsTlsConfig::default_lazy()),
                     pool: Arc::clone(&pool),
                     mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
@@ -2967,7 +3031,7 @@ mod tests {
         });
     }
 
-    #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+    #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
     #[test]
     fn encrypted_dns_step_guards_past_deadline_invalid_target_and_connect_timeout() {
         FakeRuntime::enter(|rt| {
@@ -3094,10 +3158,10 @@ mod tests {
                     assert_eq!(FakeRuntime::now(), doh_deadline);
                 }
 
-                #[cfg(feature = "doq")]
+                #[cfg(any(feature = "doq", feature = "doh3"))]
                 {
-                    struct SilentDoqTransport;
-                    impl DnsTransport for SilentDoqTransport {
+                    struct SilentQuicTransport;
+                    impl DnsTransport for SilentQuicTransport {
                         type UdpSocket = ();
                         type Sleep = crate::runtime::fake::FakeSleep;
                         type TcpStream = AsyncIoTcpStream;
@@ -3145,58 +3209,120 @@ mod tests {
                         }
                     }
 
-                    let doq_sni =
-                        Arc::new(crate::dns::config::parse_tls_server_name("dns.example").unwrap());
-                    assert!(matches!(
-                        run_doq_exchange::<SilentDoqTransport>(
-                            id,
-                            addr,
-                            Arc::clone(&doq_sni),
-                            vec![0u8; 12],
-                            past,
-                            Arc::clone(&tls),
-                            Arc::clone(&pool),
-                        )
-                        .await,
-                        ExchangeStepOutcome::Timeout { .. }
-                    ));
-                    assert!(matches!(
-                        run_doq_exchange::<SilentDoqTransport>(
-                            id,
-                            invalid,
-                            Arc::clone(&doq_sni),
-                            vec![0u8; 12],
-                            MonoDeadline::new(
-                                timeline,
-                                timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
-                            ),
-                            Arc::clone(&tls),
-                            Arc::clone(&pool),
-                        )
-                        .await,
-                        ExchangeStepOutcome::TransportError {
-                            transport: QueryTransportKind::DoQ,
-                            error: DnsError::InvalidServerTarget { .. },
-                            ..
-                        }
-                    ));
-                    // Silent UDP peer under FakeRuntime drives QUIC Initial PTO timers
-                    // strictly on FakeRuntime's virtual clock and expires at `doq_deadline`.
-                    let doq_deadline = FakeRuntime::now() + Duration::from_secs(3);
-                    assert!(matches!(
-                        run_doq_exchange::<SilentDoqTransport>(
-                            id,
-                            addr,
-                            doq_sni,
-                            vec![0u8; 12],
-                            MonoDeadline::new(timeline, timeline.at(doq_deadline)),
-                            Arc::clone(&tls),
-                            Arc::clone(&pool),
-                        )
-                        .await,
-                        ExchangeStepOutcome::Timeout { .. }
-                    ));
-                    assert_eq!(FakeRuntime::now(), doq_deadline);
+                    #[cfg(feature = "doq")]
+                    {
+                        let doq_sni = Arc::new(
+                            crate::dns::config::parse_tls_server_name("dns.example").unwrap(),
+                        );
+                        assert!(matches!(
+                            run_doq_exchange::<SilentQuicTransport>(
+                                id,
+                                addr,
+                                Arc::clone(&doq_sni),
+                                vec![0u8; 12],
+                                past,
+                                Arc::clone(&tls),
+                                Arc::clone(&pool),
+                            )
+                            .await,
+                            ExchangeStepOutcome::Timeout { .. }
+                        ));
+                        assert!(matches!(
+                            run_doq_exchange::<SilentQuicTransport>(
+                                id,
+                                invalid,
+                                Arc::clone(&doq_sni),
+                                vec![0u8; 12],
+                                MonoDeadline::new(
+                                    timeline,
+                                    timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
+                                ),
+                                Arc::clone(&tls),
+                                Arc::clone(&pool),
+                            )
+                            .await,
+                            ExchangeStepOutcome::TransportError {
+                                transport: QueryTransportKind::DoQ,
+                                error: DnsError::InvalidServerTarget { .. },
+                                ..
+                            }
+                        ));
+                        // Silent UDP peer under FakeRuntime drives QUIC Initial PTO timers
+                        // strictly on FakeRuntime's virtual clock and expires at `doq_deadline`.
+                        let doq_deadline = FakeRuntime::now() + Duration::from_secs(3);
+                        assert!(matches!(
+                            run_doq_exchange::<SilentQuicTransport>(
+                                id,
+                                addr,
+                                doq_sni,
+                                vec![0u8; 12],
+                                MonoDeadline::new(timeline, timeline.at(doq_deadline)),
+                                Arc::clone(&tls),
+                                Arc::clone(&pool),
+                            )
+                            .await,
+                            ExchangeStepOutcome::Timeout { .. }
+                        ));
+                        assert_eq!(FakeRuntime::now(), doq_deadline);
+                    }
+
+                    #[cfg(feature = "doh3")]
+                    {
+                        let doh3_ep = Arc::new(
+                            crate::dns::config::parse_doh_endpoint_url(
+                                "https://dns.example/dns-query",
+                            )
+                            .unwrap(),
+                        );
+                        assert!(matches!(
+                            run_doh3_exchange::<SilentQuicTransport>(
+                                id,
+                                addr,
+                                Arc::clone(&doh3_ep),
+                                vec![0u8; 12],
+                                past,
+                                Arc::clone(&tls),
+                                Arc::clone(&pool),
+                            )
+                            .await,
+                            ExchangeStepOutcome::Timeout { .. }
+                        ));
+                        assert!(matches!(
+                            run_doh3_exchange::<SilentQuicTransport>(
+                                id,
+                                invalid,
+                                Arc::clone(&doh3_ep),
+                                vec![0u8; 12],
+                                MonoDeadline::new(
+                                    timeline,
+                                    timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
+                                ),
+                                Arc::clone(&tls),
+                                Arc::clone(&pool),
+                            )
+                            .await,
+                            ExchangeStepOutcome::TransportError {
+                                transport: QueryTransportKind::DoH3,
+                                error: DnsError::InvalidServerTarget { .. },
+                                ..
+                            }
+                        ));
+                        let doh3_deadline = FakeRuntime::now() + Duration::from_secs(3);
+                        assert!(matches!(
+                            run_doh3_exchange::<SilentQuicTransport>(
+                                id,
+                                addr,
+                                doh3_ep,
+                                vec![0u8; 12],
+                                MonoDeadline::new(timeline, timeline.at(doh3_deadline)),
+                                Arc::clone(&tls),
+                                Arc::clone(&pool),
+                            )
+                            .await,
+                            ExchangeStepOutcome::Timeout { .. }
+                        ));
+                        assert_eq!(FakeRuntime::now(), doh3_deadline);
+                    }
                 }
             });
             assert_eq!(rt.pending_timers(), 0);

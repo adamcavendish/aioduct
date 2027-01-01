@@ -1318,12 +1318,13 @@ fn build_lookup_input(u: &mut Unstructured<'_>) -> arbitrary::Result<StructuredL
 }
 
 fn gen_server_spec(u: &mut Unstructured<'_>, idx: u8) -> arbitrary::Result<FuzzServerSpec> {
-    let protocol = match u.int_in_range(0u8..=4)? {
+    let protocol = match u.int_in_range(0u8..=5)? {
         0 => FuzzServerProtocol::Udp,
         1 => FuzzServerProtocol::Tcp,
         2 => FuzzServerProtocol::DoT,
         3 => FuzzServerProtocol::DoH,
-        _ => FuzzServerProtocol::DoQ,
+        4 => FuzzServerProtocol::DoQ,
+        _ => FuzzServerProtocol::DoH3,
     };
     let initial_health = match u.int_in_range(0u8..=4)? {
         0 => FuzzServerHealth::Fresh,

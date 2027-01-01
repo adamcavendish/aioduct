@@ -80,6 +80,10 @@ impl EndpointDiscoveryErrorKind {
                 ..
             } => Self::Transient,
             DnsError::Connect { kind, .. } | DnsError::Io { kind, .. } => Self::Io(*kind),
+            DnsError::Http {
+                kind: DnsHttpKind::StreamReset { reason: Some(code) },
+                ..
+            } if *code == crate::error::HttpProtocolError::H3_VERSION_FALLBACK => Self::Permanent,
             DnsError::UnexpectedEof
             | DnsError::Http {
                 kind:

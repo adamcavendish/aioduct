@@ -304,6 +304,35 @@ impl SignedHierarchy {
         MockReply::noerror(Vec::new()).with_authorities(auth)
     }
 
+    #[cfg(feature = "doh3")]
+    fn signed_nxdomain_with_soa(&self, soa_ttl: u32, soa_minimum: u32) -> MockReply {
+        // Signed NSEC spanning `example.` -> `zzzz.example.` proves both
+        // nonexistent `missing.example.` and nonexistent wildcard `*.example.`
+        // (RFC 4035 §3.1.3.2).
+        let mut nsec_rdata = Vec::new();
+        encode_canonical_wire_name("zzzz.example.", &mut nsec_rdata);
+        nsec_rdata.extend_from_slice(&encode_nsec_type_bitmap(&[
+            TYPE_NS, TYPE_SOA, TYPE_RRSIG, TYPE_NSEC,
+        ]));
+        let mut auth = self.signed_rr(
+            &self.example,
+            "example.",
+            TYPE_SOA,
+            soa_ttl,
+            encode_soa_rdata("example.", soa_minimum),
+            SignatureMode::Valid,
+        );
+        auth.extend(self.signed_rr(
+            &self.example,
+            "example.",
+            TYPE_NSEC,
+            soa_ttl,
+            nsec_rdata,
+            SignatureMode::Valid,
+        ));
+        MockReply::nxdomain_with_soa("example.", soa_minimum).with_authorities(auth)
+    }
+
     fn answer_chain(&self, q: &ParsedQuery) -> Option<MockReply> {
         match (q.qname_lower.as_str(), q.qtype) {
             (".", TYPE_DNSKEY) => Some(MockReply::noerror(self.signed_rr(
@@ -1153,4 +1182,168 @@ mod doq_dnssec {
 
     #[cfg(feature = "compio")]
     doq_dnssec_test!(compio_doq_dnssec_validation, CompioRuntime);
+}
+
+#[cfg(feature = "doh3")]
+mod doh3_dnssec {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use aioduct::dns::{
+        DnsConfig, DnsError, DnsResolver, DnssecPolicy, DnssecValidationKind, LookupSource,
+        NameServer,
+    };
+    use aioduct::{
+        AddressFamily, EndpointOutcome, EndpointQuery, EndpointSelection, Resolve, ResolveRequest,
+        RuntimeCompletion,
+    };
+    use futures_util::StreamExt;
+
+    use super::super::mock_tls_server::{Doh3AlpnMode, MockDoh3Reply, MockDoh3Server};
+    use super::{MockReply, SignatureMode, SignedHierarchy, TYPE_A};
+
+    macro_rules! doh3_dnssec_test {
+        ($fn_name:ident, $runtime:ident) => {
+            #[test]
+            fn $fn_name() {
+                let hierarchy = Arc::new(SignedHierarchy::new());
+                let h = Arc::clone(&hierarchy);
+                let doh3 =
+                    MockDoh3Server::spawn(&["dnssec.doh3.test"], Doh3AlpnMode::H3, move |req| {
+                        if let Some(reply) = h.answer_chain(&req.query) {
+                            return MockDoh3Reply::ok(reply).with_age("15");
+                        }
+                        match (req.query.qname_lower.as_str(), req.query.qtype) {
+                            ("secure.example.", TYPE_A) => {
+                                MockDoh3Reply::ok(MockReply::noerror(h.signed_rr(
+                                    &h.example,
+                                    "secure.example.",
+                                    TYPE_A,
+                                    60,
+                                    Ipv4Addr::new(192, 0, 2, 177).octets().to_vec(),
+                                    SignatureMode::Valid,
+                                )))
+                                .with_age("15")
+                            }
+                            ("bogus.example.", TYPE_A) => {
+                                MockDoh3Reply::ok(MockReply::noerror(h.signed_rr(
+                                    &h.example,
+                                    "bogus.example.",
+                                    TYPE_A,
+                                    60,
+                                    Ipv4Addr::new(192, 0, 2, 178).octets().to_vec(),
+                                    SignatureMode::Tampered,
+                                )))
+                            }
+                            ("missing.example.", TYPE_A) => {
+                                MockDoh3Reply::ok(h.signed_nxdomain_with_soa(120, 60))
+                                    .with_age("15")
+                            }
+                            _ => MockDoh3Reply::ok(MockReply::nxdomain_with_soa("example.", 30)),
+                        }
+                    });
+
+                let cfg = DnsConfig::from_name_servers([NameServer::doh3(
+                    doh3.addr(),
+                    "https://dnssec.doh3.test/dns-query",
+                )
+                .unwrap()])
+                .with_lookup_order([LookupSource::Dns])
+                .with_timeout(Duration::from_secs(3))
+                .with_attempts(1)
+                .with_cache_max_entries(0)
+                .with_dnssec(DnssecPolicy::Validate)
+                .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+                let resolver = DnsResolver::builder()
+                    .config(cfg)
+                    .tls(doh3.trusted_connector())
+                    .build()
+                    .unwrap();
+
+                aioduct::runtime::$runtime::block_on(async {
+                    // 1. Positive signed A with TTL=60 and HTTP Age=15 validates
+                    //    cryptographically first, then deducts Age (~45s remaining).
+                    let mut pos_stream = resolver
+                        .resolve_endpoints(EndpointQuery {
+                            host: "secure.example.".to_owned(),
+                            port: 443,
+                            address_family: AddressFamily::Ipv4Only,
+                            selection: EndpointSelection::Initial,
+                            timeout: Some(Duration::from_secs(5)),
+                        })
+                        .drive::<aioduct::runtime::$runtime>();
+                    let pos_update = pos_stream.next().await.unwrap().unwrap();
+                    assert_eq!(
+                        pos_update.outcome,
+                        EndpointOutcome::Addresses(vec![
+                            "192.0.2.177:443".parse::<SocketAddr>().unwrap()
+                        ])
+                    );
+                    let pos_ttl = pos_update
+                        .ttl
+                        .expect("positive DNSSEC DoH3 answer must carry TTL");
+                    assert!(
+                        pos_ttl >= Duration::from_secs(43) && pos_ttl <= Duration::from_secs(47),
+                        "expected ~45s remaining TTL after Age=15 deduction, got {pos_ttl:?}"
+                    );
+
+                    // 2. Signed NXDOMAIN with SOA MINIMUM=60 and HTTP Age=15 validates
+                    //    NSEC proof first, then deducts Age (~45s remaining).
+                    let mut nx_stream = resolver
+                        .resolve_endpoints(EndpointQuery {
+                            host: "missing.example.".to_owned(),
+                            port: 443,
+                            address_family: AddressFamily::Ipv4Only,
+                            selection: EndpointSelection::Initial,
+                            timeout: Some(Duration::from_secs(5)),
+                        })
+                        .drive::<aioduct::runtime::$runtime>();
+                    let nx_update = nx_stream.next().await.unwrap().unwrap();
+                    assert_eq!(nx_update.outcome, EndpointOutcome::NxDomain);
+                    let nx_ttl = nx_update
+                        .ttl
+                        .expect("signed NXDOMAIN over DoH3 must carry TTL");
+                    assert!(
+                        nx_ttl >= Duration::from_secs(43) && nx_ttl <= Duration::from_secs(47),
+                        "expected ~45s negative TTL after Age=15 deduction, got {nx_ttl:?}"
+                    );
+
+                    // 3. Tampered RRSIG fails closed with SignatureVerificationFailed.
+                    let bad = resolver
+                        .resolve(
+                            ResolveRequest::new("bogus.example.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<aioduct::runtime::$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        bad.dns().and_then(DnsError::dnssec_validation_kind),
+                        Some(DnssecValidationKind::SignatureVerificationFailed)
+                    );
+                })
+                .unwrap();
+
+                // Verify DNSSEC DO=1/CD=1 + Message ID 0 + Age deduction composed cleanly on 1 DoH3 conn!
+                let requests = doh3.requests();
+                assert!(!requests.is_empty());
+                assert_eq!(doh3.accepted_connections(), 1);
+                for req in &requests {
+                    assert!(req.query.dnssec_ok);
+                    assert!(req.query.cd);
+                    assert_eq!(req.query.txid, 0);
+                }
+            }
+        };
+    }
+
+    #[cfg(feature = "tokio")]
+    doh3_dnssec_test!(tokio_doh3_dnssec_validation, TokioRuntime);
+
+    #[cfg(feature = "smol")]
+    doh3_dnssec_test!(smol_doh3_dnssec_validation, SmolRuntime);
+
+    #[cfg(feature = "compio")]
+    doh3_dnssec_test!(compio_doh3_dnssec_validation, CompioRuntime);
 }

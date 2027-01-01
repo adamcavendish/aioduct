@@ -15,7 +15,7 @@ use super::cache::{DnsCache, DnsCacheConfig, SharedDnsCache};
 use super::config::{DnsConfig, SystemConfigSnapshot};
 use super::driver::MdnsInterfaceCache;
 use super::driver::pool::DnsConnPool;
-#[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+#[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
 use super::driver::tls::DnsTlsConfig;
 use super::machine::lookup::LookupMachineConfig;
 use super::servers::{ServerTracker, SharedServerTracker};
@@ -53,9 +53,9 @@ pub(super) enum ResolverClock {
 /// is driven on a runtime.
 ///
 /// Always `Send + Sync + 'static`: holds no runtime handles; pooled TCP, DoT,
-/// DoH, and DoQ connections live inside [`DnsConnPool`] scoped to the resolver
-/// and calling runtime and are torn down automatically on resolver or runtime
-/// drop.
+/// DoH, DoQ, and DoH3 connections live inside [`DnsConnPool`] scoped to the
+/// resolver and calling runtime and are torn down automatically on resolver or
+/// runtime drop.
 pub(crate) struct DnsResolverState {
     pub(crate) system_config: SystemConfig,
     pub(crate) cache: SharedDnsCache,
@@ -64,7 +64,7 @@ pub(crate) struct DnsResolverState {
     pub(crate) pool: Arc<DnsConnPool>,
     pub(crate) mdns_interfaces: Arc<MdnsInterfaceCache>,
     pub(super) clock: ResolverClock,
-    #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+    #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
     pub(crate) tls: Arc<DnsTlsConfig>,
 }
 
@@ -129,7 +129,7 @@ impl DnsResolverState {
             pool: Arc::new(DnsConnPool::new()),
             mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
             clock: ResolverClock::TransportLazy(OnceLock::new()),
-            #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+            #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
         })
     }
@@ -146,8 +146,8 @@ impl DnsResolverState {
     }
 
     /// Return `true` when `request` will initially route over cryptographically
-    /// protected DNS (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, or DoQ)
-    /// per RFC 9460 §3.1.
+    /// protected DNS (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, DoQ, or
+    /// DoH3) per RFC 9460 §3.1.
     #[cfg(feature = "rustls")]
     pub(crate) fn is_resolve_pre_query_protected(&self, request: &ResolveRequest) -> bool {
         let current = self.system_config.current();
@@ -159,8 +159,8 @@ impl DnsResolverState {
     }
 
     /// Return `true` when `query` will initially route over cryptographically
-    /// protected DNS (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, or DoQ)
-    /// per RFC 9460 §3.1.
+    /// protected DNS (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, DoQ, or
+    /// DoH3) per RFC 9460 §3.1.
     #[cfg(feature = "rustls")]
     pub(crate) fn is_service_binding_pre_query_protected(
         &self,
@@ -192,8 +192,8 @@ impl DnsResolverState {
 ///
 /// Defaults to the operating system's DNS configuration with lazy, async-safe
 /// reloading (at most once every 5 seconds). Call [`config`](Self::config) to
-/// supply an explicit static [`DnsConfig`], and (with the `dot`, `doh`, or
-/// `doq` feature) `tls` to supply a custom TLS connector for encrypted DNS
+/// supply an explicit static [`DnsConfig`], and (with the `dot`, `doh`, `doq`,
+/// or `doh3` feature) `tls` to supply a custom TLS connector for encrypted DNS
 /// transports.
 ///
 /// Finish with [`build`](Self::build) for a portable cross-runtime
@@ -205,7 +205,7 @@ impl DnsResolverState {
 #[must_use = "a DnsResolverBuilder does nothing unless you call `.build()` or `.build_for_runtime()`"]
 pub struct DnsResolverBuilder {
     config: Option<Box<DnsConfig>>,
-    #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+    #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
     tls: Option<crate::tls::RustlsConnector>,
 }
 
@@ -226,7 +226,7 @@ impl fmt::Debug for DnsResolverBuilder {
                 dbg.field("config", config);
             }
         }
-        #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+        #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
         dbg.field("custom_tls", &self.tls.is_some());
         dbg.finish()
     }
@@ -238,7 +238,7 @@ impl DnsResolverBuilder {
     pub fn new() -> Self {
         Self {
             config: None,
-            #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+            #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             tls: None,
         }
     }
@@ -251,14 +251,14 @@ impl DnsResolverBuilder {
     }
 
     /// Configure the TLS connector used for encrypted DNS transports
-    /// (DNS-over-TLS, DNS-over-HTTPS, and DNS-over-QUIC).
+    /// (DNS-over-TLS, DNS-over-HTTPS, DNS-over-QUIC, and DNS-over-HTTP/3).
     ///
-    /// Requires the `dot`, `doh`, or `doq` feature. By default, encrypted DNS
-    /// queries use standard WebPKI root certificates independently of any
-    /// origin HTTP client TLS settings. Protocol-specific ALPN values (`dot`
-    /// for DoT; `h2`/`http/1.1` for DoH; `doq` for DoQ) are derived
-    /// automatically from `connector`.
-    #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+    /// Requires the `dot`, `doh`, `doq`, or `doh3` feature. By default,
+    /// encrypted DNS queries use standard WebPKI root certificates
+    /// independently of any origin HTTP client TLS settings. Protocol-specific
+    /// ALPN values (`dot` for DoT; `h2`/`http/1.1` for DoH; `doq` for DoQ;
+    /// `h3` for DoH3) are derived automatically from `connector`.
+    #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
     pub fn tls(mut self, connector: crate::tls::RustlsConnector) -> Self {
         self.tls = Some(connector);
         self
@@ -310,7 +310,7 @@ impl DnsResolverBuilder {
             Some(boxed) => static_system_config(*boxed),
         };
 
-        #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+        #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
         let tls = Arc::new(match self.tls {
             Some(connector) => DnsTlsConfig::from_connector(&connector),
             None => DnsTlsConfig::default_lazy(),
@@ -320,7 +320,7 @@ impl DnsResolverBuilder {
             system_config,
             cache_max_entries,
             clock,
-            #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+            #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             tls,
         ))
     }
@@ -335,15 +335,15 @@ fn static_system_config(mut config: DnsConfig) -> (SystemConfig, usize) {
 
 /// Runtime-agnostic DNS stub resolver supporting UDP, automatic TCP
 /// fallback, optional Multicast DNS, optional DNS-over-TLS (`dot`),
-/// DNS-over-HTTPS (`doh`), DNS-over-QUIC (`doq`), and client-side DNSSEC
-/// validation (`dnssec`), positive/negative/zone-trust caching, split-DNS
-/// routing, streaming endpoint discovery, and RFC 9460 SVCB / HTTPS
-/// service-binding resolution.
+/// DNS-over-HTTPS (`doh`), DNS-over-QUIC (`doq`), DNS-over-HTTP/3 (`doh3`),
+/// and client-side DNSSEC validation (`dnssec`), positive/negative/zone-trust
+/// caching, split-DNS routing, streaming endpoint discovery, and RFC 9460
+/// SVCB / HTTPS service-binding resolution.
 ///
 /// `DnsResolver<D>` holds no runtime handles and is always
-/// `Clone + Send + Sync + 'static`. Pooled TCP, DoT, DoH, and DoQ connections
-/// are managed internally per resolver and calling runtime scope and torn down
-/// on resolver or runtime drop.
+/// `Clone + Send + Sync + 'static`. Pooled TCP, DoT, DoH, DoQ, and DoH3
+/// connections are managed internally per resolver and calling runtime scope
+/// and torn down on resolver or runtime drop.
 ///
 /// # Clock Domain
 ///
@@ -406,6 +406,12 @@ fn static_system_config(mut config: DnsConfig) -> (SystemConfig, usize) {
 ///   follow-up lookups over one TLS session, automatically retiring on
 ///   `GOAWAY` or idle timeout; HTTP/1.1 DoH connections reuse keep-alive
 ///   sessions sequentially.
+/// - **DoH3 (RFC 8484 over RFC 9114)**: QUIC + HTTP/3 connections coalesce
+///   concurrent cold dials, multiplex independent DNS `POST` queries onto
+///   separate client-initiated bidirectional QUIC streams using ALPN `"h3"`,
+///   retire cleanly on `GOAWAY` or idle timeout while allowing in-flight
+///   streams below `last_stream_id` to complete, and cancel individual
+///   timed-out streams with `STOP_SENDING` (`H3_REQUEST_CANCELLED`).
 /// - **DoQ (RFC 9250 §§4.2, 5.5.1)**: QUIC connections coalesce concurrent
 ///   cold dials, multiplex independent DNS transactions onto separate
 ///   client-initiated bidirectional QUIC streams without head-of-line
@@ -485,7 +491,7 @@ impl DnsResolver<SystemClock> {
             system_config,
             cache_max_entries,
             ResolverClock::System,
-            #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+            #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             Arc::new(DnsTlsConfig::default_lazy()),
         )
     }
@@ -497,7 +503,7 @@ impl DnsResolver<SystemClock> {
             system_config,
             cache_max_entries,
             ResolverClock::System,
-            #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+            #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             Arc::new(DnsTlsConfig::default_lazy()),
         )
     }
@@ -561,15 +567,15 @@ impl<R: RuntimeCompletion> DnsResolver<R> {
     }
 
     /// Infallible internal constructor used by `HttpEngineBuilder::dns`,
-    /// `dns_over_https`, `dns_over_tls`, and `dns_over_quic` to create a
-    /// client-owned runtime-bound resolver.
+    /// `dns_over_https`, `dns_over_http3`, `dns_over_tls`, and `dns_over_quic`
+    /// to create a client-owned runtime-bound resolver.
     pub(crate) fn from_config_for_runtime_internal(config: DnsConfig) -> Self {
         let (system_config, cache_max_entries) = static_system_config(config);
         Self::from_parts(
             system_config,
             cache_max_entries,
             ResolverClock::Runtime(OnceMonoClock::for_runtime::<R>()),
-            #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+            #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             Arc::new(DnsTlsConfig::default_lazy()),
         )
     }
@@ -582,7 +588,7 @@ impl<R: RuntimeCompletion> DnsResolver<R> {
             system_config,
             cache_max_entries,
             ResolverClock::Runtime(OnceMonoClock::for_runtime::<R>()),
-            #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+            #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             Arc::new(DnsTlsConfig::default_lazy()),
         )
     }
@@ -593,7 +599,9 @@ impl<D> DnsResolver<D> {
         system_config: SystemConfig,
         cache_max_entries: usize,
         clock: ResolverClock,
-        #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))] tls: Arc<DnsTlsConfig>,
+        #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))] tls: Arc<
+            DnsTlsConfig,
+        >,
     ) -> Self {
         let cache =
             SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(cache_max_entries));
@@ -606,7 +614,7 @@ impl<D> DnsResolver<D> {
             pool: Arc::new(DnsConnPool::new()),
             mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
             clock,
-            #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+            #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             tls,
         });
         Self {
@@ -786,7 +794,7 @@ mod tests {
         assert!(matches!(sys_resolver.state.clock, ResolverClock::System));
     }
 
-    #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+    #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
     #[test]
     fn builder_with_tls_configures_system_and_runtime_resolvers() {
         let server = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53))).unwrap();

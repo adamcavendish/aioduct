@@ -3085,6 +3085,46 @@ fn build_inner_wires_runtime_bound_dns_resolver_and_shortcuts() {
             .expect("builder with .dns_over_https() must build outside FakeRuntime");
         assert!(doh_engine.inner.core.resolver.is_some());
     }
+    #[cfg(feature = "doh3")]
+    {
+        let doh3_engine =
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .dns_over_http3(Ipv4Addr::new(1, 1, 1, 1).into(), "cloudflare-dns.com")
+            .unwrap()
+            .build()
+            .expect("builder with .dns_over_http3() must build outside FakeRuntime");
+        assert!(doh3_engine.inner.core.resolver.is_some());
+
+        let doh3_v6 =
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .dns_over_http3(
+                "2606:4700:4700::1111".parse::<IpAddr>().unwrap(),
+                "cloudflare-dns.com",
+            )
+            .unwrap()
+            .build()
+            .expect("IPv6 .dns_over_http3() must build outside FakeRuntime");
+        assert!(doh3_v6.inner.core.resolver.is_some());
+
+        assert!(matches!(
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .dns_over_http3(Ipv4Addr::UNSPECIFIED.into(), "cloudflare-dns.com"),
+            Err(AioductError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .dns_over_http3(Ipv4Addr::new(1, 1, 1, 1).into(), "bad host"),
+            Err(AioductError::InvalidUrl(_))
+        ));
+    }
 
     FakeRuntime::enter(|rt| {
         // Check `.dns(cfg)` cache expires with FakeRuntime virtual clock.

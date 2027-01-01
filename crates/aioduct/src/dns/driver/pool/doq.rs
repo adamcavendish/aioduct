@@ -40,15 +40,15 @@ use crate::core::time::{MonoTime, Timeline};
 use crate::dns::config::ValidatedTlsServerName;
 use crate::dns::doq_proto::{DOQ_ALPN, DoqStreamDecoder, validate_doq_port};
 use crate::dns::driver::doq::{
-    CloseOnDropQuic, DoqStreamWriter, REASON_UNEXPECTED_SERVER_STREAM,
-    REASON_UNEXPECTED_STOP_SENDING, RecvProgress, SendProgress, clamp_doq_idle_timeout,
-    doq_code_varint, doq_transport_config, drive_doq_stream_recv, forbidden_server_stream_error,
-    stream_reset_error, unexpected_stop_sending_error,
+    REASON_UNEXPECTED_SERVER_STREAM, REASON_UNEXPECTED_STOP_SENDING, RecvProgress, doq_code_varint,
+    doq_transport_config, drive_doq_stream_recv, forbidden_server_stream_error, stream_reset_error,
+    unexpected_stop_sending_error,
 };
 use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
 use crate::dns::driver::quic::{
-    DnsQuicProto, EstablishedDnsQuic, MAX_CLOSE_FLUSH_PACKETS, QuicSessionHandler,
-    build_dns_quic_client_config, close_and_flush_dns_quic, close_and_try_flush_dns_quic_sync,
+    CloseOnDropQuic, DnsQuicProto, EstablishedDnsQuic, MAX_CLOSE_FLUSH_PACKETS, QuicSessionHandler,
+    QuicStreamWriter, SendProgress, build_dns_quic_client_config, clamp_dns_quic_idle_timeout,
+    close_and_flush_dns_quic, close_and_try_flush_dns_quic_sync, compute_usable_quic_idle_window,
     connect_dns_quic, drive_dns_quic, flush_pending_transmits,
 };
 use crate::dns::driver::tls::DnsTlsConfig;
@@ -152,7 +152,7 @@ struct PendingDoqQuery {
 
 struct ActiveDoqStream {
     query_id: u64,
-    writer: DoqStreamWriter,
+    writer: QuicStreamWriter,
     reuse: ConnReuse,
     decoder: Option<DoqStreamDecoder>,
     reply: ReplySender<DoqSendOutcome>,
@@ -290,15 +290,6 @@ impl DoqMuxHandle {
     }
 }
 
-/// Compute the usable idle safety margin for RFC 9250 §4.4 connection reuse.
-fn compute_usable_idle_window(idle_timeout: Duration) -> Duration {
-    if idle_timeout >= Duration::from_secs(2) {
-        idle_timeout.saturating_sub(Duration::from_secs(1))
-    } else {
-        idle_timeout / 2
-    }
-}
-
 /// Pair a new [`DoqMuxHandle`] with its owning [`DoqMuxDriver`] for an
 /// established DoQ QUIC session, clamping the effective idle timeout to the
 /// minimum of our local policy and the server's negotiated `max_idle_timeout`
@@ -317,7 +308,7 @@ where
     let id = next_pool_id();
     let created_at = T::now();
     let timeline = Timeline::new(created_at);
-    let clamped_local_idle = clamp_doq_idle_timeout(idle_timeout);
+    let clamped_local_idle = clamp_dns_quic_idle_timeout(idle_timeout);
     let effective_idle = established
         .proto
         .peer_max_idle_timeout()
@@ -329,7 +320,7 @@ where
         last_server_activity: established.proto.last_server_activity,
         last_dns_activity: created_at,
         active_streams: 0,
-        usable_idle_window: compute_usable_idle_window(effective_idle),
+        usable_idle_window: compute_usable_quic_idle_window(effective_idle),
         stream_credit_exhausted: false,
         retire_requested: false,
         closed: false,
@@ -530,7 +521,7 @@ impl<T: DnsTransport> PooledDoqHandler<T> {
             };
             self.record_dns_activity(now);
 
-            let mut writer = DoqStreamWriter::new(pending.frame);
+            let mut writer = QuicStreamWriter::new_with_fin(pending.frame);
             match writer.drive(proto, stream_id) {
                 SendProgress::Complete | SendProgress::Blocked => {
                     self.active.insert(
@@ -859,7 +850,12 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
         }
     }
 
-    fn on_terminal_error(&mut self, error: DnsError, _now: Instant) -> Self::Output {
+    fn on_terminal_error(
+        &mut self,
+        _proto: &mut DnsQuicProto,
+        error: DnsError,
+        _now: Instant,
+    ) -> Self::Output {
         DoqDriverExit::Terminal(error)
     }
 }
@@ -889,6 +885,7 @@ where
         let mut session = CloseOnDropQuic::<T> {
             sock,
             proto,
+            close_code: doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
             closed: false,
         };
         let mut handler = PooledDoqHandler::<T> {
@@ -1092,15 +1089,15 @@ mod tests {
     #[test]
     fn compute_usable_idle_window_leaves_safety_margin_below_idle_timeout() {
         assert_eq!(
-            compute_usable_idle_window(Duration::from_secs(30)),
+            compute_usable_quic_idle_window(Duration::from_secs(30)),
             Duration::from_secs(29)
         );
         assert_eq!(
-            compute_usable_idle_window(Duration::from_secs(2)),
+            compute_usable_quic_idle_window(Duration::from_secs(2)),
             Duration::from_secs(1)
         );
         assert_eq!(
-            compute_usable_idle_window(Duration::from_millis(800)),
+            compute_usable_quic_idle_window(Duration::from_millis(800)),
             Duration::from_millis(400)
         );
     }

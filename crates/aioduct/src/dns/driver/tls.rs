@@ -1,12 +1,12 @@
 //! Internal protocol-specific TLS configuration and handshake helpers for
-//! DNS-over-TLS (RFC 7858), DNS-over-HTTPS (RFC 8484), and DNS-over-QUIC
-//! (RFC 9250).
+//! DNS-over-TLS (RFC 7858), DNS-over-HTTPS (RFC 8484), DNS-over-QUIC
+//! (RFC 9250), and DNS-over-HTTP/3 (RFC 8484 over RFC 9114).
 //!
 //! Strictly `pub(crate)` / `pub(super)`: callers supply [`RustlsConnector`] on
 //! [`DnsResolverBuilder::tls`](crate::dns::DnsResolverBuilder::tls), and this module
 //! lazily derives ALPN-isolated `rustls::ClientConfig`s (`dot` for DoT;
-//! `h2`/`http/1.1` for DoH; `doq` for DoQ) while keeping plain UDP/TCP lookups
-//! free of TLS initialization cost.
+//! `h2`/`http/1.1` for DoH; `doq` for DoQ; `h3` for DoH3) while keeping plain
+//! UDP/TCP lookups free of TLS initialization cost.
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +18,8 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(any(feature = "dot", feature = "doh"))]
 use super::transport::DnsTransport;
+#[cfg(feature = "doh3")]
+use crate::dns::doh3_proto::DOH3_ALPN;
 #[cfg(feature = "doq")]
 use crate::dns::doq_proto::DOQ_ALPN;
 #[cfg(any(feature = "dot", feature = "doh"))]
@@ -47,13 +49,16 @@ static DEFAULT_DOT_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new()
 static DEFAULT_DOH_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 #[cfg(feature = "doq")]
 static DEFAULT_DOQ_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+#[cfg(feature = "doh3")]
+static DEFAULT_DOH3_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
 fn default_base_client_config() -> &'static Arc<rustls::ClientConfig> {
     DEFAULT_BASE_CONFIG.get_or_init(|| Arc::clone(RustlsConnector::with_webpki_roots().config()))
 }
 
 /// Internal per-resolver TLS state deriving isolated `rustls::ClientConfig`s
-/// for DoT, DoH, and DoQ from an optional caller-supplied [`RustlsConnector`].
+/// for DoT, DoH, DoQ, and DoH3 from an optional caller-supplied
+/// [`RustlsConnector`].
 pub(crate) struct DnsTlsConfig {
     base: Option<Arc<rustls::ClientConfig>>,
     #[cfg(feature = "dot")]
@@ -62,6 +67,8 @@ pub(crate) struct DnsTlsConfig {
     doh_config: OnceLock<Arc<rustls::ClientConfig>>,
     #[cfg(feature = "doq")]
     doq_config: OnceLock<Arc<rustls::ClientConfig>>,
+    #[cfg(feature = "doh3")]
+    doh3_config: OnceLock<Arc<rustls::ClientConfig>>,
 }
 
 impl DnsTlsConfig {
@@ -76,6 +83,8 @@ impl DnsTlsConfig {
             doh_config: OnceLock::new(),
             #[cfg(feature = "doq")]
             doq_config: OnceLock::new(),
+            #[cfg(feature = "doh3")]
+            doh3_config: OnceLock::new(),
         }
     }
 
@@ -89,6 +98,8 @@ impl DnsTlsConfig {
             doh_config: OnceLock::new(),
             #[cfg(feature = "doq")]
             doq_config: OnceLock::new(),
+            #[cfg(feature = "doh3")]
+            doh3_config: OnceLock::new(),
         }
     }
 
@@ -155,6 +166,23 @@ impl DnsTlsConfig {
             Some(base) => Arc::clone(
                 self.doq_config
                     .get_or_init(|| isolate_dns_client_config(base, vec![DOQ_ALPN.to_vec()])),
+            ),
+        }
+    }
+
+    /// Return the DoH3-isolated `rustls::ClientConfig` advertising ONLY the
+    /// `h3` ALPN token (RFC 9114 §3.1), with cross-protocol session resumption
+    /// and 0-RTT early data disabled (RFC 8484 §8.2) and `check_selected_alpn`
+    /// enforced.
+    #[cfg(feature = "doh3")]
+    pub(crate) fn doh3_client_config(&self) -> Arc<rustls::ClientConfig> {
+        match &self.base {
+            None => Arc::clone(DEFAULT_DOH3_CONFIG.get_or_init(|| {
+                isolate_dns_client_config(default_base_client_config(), vec![DOH3_ALPN.to_vec()])
+            })),
+            Some(base) => Arc::clone(
+                self.doh3_config
+                    .get_or_init(|| isolate_dns_client_config(base, vec![DOH3_ALPN.to_vec()])),
             ),
         }
     }
@@ -307,6 +335,40 @@ mod tests {
     #[cfg(any(feature = "dot", feature = "doh"))]
     use super::super::transport::TestAsyncIoTransport;
     use super::*;
+
+    #[cfg(feature = "doh3")]
+    #[test]
+    fn doh3_client_config_sets_only_h3_alpn_and_disables_resumption_and_early_data() {
+        let default_tls = DnsTlsConfig::default_lazy();
+        let other_default_tls = DnsTlsConfig::default_lazy();
+        let doh3_default = default_tls.doh3_client_config();
+        assert_eq!(doh3_default.alpn_protocols, vec![b"h3".to_vec()]);
+        assert!(doh3_default.check_selected_alpn);
+        assert!(!doh3_default.enable_early_data);
+        assert!(Arc::ptr_eq(
+            &doh3_default,
+            &default_tls.doh3_client_config()
+        ));
+        assert!(Arc::ptr_eq(
+            &doh3_default,
+            &other_default_tls.doh3_client_config()
+        ));
+
+        let mut connector = RustlsConnector::with_webpki_roots();
+        connector.config_mut().alpn_protocols =
+            vec![b"h2".to_vec(), b"doq".to_vec(), b"dot".to_vec()];
+        connector.config_mut().enable_early_data = true;
+        connector.config_mut().check_selected_alpn = false;
+        let custom_tls = DnsTlsConfig::from_connector(&connector);
+        let doh3_cfg = custom_tls.doh3_client_config();
+        assert_eq!(doh3_cfg.alpn_protocols, vec![b"h3".to_vec()]);
+        assert!(doh3_cfg.check_selected_alpn);
+        assert!(!doh3_cfg.enable_early_data);
+        assert_eq!(
+            format!("{:?}", doh3_cfg.resumption),
+            format!("{:?}", rustls::client::Resumption::disabled())
+        );
+    }
 
     #[cfg(feature = "doq")]
     #[test]

@@ -890,6 +890,7 @@ impl HttpProtocolError {
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
         all(feature = "doq", not(target_arch = "wasm32")),
+        all(feature = "doh3", not(target_arch = "wasm32")),
         all(feature = "wasmtime", not(target_arch = "wasm32")),
         all(feature = "__fuzz", not(target_arch = "wasm32")),
         test
@@ -1058,7 +1059,7 @@ pub(crate) const fn h3_error_code_name(code: u64) -> Option<&'static str> {
     }
 }
 
-fn format_h3_code(code: u64) -> String {
+pub(crate) fn format_h3_code(code: u64) -> String {
     match h3_error_code_name(code) {
         Some(name) => format!("{name} (0x{code:x})"),
         None => format!("code 0x{code:x}"),

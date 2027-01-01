@@ -25,6 +25,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `dns`                 | socket2 (native)                            | Stable       | Built-in runtime-agnostic DNS resolver (UDP, TCP, and opt-in RFC 6762 mDNS; works across tokio, smol, compio, and blocking) |
 | `dnssec`              | `dns`, `ring` or `aws-lc-rs`                | Experimental | Client-side DNSSEC cryptographic validation in `DnsResolver` (RFC 4033/4034/4035/5155/6840; `DnssecPolicy::Validate` + `DnssecTrustAnchor`, requires exactly one of `rustls-ring` or `rustls-aws-lc-rs`) |
 | `doh`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic DNS-over-HTTPS (RFC 8484; requires one rustls provider, works across all native runtimes) |
+| `doh3`                | `dns`, `rustls`, `quinn-proto`              | Experimental | Runtime-agnostic DNS-over-HTTP/3 (RFC 8484 over RFC 9114; requires one rustls provider, works across `tokio`, `smol`, `compio`, blocking, and custom `RuntimeCompletion`) |
 | `doq`                 | `dns`, `rustls`, `quinn-proto`              | Experimental | Runtime-agnostic DNS-over-QUIC (RFC 9250; requires one rustls provider, works across `tokio`, `smol`, `compio`, blocking, and custom `RuntimeCompletion`) |
 | `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
@@ -114,6 +115,9 @@ aioduct = { version = "0.2.6", features = ["compio", "rustls-aws-lc-rs", "dot"] 
 
 # DNS-over-QUIC (works with tokio, smol, or compio and either rustls provider)
 aioduct = { version = "0.2.6", features = ["compio", "rustls-aws-lc-rs", "doq"] }
+
+# DNS-over-HTTP/3 (works with tokio, smol, or compio and either rustls provider)
+aioduct = { version = "0.2.6", features = ["smol", "rustls-ring", "doh3"] }
 
 # HTTP/3 with ring
 aioduct = { version = "0.2.6", features = ["tokio", "http3", "rustls", "rustls-ring"] }

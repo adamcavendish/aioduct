@@ -12,17 +12,17 @@ use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime};
 
 use super::pool::DnsConnPool;
-#[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+#[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
 use super::tls::DnsTlsConfig;
 use crate::dns::DnsError;
 use crate::dns::addr_select::{
     SourceAddressInfo, normalize_probe_target, source_info_from_probed_local,
 };
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", feature = "doh3"))]
 use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(any(feature = "dot", feature = "doq"))]
 use crate::dns::config::ValidatedTlsServerName;
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", feature = "doh3"))]
 use crate::dns::doh_response::DohExchangeReply;
 use crate::dns::mdns::{
     DEFAULT_MDNS_PORT, MDNS_IP_TTL, MDNS_MAX_RECV_BUF_LEN, MdnsInterfaceSnapshot,
@@ -188,7 +188,7 @@ pub(super) trait DnsTransport: 'static {
     /// synchronous `Drop` teardown immediately before closing `sock` (for
     /// example flushing a QUIC `CONNECTION_CLOSE` packet when a runtime shuts
     /// down and cancels background driver tasks).
-    #[cfg(feature = "doq")]
+    #[cfg(any(feature = "doq", feature = "doh3"))]
     fn udp_try_send(_sock: &Self::UdpSocket, _packet: &[u8]) -> io::Result<usize> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -348,6 +348,23 @@ pub(super) trait DnsTransport: 'static {
         Self: Sized,
     {
         super::doq::exchange_doq::<Self>(server, tls_server_name, packet, tls_config)
+    }
+
+    /// Execute one DNS-over-HTTP/3 (RFC 8484 over RFC 9114) exchange using
+    /// `pool` when supported by this transport, falling back to an inline
+    /// single-shot DoH3 exchange by default.
+    #[cfg(feature = "doh3")]
+    fn pooled_doh3_exchange(
+        _pool: &DnsConnPool,
+        server: SocketAddr,
+        endpoint: &std::sync::Arc<ValidatedDohEndpoint>,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<DohExchangeReply, DnsError>>
+    where
+        Self: Sized,
+    {
+        super::doh3::exchange_doh3::<Self>(server, endpoint, packet, tls_config)
     }
 }
 
@@ -681,7 +698,7 @@ impl DnsTransport for TokioTransport {
         (res, packet)
     }
 
-    #[cfg(feature = "doq")]
+    #[cfg(any(feature = "doq", feature = "doh3"))]
     fn udp_try_send(sock: &Self::UdpSocket, packet: &[u8]) -> io::Result<usize> {
         sock.try_send(packet)
     }
@@ -788,6 +805,17 @@ impl DnsTransport for TokioTransport {
     ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::tokio_doq_exchange(pool, server, tls_server_name, packet, tls_config)
     }
+
+    #[cfg(feature = "doh3")]
+    fn pooled_doh3_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        endpoint: &std::sync::Arc<ValidatedDohEndpoint>,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<DohExchangeReply, DnsError>> {
+        super::pool::tokio_doh3_exchange(pool, server, endpoint, packet, tls_config)
+    }
 }
 
 // ── Smol adapter ─────────────────────────────────────────────────────────────
@@ -824,7 +852,7 @@ impl DnsTransport for SmolTransport {
         (res, packet)
     }
 
-    #[cfg(feature = "doq")]
+    #[cfg(any(feature = "doq", feature = "doh3"))]
     fn udp_try_send(sock: &Self::UdpSocket, packet: &[u8]) -> io::Result<usize> {
         socket2::SockRef::from(sock).send(packet)
     }
@@ -931,6 +959,17 @@ impl DnsTransport for SmolTransport {
     ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::smol_doq_exchange(pool, server, tls_server_name, packet, tls_config)
     }
+
+    #[cfg(feature = "doh3")]
+    fn pooled_doh3_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        endpoint: &std::sync::Arc<ValidatedDohEndpoint>,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<DohExchangeReply, DnsError>> {
+        super::pool::smol_doh3_exchange(pool, server, endpoint, packet, tls_config)
+    }
 }
 
 // ── Compio adapter (native completion-based io_uring / IOCP, owned buffers) ──
@@ -969,7 +1008,7 @@ impl DnsTransport for CompioTransport {
         (res.0, res.1)
     }
 
-    #[cfg(feature = "doq")]
+    #[cfg(any(feature = "doq", feature = "doh3"))]
     fn udp_try_send(sock: &Self::UdpSocket, packet: &[u8]) -> io::Result<usize> {
         #[cfg(unix)]
         {
@@ -1117,6 +1156,17 @@ impl DnsTransport for CompioTransport {
     ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::compio_doq_exchange(pool, server, tls_server_name, packet, tls_config)
     }
+
+    #[cfg(feature = "doh3")]
+    fn pooled_doh3_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        endpoint: &std::sync::Arc<ValidatedDohEndpoint>,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<DohExchangeReply, DnsError>> {
+        super::pool::compio_doh3_exchange(pool, server, endpoint, packet, tls_config)
+    }
 }
 
 // ── Generic async-io fallback adapter (custom RuntimeCompletion runtimes) ────
@@ -1151,7 +1201,7 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
         (res, packet)
     }
 
-    #[cfg(feature = "doq")]
+    #[cfg(any(feature = "doq", feature = "doh3"))]
     fn udp_try_send(sock: &Self::UdpSocket, packet: &[u8]) -> io::Result<usize> {
         sock.get_ref().send(packet)
     }

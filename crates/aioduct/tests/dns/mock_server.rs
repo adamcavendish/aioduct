@@ -40,6 +40,8 @@ pub(crate) enum TransportKind {
     Doh,
     #[cfg(feature = "doq")]
     Doq,
+    #[cfg(feature = "doh3")]
+    Doh3,
 }
 
 #[derive(Clone, Debug)]

@@ -239,7 +239,7 @@ pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductErr
 
   where `<runtime>` is `tokio`, `smol`, or `compio`, and `<capability>` maps to
   feature gates (`core`, `tls`, `blocking`, `http3`, `dns`, `dns_tls`,
-  `dns_http3`, `dnssec`, `dnssec_tls`, `dot`, `doh`, `doq`, `json`, `gzip`,
+  `dns_http3`, `dnssec`, `dnssec_tls`, `dot`, `doh`, `doh3`, `doq`, `json`, `gzip`,
   `brotli`, `zstd`, `deflate`, `tower`, `wasmtime`).
   - Run native `http3` and `dns_http3` contracts symmetrically across all three
     native runtimes (`tokio`, `smol`, and `compio`). Use `core` for shared

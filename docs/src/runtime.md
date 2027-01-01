@@ -252,7 +252,7 @@ in Tokio:
   (`TC=1`), EDNS0 downgrade retry on `FORMERR`/`BADVERS`, and inline structured
   concurrency that releases UDP and unpooled exchange sockets immediately when
   a lookup future or discovery stream is dropped (while pooled TCP, DoT, DoH,
-  and DoQ connections remain managed per runtime scope and close on idle
+  and DoQ / DoH3 connections remain managed per runtime scope and close on idle
   timeout or resolver/runtime drop).
 - On `TokioRuntime`, `SmolRuntime`, and `CompioRuntime`, `DnsResolver` drives
   each runtime's native UDP and TCP sockets directly (`Send` on poll runtimes,
@@ -264,21 +264,28 @@ in Tokio:
 - Use `DnsConfig::from_system()?.with_name_servers(...)` to replace the primary
   upstream name servers on a system snapshot while keeping local hosts, search
   domains, split-DNS routes, and options.
-- Enable `dot` (DNS-over-TLS, RFC 7858), `doh` (DNS-over-HTTPS, RFC 8484), or
-  `doq` (DNS-over-QUIC, RFC 9250) with either `rustls-ring` or
-  `rustls-aws-lc-rs` for encrypted DNS on every native runtime (`TokioClient`,
-  `SmolClient`, `CompioClient`, and blocking clients) without pulling in Tokio.
-  Use `HttpEngineBuilder::dns_over_tls` / `dns_over_https` / `dns_over_quic`
-  for default WebPKI roots, or configure `NameServer::dot` / `NameServer::doh`
-  / `NameServer::doq` with `DnsResolver::builder().config(...).tls(RustlsConnector)`
-  for custom ports, DoH paths, or trust roots (finishing with `.build()?` for a
+- Enable `dot` (DNS-over-TLS, RFC 7858), `doh` (DNS-over-HTTPS, RFC 8484),
+  `doh3` (DNS-over-HTTP/3, RFC 8484 over RFC 9114), or `doq` (DNS-over-QUIC,
+  RFC 9250) with either `rustls-ring` or `rustls-aws-lc-rs` for encrypted DNS
+  on every native runtime (`TokioClient`, `SmolClient`, `CompioClient`, and
+  blocking clients) without pulling in Tokio. Use
+  `HttpEngineBuilder::dns_over_tls` / `dns_over_https` / `dns_over_http3` /
+  `dns_over_quic` for default WebPKI roots, or configure `NameServer::dot` /
+  `NameServer::doh` / `NameServer::doh3` / `NameServer::doq` with
+  `DnsResolver::builder().config(...).tls(RustlsConnector)` for custom ports,
+  DoH/DoH3 paths, or trust roots (finishing with `.build()?` for a
   cross-runtime `DnsResolver<SystemClock>` attached via `.resolver(...)`, or
   `.build_for_runtime::<R>()?` for a runtime-bound `DnsResolver<R>` attached
   via `.dns_resolver(...)`). DoT uses
   ALPN `"dot"` and forbids port 53; DoH uses `POST` with
   `application/dns-message` over HTTP/2 (with HTTP/1.1 fallback), honors HTTP
   `Age` headers on DNS TTLs, ignores cookies, and never falls back to plaintext
-  DNS; DoQ uses QUIC + TLS 1.3 with strict ALPN `"doq"`, forbids port 53,
+  DNS; DoH3 uses QUIC + TLS 1.3 with strict ALPN `"h3"` and HTTP/3 `POST`
+  `application/dns-message` (sharing DoH's `Age` TTL deduction, cookie hygiene,
+  and 65,535-byte response ceiling while multiplexing independent queries over
+  QUIC bidirectional streams, honoring `GOAWAY` stream-ID retirement and
+  `H3_REQUEST_REJECTED` safe retries, and never silently falling back to TCP
+  DoH or plaintext DNS); DoQ uses QUIC + TLS 1.3 with strict ALPN `"doq"`, forbids port 53,
   disables TLS session resumption and 0-RTT, pads queries to
   128-octet blocks via EDNS(0) Padding (RFC 7830 / RFC 8467), maps one
   client-initiated bidirectional QUIC stream per query with Message ID `0`,
@@ -286,11 +293,11 @@ in Tokio:
   forbidden `edns-tcp-keepalive` options with
   `CONNECTION_CLOSE(DOQ_PROTOCOL_ERROR)`, and never falls back to plaintext
   DNS. Built-in native runtimes (`TokioRuntime`, `SmolRuntime`, `CompioRuntime`)
-  pool persistent multiplexed DoH HTTP/2, DoQ QUIC, and pipelined TCP/DoT
-  connections per upstream server and runtime scope (retiring connections on
-  idle timeout, `GOAWAY`, `CONNECTION_CLOSE`, or resolver/runtime drop), while
-  HTTP/1.1 DoH and custom `RuntimeCompletion` runtimes reuse or drive
-  connections inline with zero background tasks.
+  pool persistent multiplexed DoH HTTP/2, DoH3 HTTP/3, DoQ QUIC, and pipelined
+  TCP/DoT connections per upstream server and runtime scope (retiring
+  connections on idle timeout, `GOAWAY`, `CONNECTION_CLOSE`, or
+  resolver/runtime drop), while HTTP/1.1 DoH and custom `RuntimeCompletion`
+  runtimes reuse or drive connections inline with zero background tasks.
 
 ### RuntimePoll (Send-capable runtimes)
 
@@ -458,9 +465,9 @@ or timeout provides no evidence that the endpoint set is empty.
 `DnsResolver` drives lookup state machines inline on the caller's runtime —
 with zero background tasks for UDP, HTTP/1.1 DoH, and custom
 `RuntimeCompletion` runtimes, and runtime-scoped pooled connection drivers for
-TCP/DoT pipelining, DoH HTTP/2 multiplexing, and DoQ QUIC multiplexing on
-built-in runtimes — while custom resolvers that start independent tasks must
-manage their own cancellation and concurrency limits.
+TCP/DoT pipelining, DoH HTTP/2 multiplexing, DoH3 HTTP/3 multiplexing, and DoQ
+QUIC multiplexing on built-in runtimes — while custom resolvers that start
+independent tasks must manage their own cancellation and concurrency limits.
 
 ### Migrating a resolver to 0.3
 
@@ -542,7 +549,7 @@ A selected or pinned source reports each scoped
 
 With `dns`, `DnsResolver::from_system()?` and `DnsResolver::from_config(config)`
 query `AAAA` and `A` concurrently (RFC 8305 §3) across UDP, TCP, DoT (`dot`),
-DoH (`doh`), and DoQ (`doq`). `resolve_endpoints` streams a usable family as soon as its
+DoH (`doh`), DoH3 (`doh3`), and DoQ (`doq`). `resolve_endpoints` streams a usable family as soon as its
 scope is unambiguous while the other family is still pending, and respects
 `AddressFamily`, `EndpointSelection::{Initial, Refresh, Pinned}`, and
 `resolv.conf` `options no-aaaa`.
@@ -773,7 +780,7 @@ For a thread-local runtime, implement `RuntimeCompletion` (with `type Mode = Loc
 
 > **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, HTTP/2 keep-alive PING and BDP timers, Happy Eyeballs timers, connection pool expiration/reaping, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`) all run on precise `RuntimeCompletion::now` / `sleep` / `sleep_until` timing. Observability timestamps (`observer::Instant`) default to low-overhead OS coarse monotonic time via `Observer::timing_precision()` (`TimingPrecision::Coarse`) with per-observer opt-in to `TimingPrecision::Precise`. Shared stores, limiters, and the built-in DNS resolver (`HttpCache<D>`, `HstsStore<D>`, `RateLimiter<D>`, `BandwidthLimiter<D>`, and `DnsResolver<D>`) encode their clock domain in the type parameter `D` (defaulting to `SystemClock`):
 >
-> - **Runtime-bound (`D = R`)**: Created with `::for_runtime::<R>()` (or `HttpCache::builder().build_for_runtime::<R>()`, `DnsResolver::builder()...build_for_runtime::<R>()?`) or builder shortcuts (`.with_default_cache()`, `.with_cache_config(...)`, `.with_cache_store(...)`, `.with_hsts()`, `.max_requests_per_sec(...)`, `.max_download_speed(...)`, `.dns(...)`, `.dns_from_system()?`, `.dns_over_https(...)?`, `.dns_over_tls(...)?`), and attached with `.cache(...)`, `.hsts(...)`, `.rate_limiter(...)`, `.bandwidth_limiter(...)`, or `.dns_resolver(...)` (where `R` is inferred automatically from the builder). They lazily anchor to `R`'s monotonic clock and drive async waits/timers on `R`'s timer, so paused/virtual clocks such as `tokio::time::pause()` or `FakeRuntime` work end-to-end. `DnsResolver<R>` does not implement `Resolve` (preventing accidental cross-runtime sharing) and instead exposes direct `.resolve()`, `.resolve_endpoints()`, and `.resolve_service_binding()` methods on `R`.
+> - **Runtime-bound (`D = R`)**: Created with `::for_runtime::<R>()` (or `HttpCache::builder().build_for_runtime::<R>()`, `DnsResolver::builder()...build_for_runtime::<R>()?`) or builder shortcuts (`.with_default_cache()`, `.with_cache_config(...)`, `.with_cache_store(...)`, `.with_hsts()`, `.max_requests_per_sec(...)`, `.max_download_speed(...)`, `.dns(...)`, `.dns_from_system()?`, `.dns_over_https(...)?`, `.dns_over_http3(...)?`, `.dns_over_tls(...)?`, `.dns_over_quic(...)?`), and attached with `.cache(...)`, `.hsts(...)`, `.rate_limiter(...)`, `.bandwidth_limiter(...)`, or `.dns_resolver(...)` (where `R` is inferred automatically from the builder). They lazily anchor to `R`'s monotonic clock and drive async waits/timers on `R`'s timer, so paused/virtual clocks such as `tokio::time::pause()` or `FakeRuntime` work end-to-end. `DnsResolver<R>` does not implement `Resolve` (preventing accidental cross-runtime sharing) and instead exposes direct `.resolve()`, `.resolve_endpoints()`, and `.resolve_service_binding()` methods on `R`.
 > - **Cross-runtime system clock (`D = SystemClock`)**: Created with `::new()`, `DnsResolver::from_config(...)`, `DnsResolver::from_system()?`, `HttpCache::builder().build()`, or `DnsResolver::builder()...build()?`, and attached explicitly with `.system_cache(...)`, `.system_hsts(...)`, `.system_rate_limiter(...)`, `.system_bandwidth_limiter(...)`, or `.resolver(...)`. They use the process-global OS monotonic clock for persistent store state (with OS-monotonic async timers for limiters and per-lookup driving-runtime timers for DNS execution), so one store, limiter, or `DnsResolver<SystemClock>` can be shared safely across Tokio (including `BlockingTokioClient` and paused runtimes), `smol`, `compio`, `FallbackResolver`, `StaticResolver`, and standalone callers without clock conflation or busy-spinning.
 > - **Attached store handle (`D = AttachedClock`)**: Returned by borrowed getters (`HttpEngine::{cache, hsts, rate_limiter, bandwidth_limiter}`) for runtime inspection or standalone operations without permitting re-attachment (even after cloning) to another builder.
 >

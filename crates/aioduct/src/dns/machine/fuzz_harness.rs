@@ -62,6 +62,7 @@ pub enum FuzzServerProtocol {
     Tcp,
     DoT,
     DoH,
+    DoH3,
     DoQ,
 }
 
@@ -3863,6 +3864,12 @@ fn build_name_server(spec: &FuzzServerSpec) -> Result<NameServer, String> {
                     .map_err(|err| format!("static DoH endpoint failed: {err}"))?,
             ),
         },
+        FuzzServerProtocol::DoH3 => NameServerProtocol::DoH3 {
+            endpoint: Arc::new(
+                parse_doh_endpoint_url("https://dns.example.test/dns-query")
+                    .map_err(|err| format!("static DoH3 endpoint failed: {err}"))?,
+            ),
+        },
         FuzzServerProtocol::DoQ => NameServerProtocol::DoQ {
             tls_server_name: Arc::new(
                 parse_tls_server_name("dns.example.test")
@@ -4938,7 +4945,8 @@ fn other_transport(kind: QueryTransportKind) -> QueryTransportKind {
         QueryTransportKind::Tcp => QueryTransportKind::Udp,
         QueryTransportKind::DoT => QueryTransportKind::Tcp,
         QueryTransportKind::DoH => QueryTransportKind::DoT,
-        QueryTransportKind::DoQ => QueryTransportKind::DoH,
+        QueryTransportKind::DoH3 => QueryTransportKind::DoH,
+        QueryTransportKind::DoQ => QueryTransportKind::DoH3,
         QueryTransportKind::Mdns => QueryTransportKind::Udp,
     }
 }

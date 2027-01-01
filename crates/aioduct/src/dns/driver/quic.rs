@@ -10,7 +10,8 @@
 //! - Zero `quinn-udp` dependency (connected per-session UDP socket with
 //!   `max_udp_payload_size = UDP_RECV_BUF_LEN` so loopback/jumbo MTUs never
 //!   truncate datagrams)
-//! - Clean [`QuicSessionHandler`] seam driving RFC 9250 DoQ sessions.
+//! - Clean [`QuicSessionHandler`] seam driving RFC 9250 DoQ and RFC 8484 DoH3
+//!   sessions.
 
 #![forbid(unsafe_code)]
 
@@ -23,9 +24,6 @@ use std::ops::ControlFlow;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-#[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio", test)))]
-use std::time::Instant;
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -40,8 +38,9 @@ use quinn_proto::crypto::{
 use quinn_proto::transport_parameters::TransportParameters;
 use quinn_proto::{
     ClientConfig, ConnectError, Connection, ConnectionError, ConnectionHandle, ConnectionId,
-    DatagramEvent, Endpoint, EndpointConfig, Event, NoneTokenStore, Side, StreamEvent, StreamId,
-    TransportConfig, TransportError, TransportErrorCode, VarInt,
+    DatagramEvent, Endpoint, EndpointConfig, Event, FinishError, IdleTimeout, NoneTokenStore,
+    ReadError, ReadableError, Side, StreamEvent, StreamId, TransportConfig, TransportError,
+    TransportErrorCode, VarInt, WriteError,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{WSAEMSGSIZE, WSAENOBUFS};
@@ -63,11 +62,221 @@ const MAX_STATELESS_TX_QUEUE: usize = 8;
 /// Maximum best-effort transmits flushed when closing a QUIC connection locally.
 pub(super) const MAX_CLOSE_FLUSH_PACKETS: usize = 2;
 
+/// Upper bound on QUIC `max_idle_timeout` passed into `quinn-proto` (365 days).
+///
+/// Stays far below host `Instant` overflow limits on macOS (`~584 yr`), Linux,
+/// and Windows while remaining comfortably above `MAX_SLEEP_SEGMENT` (24 days)
+/// so multi-segment pool idle timers exercise full segmentation.
+const MAX_DNS_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(365 * 86_400);
+
+/// Default QUIC idle timeout for unpooled inline DNS-over-QUIC / DoH3 exchanges.
+pub(super) const DEFAULT_INLINE_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Per-stream QUIC receive window (128 KiB > 65,537-byte maximum framed DNS
+/// message size / 65,535-byte DoH3 payload + 16 KiB HTTP/3 header cap).
+const DNS_QUIC_STREAM_RECV_WINDOW_BYTES: u32 = 128 * 1024;
+
+/// Connection-level QUIC receive window (1 MiB) allowing concurrent in-flight
+/// DNS queries while bounding peer memory consumption.
+const DNS_QUIC_CONN_RECV_WINDOW_BYTES: u32 = 1024 * 1024;
+
+/// Maximum bytes read per `chunks.next(...)` pull on a DNS QUIC receive stream.
+const DNS_QUIC_STREAM_READ_CHUNK_BYTES: usize = 8192;
+
+/// Construct a hardened `quinn_proto::TransportConfig` shared by DNS-over-QUIC
+/// (`max_concurrent_uni_streams = 0`) and DNS-over-HTTP/3
+/// (`max_concurrent_uni_streams = 16`):
+/// - Clamps and negotiates `idle_timeout` without spurious keep-alive probes
+/// - Advertises `0` server-initiated bidirectional streams
+/// - Disables QUIC DATAGRAM frames and DPLPMTUD probes
+/// - Bounds per-stream and connection receive windows.
+pub(super) fn dns_quic_transport_config(
+    idle_timeout: Duration,
+    max_concurrent_uni_streams: u32,
+) -> TransportConfig {
+    let mut cfg = TransportConfig::default();
+    let clamped = clamp_dns_quic_idle_timeout(idle_timeout);
+    if let Ok(timeout) = IdleTimeout::try_from(clamped) {
+        cfg.max_idle_timeout(Some(timeout));
+    }
+    cfg.keep_alive_interval(None);
+    cfg.max_concurrent_bidi_streams(VarInt::from_u32(0));
+    cfg.max_concurrent_uni_streams(VarInt::from_u32(max_concurrent_uni_streams));
+    cfg.datagram_receive_buffer_size(None);
+    cfg.mtu_discovery_config(None);
+    cfg.stream_receive_window(VarInt::from_u32(DNS_QUIC_STREAM_RECV_WINDOW_BYTES));
+    cfg.receive_window(VarInt::from_u32(DNS_QUIC_CONN_RECV_WINDOW_BYTES));
+    cfg
+}
+
+/// Ordered chunk read outcome returned by [`read_dns_quic_chunk`].
+pub(super) enum DnsQuicChunk {
+    Data(Bytes),
+    Fin,
+    Blocked,
+    Reset(VarInt),
+    IllegalOrderedRead,
+    ClosedStream,
+}
+
+/// Pull one ordered chunk from QUIC receive stream `id` and finalize the read
+/// cursor immediately so `quinn-proto` issues `MAX_STREAM_DATA` / `MAX_DATA`
+/// flow-control updates promptly.
+pub(super) fn read_dns_quic_chunk(proto: &mut DnsQuicProto, id: StreamId) -> DnsQuicChunk {
+    let step = match proto.conn.recv_stream(id).read(true) {
+        Ok(mut chunks) => {
+            let next = chunks.next(DNS_QUIC_STREAM_READ_CHUNK_BYTES);
+            let _ = chunks.finalize();
+            next
+        }
+        Err(ReadableError::IllegalOrderedRead) => return DnsQuicChunk::IllegalOrderedRead,
+        Err(ReadableError::ClosedStream) => return DnsQuicChunk::ClosedStream,
+    };
+    match step {
+        Ok(Some(chunk)) => DnsQuicChunk::Data(chunk.bytes),
+        Ok(None) => DnsQuicChunk::Fin,
+        Err(ReadError::Blocked) => DnsQuicChunk::Blocked,
+        Err(ReadError::Reset(code)) => DnsQuicChunk::Reset(code),
+    }
+}
+
+/// Clamp a DNS QUIC idle timeout into `1 ms..=MAX_DNS_QUIC_IDLE_TIMEOUT` so
+/// `quinn-proto`'s internal `now + dt` idle timer can never overflow host
+/// `Instant`, and both transport negotiation and pool idle accounting agree.
+pub(super) fn clamp_dns_quic_idle_timeout(idle_timeout: Duration) -> Duration {
+    idle_timeout.clamp(Duration::from_millis(1), MAX_DNS_QUIC_IDLE_TIMEOUT)
+}
+
+/// Compute the usable idle safety margin below `idle_timeout` for pooled QUIC
+/// connection reuse (RFC 9250 §4.4 / RFC 9000 §10.1).
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+pub(super) fn compute_usable_quic_idle_window(idle_timeout: Duration) -> Duration {
+    if idle_timeout >= Duration::from_secs(2) {
+        idle_timeout.saturating_sub(Duration::from_secs(1))
+    } else {
+        idle_timeout / 2
+    }
+}
+
+/// Drop guard ensuring any cancelled inline or pooled DNS QUIC driver future
+/// sends a best-effort synchronous `CONNECTION_CLOSE(close_code)` before
+/// closing its UDP socket.
+pub(super) struct CloseOnDropQuic<T: DnsTransport> {
+    pub(super) sock: T::UdpSocket,
+    pub(super) proto: DnsQuicProto,
+    pub(super) close_code: VarInt,
+    pub(super) closed: bool,
+}
+
+impl<T: DnsTransport> Drop for CloseOnDropQuic<T> {
+    fn drop(&mut self) {
+        if !self.closed && self.proto.is_connected() {
+            //= references/rfc/rfc9250.txt#section-4.4
+            //# A client that has outstanding queries SHOULD close
+            //# the connection explicitly using QUIC's CONNECTION_CLOSE mechanism and
+            //# the DoQ error code DOQ_NO_ERROR.
+            close_and_try_flush_dns_quic_sync::<T>(
+                &self.sock,
+                &mut self.proto,
+                self.close_code,
+                b"cancelled",
+            );
+        }
+    }
+}
+
+/// Progress reported by [`QuicStreamWriter::drive`].
+pub(super) enum SendProgress {
+    Complete,
+    Blocked,
+    Stopped(VarInt),
+    ClosedStream,
+}
+
+/// Shared non-blocking writer driving one contiguous payload onto a QUIC send
+/// stream, optionally terminating it with `STREAM FIN`.
+pub(super) struct QuicStreamWriter {
+    frame: Bytes,
+    written: usize,
+    finish_on_complete: bool,
+    pub(super) finished: bool,
+}
+
+impl QuicStreamWriter {
+    /// Construct a writer that sends `frame` and closes the send half with
+    /// `STREAM FIN` (used by DoQ query streams and DoH3 request streams).
+    pub(super) fn new_with_fin(frame: Bytes) -> Self {
+        Self {
+            frame,
+            written: 0,
+            finish_on_complete: true,
+            finished: false,
+        }
+    }
+
+    /// Construct a writer that sends `frame` while leaving the send half open
+    /// (used by the client HTTP/3 unidirectional control stream, RFC 9114 §6.2.1).
+    #[cfg(feature = "doh3")]
+    pub(super) fn new_without_fin(frame: Bytes) -> Self {
+        Self {
+            frame,
+            written: 0,
+            finish_on_complete: false,
+            finished: false,
+        }
+    }
+
+    /// Mark the send half finished (for example after an HTTP/3 server sends
+    /// `STOP_SENDING` on a request stream to emit an early response per
+    /// RFC 9114 §4.1).
+    #[cfg(feature = "doh3")]
+    pub(super) fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+
+    pub(super) fn drive(&mut self, proto: &mut DnsQuicProto, id: StreamId) -> SendProgress {
+        if self.finished {
+            return SendProgress::Complete;
+        }
+        while self.written < self.frame.len() {
+            match proto
+                .conn
+                .send_stream(id)
+                .write(&self.frame[self.written..])
+            {
+                Ok(n) => self.written += n,
+                Err(WriteError::Blocked) => return SendProgress::Blocked,
+                Err(WriteError::Stopped(code)) => return SendProgress::Stopped(code),
+                Err(WriteError::ClosedStream) => return SendProgress::ClosedStream,
+            }
+        }
+        if !self.finish_on_complete {
+            self.finished = true;
+            return SendProgress::Complete;
+        }
+        //= references/rfc/rfc9250.txt#section-4.2
+        //# The client MUST send the DNS query over the selected stream and MUST
+        //# indicate through the STREAM FIN mechanism that no further data will
+        //# be sent on that stream.
+        match proto.conn.send_stream(id).finish() {
+            Ok(()) => {
+                self.finished = true;
+                SendProgress::Complete
+            }
+            Err(FinishError::Stopped(code)) => SendProgress::Stopped(code),
+            Err(FinishError::ClosedStream) => SendProgress::ClosedStream,
+        }
+    }
+}
+
 /// RFC 9001 §4.8 base code for QUIC `CRYPTO_ERROR` transport errors (`0x0100`).
 const QUIC_CRYPTO_ERROR_BASE: u64 = 0x0100;
 /// RFC 9001 §4.8 upper bound for QUIC `CRYPTO_ERROR` (`0x01ff`).
 const QUIC_CRYPTO_ERROR_MAX: u64 = 0x01ff;
 /// TLS 1.3 `no_application_protocol` alert description (RFC 7301 §3.2).
+#[cfg(test)]
+pub(in crate::dns::driver) const TLS_ALERT_NO_APPLICATION_PROTOCOL: u8 = 120;
+#[cfg(not(test))]
 const TLS_ALERT_NO_APPLICATION_PROTOCOL: u8 = 120;
 /// RFC 9000 §18.2 transport parameter ID for `max_idle_timeout`.
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
@@ -536,12 +745,14 @@ impl DnsQuicProto {
     /// on this connection (including after a short request stream has already
     /// reached `DataRecvd` where `quinn-proto` no longer emits
     /// `StreamEvent::Stopped`).
+    #[cfg(feature = "doq")]
     pub(super) fn peer_sent_stop_sending(&self) -> bool {
         self.conn.stats().frame_rx.stop_sending > 0
     }
 
     /// Inspect the exact peer `STOP_SENDING` application error code recorded on
     /// `stream_id`, if still available in `quinn-proto`'s send stream state.
+    #[cfg(feature = "doq")]
     pub(super) fn peer_stop_sending_code(&mut self, stream_id: Option<StreamId>) -> Option<u64> {
         let id = stream_id?;
         self.conn
@@ -665,8 +876,14 @@ pub(super) trait QuicSessionHandler {
     ) -> ControlFlow<Self::Output>;
 
     /// Invoked when the QUIC connection terminates or encounters a fatal socket
-    /// or ALPN error.
-    fn on_terminal_error(&mut self, error: DnsError, now: Instant) -> Self::Output;
+    /// or ALPN error. Receives `proto` so HTTP/3 handlers can drain buffered
+    /// control-stream `GOAWAY` frames before failing active streams.
+    fn on_terminal_error(
+        &mut self,
+        proto: &mut DnsQuicProto,
+        error: DnsError,
+        now: Instant,
+    ) -> Self::Output;
 }
 
 /// Connect a UDP socket to `server_addr` and drive a verified QUIC + TLS 1.3
@@ -712,7 +929,12 @@ pub(super) async fn connect_dns_quic<T: DnsTransport>(
             ControlFlow::Continue(())
         }
 
-        fn on_terminal_error(&mut self, error: DnsError, _now: Instant) -> Self::Output {
+        fn on_terminal_error(
+            &mut self,
+            _proto: &mut DnsQuicProto,
+            error: DnsError,
+            _now: Instant,
+        ) -> Self::Output {
             Err(error)
         }
     }
@@ -912,7 +1134,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                         buf.clear();
                         spare_recv_buf = Some(buf);
                         if let Some(fatal) = classify_udp_recv_error(err, proto.connected) {
-                            return Poll::Ready(handler.on_terminal_error(fatal, T::now()));
+                            return Poll::Ready(handler.on_terminal_error(proto, fatal, T::now()));
                         }
                         progressed = true;
                     }
@@ -940,9 +1162,11 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                         }
                     }
                     Event::ConnectionLost { reason } => {
-                        return Poll::Ready(
-                            handler.on_terminal_error(map_quic_connection_error(&reason), ev_now),
-                        );
+                        return Poll::Ready(handler.on_terminal_error(
+                            proto,
+                            map_quic_connection_error(&reason),
+                            ev_now,
+                        ));
                     }
                     Event::Stream(stream_ev) => {
                         if let ControlFlow::Break(out) =
@@ -972,7 +1196,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                 if let Err(err) = res
                     && let Some(fatal) = classify_udp_send_error(err, proto.connected)
                 {
-                    return Poll::Ready(handler.on_terminal_error(fatal, T::now()));
+                    return Poll::Ready(handler.on_terminal_error(proto, fatal, T::now()));
                 }
                 progressed = true;
             }
@@ -1082,11 +1306,15 @@ pub(super) mod virtual_quic_test {
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::pin;
+    #[cfg(feature = "doh3")]
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::task::{Poll, Waker};
     use std::time::{Duration, Instant, SystemTime};
 
+    #[cfg(feature = "doh3")]
+    use bytes::Bytes;
     use bytes::BytesMut;
     use parking_lot::Mutex;
     use quinn_proto::crypto::rustls::QuicServerConfig;
@@ -1101,6 +1329,17 @@ pub(super) mod virtual_quic_test {
     use crate::dns::DnsError;
     use crate::dns::driver::tls::DnsTlsConfig;
     use crate::dns::driver::transport::FramedDnsQuery;
+    #[cfg(feature = "doh3")]
+    use crate::h3_proto::error::H3ConnectionClose;
+    #[cfg(feature = "doh3")]
+    use crate::h3_proto::frame::{
+        CONTROL_STREAM_TYPE, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS, FrameAction, FrameDecoder,
+        FrameItem, PUSH_STREAM_TYPE, encode_data_header, encode_goaway_frame, encode_headers_frame,
+    };
+    #[cfg(feature = "doh3")]
+    use crate::h3_proto::qpack::{Indexing, encode_empty_prefix, encode_field_line};
+    #[cfg(feature = "doh3")]
+    use crate::h3_proto::varint;
     use crate::runtime::RuntimeCompletion;
     use crate::runtime::fake::{FakeRuntime, FakeSleep};
     use crate::tls::{Certificate, RustlsConnector};
@@ -1113,8 +1352,11 @@ pub(super) mod virtual_quic_test {
     fn cached_cert() -> &'static TestCert {
         static CERT: OnceLock<TestCert> = OnceLock::new();
         CERT.get_or_init(|| {
-            let certified =
-                rcgen::generate_simple_self_signed(vec!["virtual.doq.test".to_owned()]).unwrap();
+            let certified = rcgen::generate_simple_self_signed(vec![
+                "virtual.doq.test".to_owned(),
+                "virtual.doh3.test".to_owned(),
+            ])
+            .unwrap();
             TestCert {
                 cert_der: certified.cert.der().to_vec(),
                 key_der: certified.signing_key.serialize_der(),
@@ -1122,15 +1364,15 @@ pub(super) mod virtual_quic_test {
         })
     }
 
-    pub(in crate::dns::driver) fn build_virtual_doq_tls(
+    pub(in crate::dns::driver) fn build_virtual_quic_tls(
         peer_idle_timeout: Option<Duration>,
         alpns: &[&[u8]],
     ) -> (DnsTlsConfig, ServerConfig) {
         let cert = cached_cert();
         let connector =
             RustlsConnector::with_extra_roots(&[Certificate::from_der(cert.cert_der.clone())]);
+        let provider = Arc::clone(connector.config().crypto_provider());
         let client_tls = DnsTlsConfig::from_connector(&connector);
-        let provider = Arc::clone(client_tls.doq_client_config().crypto_provider());
 
         let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -1185,6 +1427,14 @@ pub(super) mod virtual_quic_test {
 
         pub(in crate::dns::driver) fn drop_next_client_packets(&self, count: usize) {
             self.inner.lock().drop_next_c2s = count;
+        }
+
+        #[cfg(feature = "doh3")]
+        pub(in crate::dns::driver) fn wake_server(&self) {
+            let waker = self.inner.lock().server_waker.take();
+            if let Some(w) = waker {
+                w.wake();
+            }
         }
 
         fn alloc_client_socket(&self) -> VirtualUdpSocket {
@@ -1335,11 +1585,54 @@ pub(super) mod virtual_quic_test {
         }
     }
 
+    #[cfg(feature = "doq")]
     #[derive(Clone, Copy)]
     pub(in crate::dns::driver) enum VirtualDoqAction {
         Echo,
         ResetStream(u64),
         HoldForCancel,
+    }
+
+    #[cfg(feature = "doh3")]
+    #[derive(Clone, Copy)]
+    pub(in crate::dns::driver) enum VirtualDoh3Action {
+        Echo {
+            age: Option<u64>,
+            send_1xx: bool,
+            send_set_cookie: bool,
+        },
+        ResetStream(u64),
+        PostHeaderReset(u64),
+        HoldForCancel,
+        Goaway {
+            last_stream_id: u64,
+        },
+        GoawayAndReset {
+            last_stream_id: u64,
+            reset_code: u64,
+        },
+        GoawayAndClose {
+            last_stream_id: u64,
+            close_code: u64,
+        },
+        PushAndClose {
+            close_code: u64,
+        },
+        CloseConnection(u64),
+    }
+
+    #[cfg(feature = "doh3")]
+    #[derive(Clone, Default)]
+    pub(in crate::dns::driver) struct VirtualDoh3ServerOptions {
+        pub(in crate::dns::driver) send_grease_uni_stream: bool,
+        pub(in crate::dns::driver) send_grease_control_frame: bool,
+        pub(in crate::dns::driver) send_push_stream: bool,
+        pub(in crate::dns::driver) close_control_stream: bool,
+        pub(in crate::dns::driver) stop_client_control_stream: bool,
+        pub(in crate::dns::driver) early_reply_stop_sending: Option<(u64, Vec<u8>)>,
+        pub(in crate::dns::driver) peer_max_field_section_size: Option<u64>,
+        pub(in crate::dns::driver) goaway_on_connect: Option<u64>,
+        pub(in crate::dns::driver) close_on_handshake: Option<u64>,
     }
 
     #[derive(Default)]
@@ -1349,8 +1642,12 @@ pub(super) mod virtual_quic_test {
         observed_transport_close_codes: Mutex<Vec<u64>>,
         observed_stop_sending_codes: Mutex<Vec<u64>>,
         observed_client_reset_codes: Mutex<Vec<u64>>,
+        #[cfg(feature = "doq")]
         early_reply_once: Mutex<Option<Vec<u8>>>,
         pub(in crate::dns::driver) queries_received: AtomicUsize,
+        #[cfg(feature = "doh3")]
+        pub(in crate::dns::driver) client_reset_frames: AtomicUsize,
+        #[cfg(feature = "doq")]
         pub(in crate::dns::driver) server_open_uni_blocked: AtomicUsize,
         pub(in crate::dns::driver) server_open_bidi_blocked: AtomicUsize,
     }
@@ -1372,6 +1669,7 @@ pub(super) mod virtual_quic_test {
             self.observed_client_reset_codes.lock().push(code);
         }
 
+        #[cfg(feature = "doq")]
         fn take_early_reply_once(&self) -> Option<Vec<u8>> {
             self.early_reply_once.lock().take()
         }
@@ -1400,15 +1698,18 @@ pub(super) mod virtual_quic_test {
             self.observed_stop_sending_codes.lock().contains(&code)
         }
 
+        #[cfg(feature = "doq")]
         pub(in crate::dns::driver) fn has_client_reset_code(&self, code: u64) -> bool {
             self.observed_client_reset_codes.lock().contains(&code)
         }
 
+        #[cfg(feature = "doq")]
         pub(in crate::dns::driver) fn set_early_reply_once(&self, framed: Vec<u8>) {
             *self.early_reply_once.lock() = Some(framed);
         }
     }
 
+    #[cfg(feature = "doq")]
     fn drain_virtual_doq_stream<F>(
         handle: ConnectionHandle,
         conn: &mut Connection,
@@ -1468,6 +1769,7 @@ pub(super) mod virtual_quic_test {
 
     /// Drive a pure in-memory Sans-IO `quinn_proto::Endpoint` server over
     /// `fabric`.
+    #[cfg(feature = "doq")]
     pub(in crate::dns::driver) async fn run_virtual_doq_server<F>(
         fabric: VirtualUdpFabric,
         server_cfg: ServerConfig,
@@ -1701,6 +2003,611 @@ pub(super) mod virtual_quic_test {
         })
         .await;
     }
+
+    #[cfg(feature = "doh3")]
+    #[derive(Clone, Copy, Default)]
+    struct VirtualH3ResponseOpts {
+        age: Option<u64>,
+        send_1xx: bool,
+        send_set_cookie: bool,
+    }
+
+    #[cfg(feature = "doh3")]
+    fn encode_virtual_h3_response(body: &[u8], opts: VirtualH3ResponseOpts) -> Vec<u8> {
+        let mut out = Vec::new();
+        if opts.send_1xx {
+            let mut qpack = Vec::new();
+            encode_empty_prefix(&mut qpack);
+            encode_field_line(&mut qpack, b":status", b"103", Indexing::Default);
+            let frame = encode_headers_frame(&qpack).unwrap();
+            out.extend_from_slice(&frame);
+        }
+        let mut qpack = Vec::new();
+        encode_empty_prefix(&mut qpack);
+        encode_field_line(&mut qpack, b":status", b"200", Indexing::Default);
+        encode_field_line(
+            &mut qpack,
+            b"content-type",
+            b"application/dns-message",
+            Indexing::Default,
+        );
+        if let Some(age_secs) = opts.age {
+            let age_str = age_secs.to_string();
+            encode_field_line(&mut qpack, b"age", age_str.as_bytes(), Indexing::Default);
+        }
+        if opts.send_set_cookie {
+            encode_field_line(
+                &mut qpack,
+                b"set-cookie",
+                b"tracker=ignored; Path=/",
+                Indexing::Default,
+            );
+        }
+        let headers_frame = encode_headers_frame(&qpack).unwrap();
+        out.extend_from_slice(&headers_frame);
+        if !body.is_empty() {
+            let (hdr, hdr_len) = encode_data_header(body.len() as u64).unwrap();
+            out.extend_from_slice(&hdr[..hdr_len]);
+            out.extend_from_slice(body);
+        }
+        out
+    }
+
+    #[cfg(feature = "doh3")]
+    fn extract_virtual_h3_request_body(wire: &[u8]) -> Option<Vec<u8>> {
+        let mut decoder = FrameDecoder::new();
+        let mut unread = Bytes::copy_from_slice(wire);
+        let mut body = Vec::new();
+        while !unread.is_empty() {
+            let item = decoder
+                .decode_next(&mut unread, |ft, len| match ft {
+                    FRAME_DATA => Ok::<_, H3ConnectionClose>(FrameAction::StreamData),
+                    FRAME_HEADERS => Ok(FrameAction::Buffer(len as usize)),
+                    _ => Ok(FrameAction::Skip),
+                })
+                .ok()?;
+            match item {
+                Some(FrameItem::Data(chunk)) => body.extend_from_slice(&chunk),
+                Some(FrameItem::EmptyData | FrameItem::Buffered { .. }) => {}
+                None => break,
+            }
+        }
+        Some(body)
+    }
+
+    #[cfg(feature = "doh3")]
+    struct VirtualDoh3State<'a, F> {
+        fabric: &'a VirtualUdpFabric,
+        remote: SocketAddr,
+        tx_buf: &'a mut Vec<u8>,
+        stream_bufs: &'a mut HashMap<(ConnectionHandle, StreamId), Vec<u8>>,
+        held_replies: &'a mut HashMap<(ConnectionHandle, StreamId), Vec<u8>>,
+        stats: &'a VirtualServerStats,
+        on_query: &'a mut F,
+    }
+
+    #[cfg(feature = "doh3")]
+    fn flush_virtual_server_tx(
+        conn: &mut Connection,
+        fabric: &VirtualUdpFabric,
+        remote: SocketAddr,
+        tx_buf: &mut Vec<u8>,
+    ) {
+        loop {
+            tx_buf.clear();
+            if let Some(tx) = conn.poll_transmit(FakeRuntime::now(), 1, tx_buf) {
+                let end = tx.size.min(tx_buf.len());
+                if end > 0 {
+                    fabric.send_s2c(remote, tx_buf[..end].to_vec());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[cfg(feature = "doh3")]
+    fn drain_virtual_doh3_stream<F>(
+        handle: ConnectionHandle,
+        conn: &mut Connection,
+        control_stream: Option<StreamId>,
+        id: StreamId,
+        state: &mut VirtualDoh3State<'_, F>,
+    ) where
+        F: FnMut(u64, &[u8]) -> VirtualDoh3Action,
+    {
+        let entry = state.stream_bufs.entry((handle, id)).or_default();
+        let mut finished = false;
+        loop {
+            let step = match conn.recv_stream(id).read(true) {
+                Ok(mut chunks) => {
+                    let next = chunks.next(4096);
+                    let _ = chunks.finalize();
+                    next
+                }
+                Err(_) => break,
+            };
+            match step {
+                Ok(Some(chunk)) => entry.extend_from_slice(&chunk.bytes),
+                Ok(None) => {
+                    finished = true;
+                    break;
+                }
+                Err(ReadError::Reset(code)) => {
+                    state.stats.record_client_reset_code(code.into_inner());
+                    state.stream_bufs.remove(&(handle, id));
+                    return;
+                }
+                Err(_) => break,
+            }
+        }
+        if finished && let Some(raw) = state.stream_bufs.remove(&(handle, id)) {
+            state.stats.queries_received.fetch_add(1, Ordering::SeqCst);
+            let dns_body = extract_virtual_h3_request_body(&raw).unwrap_or_default();
+            match (state.on_query)(u64::from(id), &dns_body) {
+                VirtualDoh3Action::Echo {
+                    age,
+                    send_1xx,
+                    send_set_cookie,
+                } => {
+                    let wire = encode_virtual_h3_response(
+                        &dns_body,
+                        VirtualH3ResponseOpts {
+                            age,
+                            send_1xx,
+                            send_set_cookie,
+                        },
+                    );
+                    let _ = conn.send_stream(id).write(&wire);
+                    let _ = conn.send_stream(id).finish();
+                }
+                VirtualDoh3Action::ResetStream(code) => {
+                    let _ = conn
+                        .send_stream(id)
+                        .reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                }
+                VirtualDoh3Action::PostHeaderReset(code) => {
+                    let headers_only =
+                        encode_virtual_h3_response(&[], VirtualH3ResponseOpts::default());
+                    let _ = conn.send_stream(id).write(&headers_only);
+                    flush_virtual_server_tx(conn, state.fabric, state.remote, state.tx_buf);
+                    let _ = conn
+                        .send_stream(id)
+                        .reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                }
+                VirtualDoh3Action::HoldForCancel => {
+                    state.held_replies.insert(
+                        (handle, id),
+                        encode_virtual_h3_response(&dns_body, VirtualH3ResponseOpts::default()),
+                    );
+                }
+                VirtualDoh3Action::Goaway { last_stream_id } => {
+                    if let Some(ctrl) = control_stream
+                        && let Some(goaway) = encode_goaway_frame(last_stream_id)
+                    {
+                        let _ = conn.send_stream(ctrl).write(&goaway);
+                    }
+                    state.held_replies.insert(
+                        (handle, id),
+                        encode_virtual_h3_response(&dns_body, VirtualH3ResponseOpts::default()),
+                    );
+                }
+                VirtualDoh3Action::GoawayAndReset {
+                    last_stream_id,
+                    reset_code,
+                } => {
+                    if let Some(ctrl) = control_stream
+                        && let Some(goaway) = encode_goaway_frame(last_stream_id)
+                    {
+                        let _ = conn.send_stream(ctrl).write(&goaway);
+                    }
+                    let _ = conn
+                        .send_stream(id)
+                        .reset(VarInt::from_u64(reset_code).unwrap_or(VarInt::MAX));
+                }
+                VirtualDoh3Action::GoawayAndClose {
+                    last_stream_id,
+                    close_code,
+                } => {
+                    if let Some(ctrl) = control_stream
+                        && let Some(goaway) = encode_goaway_frame(last_stream_id)
+                    {
+                        let _ = conn.send_stream(ctrl).write(&goaway);
+                        flush_virtual_server_tx(conn, state.fabric, state.remote, state.tx_buf);
+                    }
+                    conn.close(
+                        FakeRuntime::now(),
+                        VarInt::from_u64(close_code).unwrap_or(VarInt::MAX),
+                        Bytes::from_static(b"goaway and close"),
+                    );
+                }
+                VirtualDoh3Action::PushAndClose { close_code } => {
+                    if let Some(push_id) = conn.streams().open(Dir::Uni) {
+                        let _ = conn
+                            .send_stream(push_id)
+                            .write(&[PUSH_STREAM_TYPE as u8, 0x00]);
+                        flush_virtual_server_tx(conn, state.fabric, state.remote, state.tx_buf);
+                    }
+                    conn.close(
+                        FakeRuntime::now(),
+                        VarInt::from_u64(close_code).unwrap_or(VarInt::MAX),
+                        Bytes::from_static(b"push and close"),
+                    );
+                }
+                VirtualDoh3Action::CloseConnection(code) => {
+                    conn.close(
+                        FakeRuntime::now(),
+                        VarInt::from_u64(code).unwrap_or(VarInt::MAX),
+                        Bytes::from_static(b"virtual doh3 close"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Drive a pure in-memory Sans-IO HTTP/3 server over `fabric` with optional
+    /// release trigger for held streams (used to test RFC 9114 §5.2 GOAWAY
+    /// draining deterministically under `FakeRuntime` and `FakeLocalRuntime`).
+    #[cfg(feature = "doh3")]
+    pub(in crate::dns::driver) async fn run_virtual_doh3_server<F>(
+        fabric: VirtualUdpFabric,
+        server_cfg: ServerConfig,
+        stats: Arc<VirtualServerStats>,
+        options: VirtualDoh3ServerOptions,
+        release_held: Option<Arc<AtomicBool>>,
+        mut on_query: F,
+    ) where
+        F: FnMut(u64, &[u8]) -> VirtualDoh3Action,
+    {
+        let mut endpoint = Endpoint::new(
+            Arc::new(EndpointConfig::default()),
+            Some(Arc::new(server_cfg)),
+            false,
+            None,
+        );
+        let mut conns: HashMap<ConnectionHandle, (SocketAddr, Connection, Option<StreamId>, u64)> =
+            HashMap::new();
+        let mut stream_bufs: HashMap<(ConnectionHandle, StreamId), Vec<u8>> = HashMap::new();
+        let mut held_replies: HashMap<(ConnectionHandle, StreamId), Vec<u8>> = HashMap::new();
+        let mut early_replied_streams: HashSet<(ConnectionHandle, StreamId)> = HashSet::new();
+        let mut response_buf = Vec::new();
+        let mut tx_buf = Vec::new();
+        let mut timer_slot = pin!(ArmedTimer::<FakeSleep>::new());
+
+        poll_fn::<(), _>(|cx| {
+            for _ in 0..32 {
+                let mut progressed = false;
+
+                loop {
+                    let pkt = {
+                        let mut state = fabric.inner.lock();
+                        if let Some(pkt) = state.c2s.pop_front() {
+                            Some(pkt)
+                        } else {
+                            state.server_waker = Some(cx.waker().clone());
+                            None
+                        }
+                    };
+                    let Some((remote, bytes)) = pkt else {
+                        break;
+                    };
+                    progressed = true;
+                    let now = FakeRuntime::now();
+                    response_buf.clear();
+                    match endpoint.handle(
+                        now,
+                        remote,
+                        None,
+                        None,
+                        BytesMut::from(bytes.as_slice()),
+                        &mut response_buf,
+                    ) {
+                        Some(DatagramEvent::NewConnection(incoming)) => {
+                            response_buf.clear();
+                            if let Ok((handle, conn)) =
+                                endpoint.accept(incoming, now, &mut response_buf, None)
+                            {
+                                stats.accepted_connections.fetch_add(1, Ordering::SeqCst);
+                                conns.insert(handle, (remote, conn, None, 0));
+                            }
+                            if !response_buf.is_empty() {
+                                fabric.send_s2c(remote, response_buf.clone());
+                            }
+                        }
+                        Some(DatagramEvent::ConnectionEvent(handle, ev)) => {
+                            if let Some((_, conn, _, last_resets)) = conns.get_mut(&handle) {
+                                conn.handle_event(ev);
+                                let total_resets = conn.stats().frame_rx.reset_stream;
+                                if total_resets > *last_resets {
+                                    let delta = (total_resets - *last_resets) as usize;
+                                    *last_resets = total_resets;
+                                    stats.client_reset_frames.fetch_add(delta, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                        Some(DatagramEvent::Response(tx)) => {
+                            let end = tx.size.min(response_buf.len());
+                            if end > 0 {
+                                fabric.send_s2c(remote, response_buf[..end].to_vec());
+                            }
+                        }
+                        None => {}
+                    }
+                }
+
+                // Release any held stream replies if caller flipped the release latch.
+                if let Some(flag) = &release_held
+                    && flag.load(Ordering::Acquire)
+                    && !held_replies.is_empty()
+                {
+                    let drained: Vec<_> = held_replies.drain().collect();
+                    for ((h, sid), wire) in drained {
+                        if let Some((_, conn, _, _)) = conns.get_mut(&h) {
+                            let _ = conn.send_stream(sid).write(&wire);
+                            let _ = conn.send_stream(sid).finish();
+                            progressed = true;
+                        }
+                    }
+                }
+
+                let handles: Vec<ConnectionHandle> = conns.keys().copied().collect();
+                let mut to_remove = Vec::new();
+                let mut earliest_deadline: Option<Instant> = None;
+
+                for handle in handles {
+                    let Some((remote, conn, control_stream, _)) = conns.get_mut(&handle) else {
+                        continue;
+                    };
+                    let remote = *remote;
+                    let now = FakeRuntime::now();
+                    if let Some(dl) = conn.poll_timeout() {
+                        if dl <= now {
+                            conn.handle_timeout(now);
+                            progressed = true;
+                        } else {
+                            earliest_deadline = Some(match earliest_deadline {
+                                Some(cur) => cur.min(dl),
+                                None => dl,
+                            });
+                        }
+                    }
+
+                    while let Some(ev) = conn.poll_endpoint_events() {
+                        progressed = true;
+                        if let Some(conn_ev) = endpoint.handle_event(handle, ev) {
+                            conn.handle_event(conn_ev);
+                        }
+                    }
+
+                    while let Some(ev) = conn.poll() {
+                        progressed = true;
+                        match ev {
+                            Event::HandshakeDataReady => {
+                                if let Some(code) = options.close_on_handshake {
+                                    // Flush Server Initial + Handshake Finished, then
+                                    // immediately send 1-RTT CONNECTION_CLOSE(code) so the
+                                    // client observes `Event::Connected` with
+                                    // `conn.is_closed() == true` before `Event::ConnectionLost`.
+                                    flush_virtual_server_tx(conn, &fabric, remote, &mut tx_buf);
+                                    conn.close(
+                                        now,
+                                        VarInt::from_u64(code).unwrap_or(VarInt::MAX),
+                                        Bytes::from_static(b"close on handshake"),
+                                    );
+                                }
+                            }
+                            Event::Connected => {
+                                // DoH3 client must forbid server-initiated bidi streams (`0`).
+                                if conn.streams().open(Dir::Bi).is_none() {
+                                    stats
+                                        .server_open_bidi_blocked
+                                        .fetch_add(1, Ordering::SeqCst);
+                                }
+                                // Open server control stream (`0x00` + `SETTINGS`).
+                                if let Some(ctrl_id) = conn.streams().open(Dir::Uni) {
+                                    *control_stream = Some(ctrl_id);
+                                    let mut settings_payload = Vec::new();
+                                    if let Some(max_hdr) = options.peer_max_field_section_size {
+                                        // SETTINGS_MAX_FIELD_SECTION_SIZE = 0x06
+                                        settings_payload.push(0x06);
+                                        let (v, vw) = varint::encode_to_array(max_hdr).unwrap();
+                                        settings_payload.extend_from_slice(&v[..vw]);
+                                    }
+                                    let (sl, slw) =
+                                        varint::encode_to_array(settings_payload.len() as u64)
+                                            .unwrap();
+                                    let mut preface =
+                                        Vec::with_capacity(2 + slw + settings_payload.len() + 16);
+                                    preface.push(CONTROL_STREAM_TYPE as u8);
+                                    preface.push(FRAME_SETTINGS as u8);
+                                    preface.extend_from_slice(&sl[..slw]);
+                                    preface.extend_from_slice(&settings_payload);
+                                    if let Some(goaway_id) = options.goaway_on_connect
+                                        && let Some(goaway) = encode_goaway_frame(goaway_id)
+                                    {
+                                        preface.extend_from_slice(&goaway);
+                                    }
+                                    if options.send_grease_control_frame {
+                                        // Unknown/GREASE frame type 0x21, len 3, payload "xyz".
+                                        preface.extend_from_slice(&[0x21, 0x03, b'x', b'y', b'z']);
+                                    }
+                                    let _ = conn.send_stream(ctrl_id).write(&preface);
+                                    if options.close_control_stream {
+                                        let _ = conn.send_stream(ctrl_id).finish();
+                                    }
+                                }
+                                if options.send_grease_uni_stream
+                                    && let Some(grease_id) = conn.streams().open(Dir::Uni)
+                                {
+                                    let _ = conn
+                                        .send_stream(grease_id)
+                                        .write(&[0x21, b'g', b'r', b'e']);
+                                    let _ = conn.send_stream(grease_id).finish();
+                                }
+                                if options.send_push_stream
+                                    && let Some(push_id) = conn.streams().open(Dir::Uni)
+                                {
+                                    let _ = conn
+                                        .send_stream(push_id)
+                                        .write(&[PUSH_STREAM_TYPE as u8, 0x00]);
+                                }
+                            }
+                            Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
+                                while let Some(sid) = conn.streams().accept(Dir::Uni) {
+                                    if options.stop_client_control_stream {
+                                        let _ =
+                                            conn.recv_stream(sid).stop(VarInt::from_u32(0x0100));
+                                    } else if let Ok(mut chunks) = conn.recv_stream(sid).read(true)
+                                    {
+                                        let _ = chunks.next(4096);
+                                        let _ = chunks.finalize();
+                                    }
+                                }
+                            }
+                            Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
+                                while let Some(sid) = conn.streams().accept(Dir::Bi) {
+                                    if let Some((stop_code, ref early_body)) =
+                                        options.early_reply_stop_sending
+                                    {
+                                        stats.queries_received.fetch_add(1, Ordering::SeqCst);
+                                        let _ = conn.recv_stream(sid).stop(
+                                            VarInt::from_u64(stop_code).unwrap_or(VarInt::MAX),
+                                        );
+                                        let wire = encode_virtual_h3_response(
+                                            early_body,
+                                            VirtualH3ResponseOpts::default(),
+                                        );
+                                        let _ = conn.send_stream(sid).write(&wire);
+                                        let _ = conn.send_stream(sid).finish();
+                                        early_replied_streams.insert((handle, sid));
+                                        continue;
+                                    }
+                                    stream_bufs.insert((handle, sid), Vec::new());
+                                    let mut state = VirtualDoh3State {
+                                        fabric: &fabric,
+                                        remote,
+                                        tx_buf: &mut tx_buf,
+                                        stream_bufs: &mut stream_bufs,
+                                        held_replies: &mut held_replies,
+                                        stats: &stats,
+                                        on_query: &mut on_query,
+                                    };
+                                    drain_virtual_doh3_stream(
+                                        handle,
+                                        conn,
+                                        *control_stream,
+                                        sid,
+                                        &mut state,
+                                    );
+                                }
+                            }
+                            Event::Stream(StreamEvent::Readable { id }) => {
+                                if id.dir() == Dir::Uni {
+                                    if options.stop_client_control_stream {
+                                        let _ = conn.recv_stream(id).stop(VarInt::from_u32(0x0100));
+                                    } else if let Ok(mut chunks) = conn.recv_stream(id).read(true) {
+                                        let _ = chunks.next(4096);
+                                        let _ = chunks.finalize();
+                                    }
+                                    continue;
+                                }
+                                if early_replied_streams.contains(&(handle, id)) {
+                                    if let Ok(mut chunks) = conn.recv_stream(id).read(true) {
+                                        if let Err(ReadError::Reset(code)) = chunks.next(0) {
+                                            stats.record_client_reset_code(code.into_inner());
+                                            early_replied_streams.remove(&(handle, id));
+                                        }
+                                        let _ = chunks.finalize();
+                                    }
+                                    continue;
+                                }
+                                let mut state = VirtualDoh3State {
+                                    fabric: &fabric,
+                                    remote,
+                                    tx_buf: &mut tx_buf,
+                                    stream_bufs: &mut stream_bufs,
+                                    held_replies: &mut held_replies,
+                                    stats: &stats,
+                                    on_query: &mut on_query,
+                                };
+                                drain_virtual_doh3_stream(
+                                    handle,
+                                    conn,
+                                    *control_stream,
+                                    id,
+                                    &mut state,
+                                );
+                            }
+                            Event::Stream(StreamEvent::Stopped { error_code, .. }) => {
+                                stats.record_stop_sending_code(error_code.into_inner());
+                            }
+                            Event::ConnectionLost { reason } => {
+                                match reason {
+                                    ConnectionError::ApplicationClosed(app) => {
+                                        stats.record_close_code(app.error_code.into_inner());
+                                    }
+                                    ConnectionError::ConnectionClosed(close) => {
+                                        stats.record_transport_close_code(u64::from(
+                                            close.error_code,
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                                to_remove.push(handle);
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    loop {
+                        tx_buf.clear();
+                        if let Some(tx) = conn.poll_transmit(FakeRuntime::now(), 1, &mut tx_buf) {
+                            let end = tx.size.min(tx_buf.len());
+                            if end > 0 {
+                                fabric.send_s2c(remote, tx_buf[..end].to_vec());
+                                progressed = true;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if let Some(dl) = conn.poll_timeout() {
+                        earliest_deadline = Some(match earliest_deadline {
+                            Some(cur) => cur.min(dl),
+                            None => dl,
+                        });
+                    }
+                }
+
+                for handle in to_remove {
+                    conns.remove(&handle);
+                    stream_bufs.retain(|(h, _), _| *h != handle);
+                    held_replies.retain(|(h, _), _| *h != handle);
+                    early_replied_streams.retain(|(h, _)| *h != handle);
+                }
+
+                if let Some(dl) = earliest_deadline {
+                    if timer_slot
+                        .as_mut()
+                        .poll_deadline(dl, FakeRuntime::now, FakeRuntime::sleep_until, cx)
+                        .is_ready()
+                    {
+                        progressed = true;
+                    }
+                } else {
+                    timer_slot.as_mut().clear();
+                }
+
+                if !progressed {
+                    return Poll::Pending;
+                }
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -1710,20 +2617,29 @@ mod tests {
 
     use quinn_proto::{ApplicationClose, ConnectionClose, TransportError, TransportErrorCode};
 
-    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[cfg(all(
+        feature = "doq",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
     use super::virtual_quic_test::{
         VirtualDoqAction, VirtualServerStats, VirtualUdpFabric, VirtualUdpTransport,
-        build_virtual_doq_tls, install_virtual_fabric, run_virtual_doq_server,
+        build_virtual_quic_tls, install_virtual_fabric, run_virtual_doq_server,
     };
     use super::*;
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     use crate::dns::driver::tls::DnsTlsConfig;
     use crate::runtime::RuntimeCompletion;
-    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[cfg(all(
+        feature = "doq",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
     use crate::runtime::fake::FakeLocalRuntime;
     use crate::runtime::fake::FakeRuntime;
     use crate::runtime::time::MAX_SLEEP_SEGMENT;
-    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[cfg(all(
+        feature = "doq",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
     use crate::runtime::{RuntimeLocal, RuntimePoll};
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     use crate::tls::RustlsConnector;
@@ -2009,16 +2925,18 @@ mod tests {
     fn build_dns_quic_client_config_rejects_tls12_only_connector_without_panicking() {
         let tls12_only = RustlsConnector::with_webpki_roots_versioned(&[&rustls::version::TLS12]);
         let dns_tls = DnsTlsConfig::from_connector(&tls12_only);
-        let err = build_dns_quic_client_config(
-            dns_tls.doq_client_config(),
-            TransportConfig::default(),
-            b"doq",
-        )
-        .unwrap_err();
+        #[cfg(feature = "doq")]
+        let (cfg, alpn) = (dns_tls.doq_client_config(), b"doq".as_slice());
+        #[cfg(all(not(feature = "doq"), feature = "doh3"))]
+        let (cfg, alpn) = (dns_tls.doh3_client_config(), b"h3".as_slice());
+        let err = build_dns_quic_client_config(cfg, TransportConfig::default(), alpn).unwrap_err();
         assert_eq!(err.tls_kind(), Some(DnsTlsKind::InvalidInput));
     }
 
-    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[cfg(all(
+        feature = "doq",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
     #[test]
     fn virtual_quic_handshake_pto_recovery_idle_param_and_spoof_guard_on_fake_runtimes() {
         // 1. Send runtime (`FakeRuntime`): drop first Client Initial so QUIC
@@ -2031,7 +2949,7 @@ mod tests {
             fabric.drop_next_client_packets(1);
 
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(7)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(7)), &[b"doq"]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
                 fabric.clone(),
@@ -2104,7 +3022,7 @@ mod tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(12)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(12)), &[b"doq"]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeLocalRuntime::spawn_local(run_virtual_doq_server(
                 fabric,
@@ -2161,7 +3079,7 @@ mod tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"h2"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h2"]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
                 fabric,
@@ -2224,7 +3142,7 @@ mod tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
                 fabric,

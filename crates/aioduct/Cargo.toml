@@ -25,8 +25,9 @@ dns = ["dep:socket2"]
 # Runtime-agnostic Sans-IO DNSSEC validation (RFC 4033/4034/4035/5155; requires rustls-ring or rustls-aws-lc-rs)
 dnssec = ["dns", "aws-lc-rs?/ring-sig-verify"]
 # Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484), DNS-over-TLS (RFC 7858),
-# and DNS-over-QUIC (RFC 9250)
+# DNS-over-QUIC (RFC 9250), and DNS-over-HTTP/3 (RFC 8484 over RFC 9114)
 doh = ["dns", "rustls"]
+doh3 = ["dns", "rustls", "dep:quinn-proto"]
 dot = ["dns", "rustls"]
 doq = ["dns", "rustls", "dep:quinn-proto"]
 blocking = []
@@ -174,6 +175,7 @@ features = [
     "dns",
     "dnssec",
     "doh",
+    "doh3",
     "dot",
     "doq",
     "blocking",

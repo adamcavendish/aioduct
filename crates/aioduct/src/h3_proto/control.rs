@@ -231,13 +231,13 @@ impl ControlStreamState {
     }
 
     /// Returns the validated peer settings once received.
-    #[cfg(test)]
+    #[cfg(any(feature = "doh3", test))]
     pub(crate) const fn peer_settings(&self) -> Option<PeerSettings> {
         self.peer_settings
     }
 
     /// Returns the lowest validated `GOAWAY` stream ID received so far, if any.
-    #[cfg(test)]
+    #[cfg(any(feature = "doh3", test))]
     pub(crate) const fn goaway_id(&self) -> Option<u64> {
         self.goaway_id
     }

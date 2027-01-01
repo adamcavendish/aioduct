@@ -80,7 +80,7 @@ const MAX_DNS_LABEL_LEN: usize = 63;
 const MAX_DNS_DOMAIN_LEN: usize = 253;
 
 /// Pre-validated TLS server name (DNS hostname or IP literal) parsed once at
-/// [`NameServer`] construction and reused across DoT/DoH/DoQ TLS handshakes.
+/// [`NameServer`] construction and reused across DoT/DoH/DoH3/DoQ TLS handshakes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ValidatedTlsServerName {
     canonical: String,
@@ -102,8 +102,9 @@ impl ValidatedTlsServerName {
     }
 }
 
-/// Pre-validated DNS-over-HTTPS endpoint components parsed once at
-/// [`NameServer::doh`] construction and reused across every DoH exchange.
+/// Pre-validated DNS-over-HTTPS / DNS-over-HTTP/3 endpoint components parsed
+/// once at [`NameServer::doh`] / [`NameServer::doh3`] construction and reused
+/// across every DoH/DoH3 exchange.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ValidatedDohEndpoint {
     pub(crate) normalized_url: String,
@@ -137,9 +138,14 @@ pub(crate) enum NameServerProtocol {
         /// Pre-validated TLS server name (SNI / certificate identity) for verification.
         tls_server_name: Arc<ValidatedTlsServerName>,
     },
-    /// DNS over HTTPS (RFC 8484).
+    /// DNS over HTTPS (RFC 8484, HTTP/2 or HTTP/1.1 over TLS).
     DoH {
         /// Pre-validated HTTPS endpoint URL, SNI, authority, and HTTP/1.1 + HTTP/2 URIs.
+        endpoint: Arc<ValidatedDohEndpoint>,
+    },
+    /// DNS over HTTP/3 (RFC 8484 over RFC 9114 QUIC + HTTP/3).
+    DoH3 {
+        /// Pre-validated HTTPS endpoint URL, SNI, authority, and HTTP/3 request URI.
         endpoint: Arc<ValidatedDohEndpoint>,
     },
     /// DNS over QUIC (RFC 9250).
@@ -155,9 +161,10 @@ pub(crate) enum NameServerProtocol {
 ///
 /// Construct a UDP or TCP endpoint with [`NameServer::udp`] or
 /// [`NameServer::tcp`], or an encrypted endpoint with `NameServer::dot` (with
-/// the `dot` feature), `NameServer::doh` (with the `doh` feature), or
-/// `NameServer::doq` (with the `doq` feature), and optionally configure whether
-/// negative answers (`NXDOMAIN` / `NODATA`) from this server are trusted via
+/// the `dot` feature), `NameServer::doh` (with the `doh` feature),
+/// `NameServer::doh3` (with the `doh3` feature), or `NameServer::doq` (with
+/// the `doq` feature), and optionally configure whether negative answers
+/// (`NXDOMAIN` / `NODATA`) from this server are trusted via
 /// [`NameServer::with_trust_negative_responses`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NameServer {
@@ -267,6 +274,44 @@ impl NameServer {
         Ok(Self::new(addr, NameServerProtocol::DoH { endpoint }))
     }
 
+    /// Shared constructor for `NameServer::doh3` and `NameServer::doh3_for_test`.
+    #[cfg(any(feature = "doh3", test))]
+    fn build_doh3(addr: SocketAddr, endpoint_url: &str) -> Result<Self, AioductError> {
+        validate_nameserver_addr(addr, "DoH3")?;
+        let endpoint = Arc::new(parse_doh_endpoint_url(endpoint_url)?);
+        Ok(Self::new(addr, NameServerProtocol::DoH3 { endpoint }))
+    }
+
+    /// Create a DNS-over-HTTP/3 upstream name server entry (RFC 8484 over
+    /// RFC 9114 HTTP/3 and QUIC).
+    ///
+    /// Requires the `doh3` feature (and a `rustls` crypto provider). Queries
+    /// are sent via HTTP/3 `POST` with `Content-Type: application/dns-message`
+    /// over QUIC + TLS 1.3 using ALPN `"h3"` to `addr`, verifying the server
+    /// certificate against the host in `endpoint_url`. Never silently falls
+    /// back to TCP DoH or cleartext DNS; configure an explicit fallback list
+    /// such as `[NameServer::doh3(..), NameServer::doh(..)]` if desired.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`] if `addr` has an unspecified IP or
+    /// port `0`, or if `endpoint_url` is not a valid `https://` URL without
+    /// userinfo or fragments (RFC 8484 §5).
+    #[cfg(feature = "doh3")]
+    pub fn doh3(addr: SocketAddr, endpoint_url: impl AsRef<str>) -> Result<Self, AioductError> {
+        Self::build_doh3(addr, endpoint_url.as_ref())
+    }
+
+    /// Create a DNS-over-HTTP/3 name server entry in unit tests regardless of
+    /// whether the `doh3` Cargo feature is enabled.
+    #[cfg(test)]
+    pub(crate) fn doh3_for_test(
+        addr: SocketAddr,
+        endpoint_url: impl AsRef<str>,
+    ) -> Result<Self, AioductError> {
+        Self::build_doh3(addr, endpoint_url.as_ref())
+    }
+
     /// Shared constructor for `NameServer::doq` and `NameServer::doq_for_test`.
     #[cfg(any(feature = "doq", test))]
     fn build_doq(addr: SocketAddr, tls_server_name: &str) -> Result<Self, AioductError> {
@@ -369,9 +414,16 @@ impl NameServer {
         matches!(self.protocol, NameServerProtocol::DoT { .. })
     }
 
-    /// Return `true` if this server uses DNS-over-HTTPS (RFC 8484).
+    /// Return `true` if this server uses DNS-over-HTTPS (RFC 8484, HTTP/2 or
+    /// HTTP/1.1 over TLS).
     pub fn is_doh(&self) -> bool {
         matches!(self.protocol, NameServerProtocol::DoH { .. })
+    }
+
+    /// Return `true` if this server uses DNS-over-HTTP/3 (RFC 8484 over
+    /// RFC 9114 HTTP/3 and QUIC).
+    pub fn is_doh3(&self) -> bool {
+        matches!(self.protocol, NameServerProtocol::DoH3 { .. })
     }
 
     /// Return `true` if this server uses DNS-over-QUIC (RFC 9250).
@@ -380,12 +432,13 @@ impl NameServer {
     }
 
     /// Return `true` if this server uses a cryptographically protected DNS
-    /// transport (DoT, DoH, or DoQ) per RFC 9460 §3.1.
+    /// transport (DoT, DoH, DoH3, or DoQ) per RFC 9460 §3.1.
     pub(crate) fn is_encrypted(&self) -> bool {
         matches!(
             self.protocol,
             NameServerProtocol::DoT { .. }
                 | NameServerProtocol::DoH { .. }
+                | NameServerProtocol::DoH3 { .. }
                 | NameServerProtocol::DoQ { .. }
         )
     }
@@ -393,9 +446,9 @@ impl NameServer {
     /// Return the configured TLS server name when this server uses
     /// DNS-over-TLS (RFC 7858) or DNS-over-QUIC (RFC 9250).
     ///
-    /// Returns `Some` for DoT and DoQ name servers and `None` for UDP, TCP, and
-    /// DoH (for DoH, the TLS certificate identity comes from the host in
-    /// [`Self::doh_endpoint_url`]).
+    /// Returns `Some` for DoT and DoQ name servers and `None` for UDP, TCP,
+    /// DoH, and DoH3 (for DoH and DoH3, the TLS certificate identity comes from
+    /// the host in [`Self::doh_endpoint_url`]).
     pub fn tls_server_name(&self) -> Option<&str> {
         match &self.protocol {
             NameServerProtocol::DoT { tls_server_name } => Some(tls_server_name.as_str()),
@@ -403,15 +456,18 @@ impl NameServer {
             NameServerProtocol::Udp
             | NameServerProtocol::Tcp
             | NameServerProtocol::DoH { .. }
+            | NameServerProtocol::DoH3 { .. }
             | NameServerProtocol::Mdns => None,
         }
     }
 
     /// Return the configured HTTPS endpoint URL when this server uses
-    /// DNS-over-HTTPS (RFC 8484).
+    /// DNS-over-HTTPS (RFC 8484) or DNS-over-HTTP/3 (RFC 8484 over HTTP/3).
     pub fn doh_endpoint_url(&self) -> Option<&str> {
         match &self.protocol {
-            NameServerProtocol::DoH { endpoint } => Some(endpoint.normalized_url.as_str()),
+            NameServerProtocol::DoH { endpoint } | NameServerProtocol::DoH3 { endpoint } => {
+                Some(endpoint.normalized_url.as_str())
+            }
             NameServerProtocol::Udp
             | NameServerProtocol::Tcp
             | NameServerProtocol::DoT { .. }
@@ -1714,7 +1770,10 @@ fn should_prefer_route(candidate: &DomainRoute, current: &DomainRoute) -> bool {
 /// `DnsName` rules (labels `1..=63` octets, total `<= 253` octets, ASCII
 /// letters/digits/underscore/hyphen, no leading or trailing hyphens, and
 /// non-all-numeric final label).
-#[cfg(any(not(any(feature = "dot", feature = "doh", feature = "doq")), test))]
+#[cfg(any(
+    not(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3")),
+    test
+))]
 fn is_valid_tls_dns_name(candidate: &str) -> bool {
     #[derive(Clone, Copy)]
     enum State {
@@ -1805,7 +1864,7 @@ pub(crate) fn parse_tls_server_name(raw: &str) -> Result<ValidatedTlsServerName,
         unbracketed
     };
 
-    #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+    #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
     {
         let invalid = || AioductError::InvalidUrl(format!("invalid DNS TLS server name `{raw}`"));
         match rustls::pki_types::ServerName::try_from(candidate).map_err(|_| invalid())? {
@@ -1827,7 +1886,7 @@ pub(crate) fn parse_tls_server_name(raw: &str) -> Result<ValidatedTlsServerName,
         }
     }
 
-    #[cfg(not(any(feature = "dot", feature = "doh", feature = "doq")))]
+    #[cfg(not(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3")))]
     {
         if is_valid_tls_dns_name(candidate) {
             return Ok(ValidatedTlsServerName {
@@ -2061,6 +2120,10 @@ impl Fnv1a64 {
                 self.write_str(tls_server_name.as_str());
             }
             NameServerProtocol::Mdns => self.write_u8(6),
+            NameServerProtocol::DoH3 { endpoint } => {
+                self.write_u8(7);
+                self.write_str(&endpoint.normalized_url);
+            }
         }
         self.write_u8(u8::from(ns.trust_negative_responses));
     }
@@ -2834,7 +2897,117 @@ mod tests {
         ));
     }
 
-    #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+    #[test]
+    fn name_server_doh3_enforces_https_scheme_url_hygiene_and_distinct_fingerprint() {
+        //= references/rfc/rfc8484.txt#section-5
+        //= type=test
+        //# This protocol MUST be used with the https URI scheme [RFC7230].
+        let default_path =
+            NameServer::doh3_for_test("1.1.1.1:443".parse().unwrap(), "https://cloudflare-dns.com")
+                .unwrap();
+        assert!(default_path.is_doh3());
+        assert!(!default_path.is_doh());
+        assert!(!default_path.is_dot());
+        assert!(!default_path.is_doq());
+        assert!(default_path.is_encrypted());
+        assert_eq!(
+            default_path.doh_endpoint_url(),
+            Some("https://cloudflare-dns.com/")
+        );
+        assert_eq!(default_path.tls_server_name(), None);
+
+        #[cfg(feature = "doh3")]
+        {
+            let via_pub =
+                NameServer::doh3("1.1.1.1:443".parse().unwrap(), "https://cloudflare-dns.com")
+                    .unwrap();
+            assert_eq!(via_pub, default_path);
+        }
+
+        // Unlike DoT/DoQ, DoH3 permits arbitrary non-zero ports including 53 (matching DoH).
+        let port53 = NameServer::doh3_for_test(
+            "127.0.0.1:53".parse().unwrap(),
+            "https://dns.test:53/custom/dns-query?v=1",
+        )
+        .unwrap();
+        assert!(port53.is_doh3());
+        assert_eq!(
+            port53.doh_endpoint_url(),
+            Some("https://dns.test:53/custom/dns-query?v=1")
+        );
+
+        let v6_url = NameServer::doh3_for_test(
+            "[2001:4860:4860::8888]:443".parse().unwrap(),
+            "https://[2001:4860:4860::8888]/dns-query",
+        )
+        .unwrap();
+        assert_eq!(
+            v6_url.doh_endpoint_url(),
+            Some("https://[2001:4860:4860::8888]/dns-query")
+        );
+
+        // Topology fingerprint distinguishes DoH3 from DoH on the exact same (addr, url).
+        #[cfg(feature = "doh")]
+        {
+            let doh_same =
+                NameServer::doh("1.1.1.1:443".parse().unwrap(), "https://cloudflare-dns.com")
+                    .unwrap();
+            let cfg_doh = DnsConfig::from_name_servers([doh_same]);
+            let cfg_doh3 = DnsConfig::from_name_servers([default_path.clone()]);
+            assert!(!cfg_doh.topology_matches(&cfg_doh3));
+            assert_ne!(
+                cfg_doh.topology_fingerprint(),
+                cfg_doh3.topology_fingerprint()
+            );
+        }
+
+        for bad_addr in [
+            "1.1.1.1:0",
+            "0.0.0.0:443",
+            "[::]:443",
+            "[::ffff:0.0.0.0]:443",
+        ] {
+            assert!(
+                matches!(
+                    NameServer::doh3_for_test(
+                        bad_addr.parse().unwrap(),
+                        "https://cloudflare-dns.com/dns-query"
+                    ),
+                    Err(AioductError::InvalidUrl(_))
+                ),
+                "expected InvalidUrl for DoH3 addr {bad_addr}"
+            );
+        }
+
+        for bad_url in [
+            "http://cloudflare-dns.com/dns-query",
+            "ftp://cloudflare-dns.com/dns-query",
+            "not-a-url",
+            "https://user:pass@cloudflare-dns.com/dns-query",
+            "https://user@cloudflare-dns.com/dns-query",
+            "https://cloudflare-dns.com/dns-query#frag",
+            "https://cloudflare-dns.com:0/dns-query",
+            "https://dns.ex\tample/dns-query",
+            "https://dns.example/dns-\r\nquery",
+            " https://dns.example/dns-query ",
+        ] {
+            assert!(
+                matches!(
+                    NameServer::doh3_for_test("1.1.1.1:443".parse().unwrap(), bad_url),
+                    Err(AioductError::InvalidUrl(_))
+                ),
+                "expected InvalidUrl for DoH3 URL {bad_url:?}"
+            );
+        }
+
+        let overlong = format!("https://cloudflare-dns.com/{}", "a".repeat(70_000));
+        assert!(matches!(
+            NameServer::doh3_for_test("1.1.1.1:443".parse().unwrap(), &overlong),
+            Err(AioductError::InvalidUrl(_))
+        ));
+    }
+
+    #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
     #[test]
     fn pure_tls_dns_name_validator_matches_rustls_pki_types() {
         let max_label = "a".repeat(63);

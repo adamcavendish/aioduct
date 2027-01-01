@@ -6,6 +6,7 @@ use aioduct::__fuzz::dns_wire::{
     StructuredWireInput, check_dnssec_rdata, check_name_from_ascii, check_raw_packet,
     check_structured_roundtrip, check_svcb_rdata, check_tcp_framing,
 };
+use aioduct::__fuzz::doh3_proto::check_doh3_proto;
 use aioduct::__fuzz::doq_proto::check_doq_proto;
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -46,6 +47,12 @@ fuzz_target!(|data: &[u8]| {
     assert!(
         doq_res.is_ok(),
         "DoQ protocol framing/padding invariant failed: {doq_res:?}"
+    );
+
+    let doh3_res = check_doh3_proto(data);
+    assert!(
+        doh3_res.is_ok(),
+        "DoH3 protocol framing/control/response invariant failed: {doh3_res:?}"
     );
 
     if let Ok(text) = std::str::from_utf8(data) {

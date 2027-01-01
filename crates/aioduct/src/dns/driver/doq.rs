@@ -27,15 +27,13 @@ use std::task::Context;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use quinn_proto::{
-    Dir, FinishError, IdleTimeout, ReadError, ReadableError, StreamEvent, StreamId,
-    TransportConfig, VarInt, WriteError,
-};
+use quinn_proto::{Dir, StreamEvent, StreamId, TransportConfig, VarInt};
 
 use super::quic::{
-    DnsQuicProto, MAX_CLOSE_FLUSH_PACKETS, QuicSessionHandler, build_dns_quic_client_config,
-    close_and_flush_dns_quic, close_and_try_flush_dns_quic_sync, drive_dns_quic,
-    flush_pending_transmits,
+    CloseOnDropQuic, DEFAULT_INLINE_QUIC_IDLE_TIMEOUT, DnsQuicChunk, DnsQuicProto,
+    MAX_CLOSE_FLUSH_PACKETS, QuicSessionHandler, QuicStreamWriter, SendProgress,
+    build_dns_quic_client_config, close_and_flush_dns_quic, dns_quic_transport_config,
+    drive_dns_quic, flush_pending_transmits, read_dns_quic_chunk,
 };
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, map_connect_error};
@@ -45,27 +43,6 @@ use crate::dns::doq_proto::{
 };
 use crate::dns::{DnsError, DnsQuicKind};
 
-/// Upper bound on QUIC `max_idle_timeout` passed into `quinn-proto` (365 days).
-///
-/// Stays far below host `Instant` overflow limits on macOS (`~584 yr`), Linux,
-/// and Windows while remaining comfortably above `MAX_SLEEP_SEGMENT` (24 days)
-/// so multi-segment pool idle timers exercise full segmentation.
-const MAX_DOQ_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(365 * 86_400);
-
-/// Default QUIC idle timeout for unpooled inline DoQ exchanges (RFC 9250 §4.4).
-const DEFAULT_INLINE_DOQ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Per-stream QUIC receive window (128 KiB > 65,537-byte maximum framed DNS
-/// message size per RFC 9250 §4.6).
-const DOQ_STREAM_RECV_WINDOW_BYTES: u32 = 128 * 1024;
-
-/// Connection-level QUIC receive window (1 MiB) allowing concurrent in-flight
-/// DNS queries while bounding peer memory consumption (RFC 9250 §5.8).
-const DOQ_CONN_RECV_WINDOW_BYTES: u32 = 1024 * 1024;
-
-/// Maximum bytes read per `chunks.next(...)` pull on a DoQ receive stream.
-const DOQ_STREAM_READ_CHUNK_BYTES: usize = 8192;
-
 /// Close reason payload sent in `CONNECTION_CLOSE(DOQ_PROTOCOL_ERROR)` when
 /// a DoQ server violates RFC 9250 §4.3.3 by sending `STOP_SENDING` to a client.
 pub(super) const REASON_UNEXPECTED_STOP_SENDING: &[u8] = b"unexpected STOP_SENDING";
@@ -74,15 +51,8 @@ pub(super) const REASON_UNEXPECTED_STOP_SENDING: &[u8] = b"unexpected STOP_SENDI
 /// a DoQ server violates RFC 9250 §4.3.3 by opening a server-initiated stream.
 pub(super) const REASON_UNEXPECTED_SERVER_STREAM: &[u8] = b"unexpected server stream";
 
-/// Clamp a DoQ QUIC idle timeout into `1 ms..=MAX_DOQ_QUIC_IDLE_TIMEOUT` so
-/// `quinn-proto`'s internal `now + dt` idle timer can never overflow host
-/// `Instant`, and both transport negotiation and pool idle accounting agree.
-pub(super) fn clamp_doq_idle_timeout(idle_timeout: Duration) -> Duration {
-    idle_timeout.clamp(Duration::from_millis(1), MAX_DOQ_QUIC_IDLE_TIMEOUT)
-}
-
 /// Construct a hardened `quinn_proto::TransportConfig` for RFC 9250 DoQ:
-/// - Negotiates `idle_timeout` (clamped via [`clamp_doq_idle_timeout`]) without
+/// - Negotiates `idle_timeout` (clamped via [`super::quic::clamp_dns_quic_idle_timeout`]) without
 ///   spurious keep-alive probes (RFC 9250 §§4.4, 5.5.2)
 /// - Advertises 0 server-initiated bidi/uni streams (enforced at the QUIC
 ///   transport layer via `STREAM_LIMIT_ERROR` per RFC 9000 §4.6, backed by
@@ -90,19 +60,7 @@ pub(super) fn clamp_doq_idle_timeout(idle_timeout: Duration) -> Duration {
 /// - Disables QUIC DATAGRAM frames and DPLPMTUD probes
 /// - Bounds per-stream and connection receive windows (RFC 9250 §5.8).
 pub(super) fn doq_transport_config(idle_timeout: Duration) -> TransportConfig {
-    let mut cfg = TransportConfig::default();
-    let clamped = clamp_doq_idle_timeout(idle_timeout);
-    if let Ok(timeout) = IdleTimeout::try_from(clamped) {
-        cfg.max_idle_timeout(Some(timeout));
-    }
-    cfg.keep_alive_interval(None);
-    cfg.max_concurrent_bidi_streams(VarInt::from_u32(0));
-    cfg.max_concurrent_uni_streams(VarInt::from_u32(0));
-    cfg.datagram_receive_buffer_size(None);
-    cfg.mtu_discovery_config(None);
-    cfg.stream_receive_window(VarInt::from_u32(DOQ_STREAM_RECV_WINDOW_BYTES));
-    cfg.receive_window(VarInt::from_u32(DOQ_CONN_RECV_WINDOW_BYTES));
-    cfg
+    dns_quic_transport_config(idle_timeout, 0)
 }
 
 pub(super) fn doq_code_varint(code: u64) -> VarInt {
@@ -138,32 +96,6 @@ pub(super) fn stream_reset_error(code: u64) -> DnsError {
     }
 }
 
-/// Drop guard ensuring any cancelled inline or pooled DoQ driver future sends
-/// a best-effort synchronous `CONNECTION_CLOSE(DOQ_NO_ERROR)` before closing
-/// its UDP socket (RFC 9250 §4.4).
-pub(super) struct CloseOnDropQuic<T: DnsTransport> {
-    pub(super) sock: T::UdpSocket,
-    pub(super) proto: DnsQuicProto,
-    pub(super) closed: bool,
-}
-
-impl<T: DnsTransport> Drop for CloseOnDropQuic<T> {
-    fn drop(&mut self) {
-        if !self.closed && self.proto.is_connected() {
-            //= references/rfc/rfc9250.txt#section-4.4
-            //# A client that has outstanding queries SHOULD close
-            //# the connection explicitly using QUIC's CONNECTION_CLOSE mechanism and
-            //# the DoQ error code DOQ_NO_ERROR.
-            close_and_try_flush_dns_quic_sync::<T>(
-                &self.sock,
-                &mut self.proto,
-                doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
-                b"cancelled",
-            );
-        }
-    }
-}
-
 /// Execute one RFC 9250 DNS-over-QUIC exchange completely inline over
 /// transport `T` with zero background tasks.
 ///
@@ -191,7 +123,7 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
 ) -> Result<Vec<u8>, DnsError> {
     let client_config = build_dns_quic_client_config(
         tls_config.doq_client_config(),
-        doq_transport_config(DEFAULT_INLINE_DOQ_IDLE_TIMEOUT),
+        doq_transport_config(DEFAULT_INLINE_QUIC_IDLE_TIMEOUT),
         DOQ_ALPN,
     )?;
 
@@ -207,11 +139,12 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
     let mut session = CloseOnDropQuic::<T> {
         sock,
         proto,
+        close_code: doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
         closed: false,
     };
 
     let mut handler = InlineDoqHandler {
-        writer: DoqStreamWriter::new(framed),
+        writer: QuicStreamWriter::new_with_fin(framed),
         stream_id: None,
         decoder: Some(DoqStreamDecoder::new()),
         protocol_close_reason: None,
@@ -272,63 +205,7 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
     result
 }
 
-// ── Shared stream send/recv helpers ──────────────────────────────────────────
-
-pub(super) enum SendProgress {
-    Complete,
-    Blocked,
-    Stopped(VarInt),
-    ClosedStream,
-}
-
-/// Shared non-blocking writer driving a single 2-octet length-framed DoQ query
-/// onto one QUIC send stream and terminating it with `STREAM FIN`
-/// (RFC 9250 §4.2).
-pub(super) struct DoqStreamWriter {
-    frame: Bytes,
-    written: usize,
-    pub(super) finished: bool,
-}
-
-impl DoqStreamWriter {
-    pub(super) fn new(frame: Bytes) -> Self {
-        Self {
-            frame,
-            written: 0,
-            finished: false,
-        }
-    }
-
-    pub(super) fn drive(&mut self, proto: &mut DnsQuicProto, id: StreamId) -> SendProgress {
-        if self.finished {
-            return SendProgress::Complete;
-        }
-        while self.written < self.frame.len() {
-            match proto
-                .conn
-                .send_stream(id)
-                .write(&self.frame[self.written..])
-            {
-                Ok(n) => self.written += n,
-                Err(WriteError::Blocked) => return SendProgress::Blocked,
-                Err(WriteError::Stopped(code)) => return SendProgress::Stopped(code),
-                Err(WriteError::ClosedStream) => return SendProgress::ClosedStream,
-            }
-        }
-        //= references/rfc/rfc9250.txt#section-4.2
-        //# The client MUST send the DNS query over the selected stream and MUST
-        //# indicate through the STREAM FIN mechanism that no further data will
-        //# be sent on that stream.
-        match proto.conn.send_stream(id).finish() {
-            Ok(()) => {
-                self.finished = true;
-                SendProgress::Complete
-            }
-            Err(FinishError::Stopped(code)) => SendProgress::Stopped(code),
-            Err(FinishError::ClosedStream) => SendProgress::ClosedStream,
-        }
-    }
-}
+// ── Shared DoQ receive stream helper ─────────────────────────────────────────
 
 pub(super) enum RecvProgress {
     Pending,
@@ -346,30 +223,16 @@ pub(super) fn drive_doq_stream_recv(
     decoder_slot: &mut Option<DoqStreamDecoder>,
 ) -> RecvProgress {
     loop {
-        let step = match proto.conn.recv_stream(id).read(true) {
-            Ok(mut chunks) => {
-                let next = chunks.next(DOQ_STREAM_READ_CHUNK_BYTES);
-                // Always finalize so `quinn-proto` issues `MAX_STREAM_DATA` /
-                // `MAX_DATA` flow-control updates promptly.
-                let _ = chunks.finalize();
-                next
-            }
-            Err(ReadableError::IllegalOrderedRead) => {
-                return RecvProgress::Violation(DoqStreamViolation::EmptyStream);
-            }
-            Err(ReadableError::ClosedStream) => return RecvProgress::ClosedStream,
-        };
-
-        match step {
-            Ok(Some(chunk)) => {
+        match read_dns_quic_chunk(proto, id) {
+            DnsQuicChunk::Data(chunk) => {
                 let Some(decoder) = decoder_slot.as_mut() else {
                     return RecvProgress::ClosedStream;
                 };
-                if let Err(violation) = decoder.push(&chunk.bytes) {
+                if let Err(violation) = decoder.push(&chunk) {
                     return RecvProgress::Violation(violation);
                 }
             }
-            Ok(None) => {
+            DnsQuicChunk::Fin => {
                 let Some(decoder) = decoder_slot.take() else {
                     return RecvProgress::ClosedStream;
                 };
@@ -378,8 +241,12 @@ pub(super) fn drive_doq_stream_recv(
                     Err(violation) => RecvProgress::Violation(violation),
                 };
             }
-            Err(ReadError::Blocked) => return RecvProgress::Pending,
-            Err(ReadError::Reset(code)) => return RecvProgress::Reset(code),
+            DnsQuicChunk::Blocked => return RecvProgress::Pending,
+            DnsQuicChunk::Reset(code) => return RecvProgress::Reset(code),
+            DnsQuicChunk::IllegalOrderedRead => {
+                return RecvProgress::Violation(DoqStreamViolation::EmptyStream);
+            }
+            DnsQuicChunk::ClosedStream => return RecvProgress::ClosedStream,
         }
     }
 }
@@ -387,7 +254,7 @@ pub(super) fn drive_doq_stream_recv(
 // ── Inline single-query DoQ session handler ──────────────────────────────────
 
 struct InlineDoqHandler {
-    writer: DoqStreamWriter,
+    writer: QuicStreamWriter,
     stream_id: Option<StreamId>,
     decoder: Option<DoqStreamDecoder>,
     protocol_close_reason: Option<&'static [u8]>,
@@ -533,7 +400,12 @@ impl QuicSessionHandler for InlineDoqHandler {
         }
     }
 
-    fn on_terminal_error(&mut self, error: DnsError, _now: Instant) -> Self::Output {
+    fn on_terminal_error(
+        &mut self,
+        _proto: &mut DnsQuicProto,
+        error: DnsError,
+        _now: Instant,
+    ) -> Self::Output {
         self.connection_lost = true;
         Err(error)
     }
