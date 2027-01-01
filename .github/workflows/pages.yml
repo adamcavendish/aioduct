@@ -82,7 +82,7 @@ jobs:
           mkdir -p _site
           # Landing page at root
           cp site/index.html site/style.css site/app.js site/configurator.mjs _site/
-          cp -r site/dev _site/dev
+          cp -R site/dev _site/dev
           if [ -f .benchmark-cache/benchmark-data.json ]; then
             cp .benchmark-cache/benchmark-data.json _site/dev/bench/benchmark-data.json
           else
@@ -94,11 +94,11 @@ jobs:
             printf '[]\n' > _site/dev/fuzz/coverage-data.json
           fi
           # mdBook docs at /docs/
-          cp -r docs/book _site/docs
+          cp -R docs/book _site/docs
           # Daily LLVM fuzz coverage HTML at /dev/fuzz-coverage/ (replaces fallback when available)
           if [ -f fuzz-coverage/html/index.html ]; then
             rm -rf _site/dev/fuzz-coverage
-            cp -r fuzz-coverage/html _site/dev/fuzz-coverage
+            cp -R fuzz-coverage/html _site/dev/fuzz-coverage
           fi
 
       - uses: actions/upload-pages-artifact@v5

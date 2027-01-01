@@ -91,9 +91,9 @@ tracing = { version = "0.1", default-features = false }
 tracing-subscriber = "0.3"
 url = "2"
 wasi = "0.14"
-wasmtime = { version = "51.0.0", default-features = false }
-wasmtime-wasi = { version = "51.0.0", default-features = false }
-wasmtime-wasi-http = { version = "51.0.0", default-features = false }
+wasmtime = { version = "51.0.2", default-features = false }
+wasmtime-wasi = { version = "51.0.2", default-features = false }
+wasmtime-wasi-http = { version = "51.0.2", default-features = false }
 webpki-roots = "1"
 zstd = { version = "0.14", default-features = false }
 
