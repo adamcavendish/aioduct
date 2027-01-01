@@ -43,6 +43,7 @@ on:
       - "crates/aioduct/src/dns/hosts.rs"
       - "crates/aioduct/src/dns/machine/**"
       - "crates/aioduct/src/dns/mdns.rs"
+      - "crates/aioduct/src/dns/proto/**"
       - "crates/aioduct/src/dns/servers.rs"
       - "crates/aioduct/src/dns/system_conf/**"
       - "crates/aioduct/src/dns/wire/**"

@@ -59,7 +59,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 use std::future::Future;
-use std::io;
 use std::net::SocketAddr;
 #[cfg(feature = "compio")]
 use std::rc::Rc;
@@ -166,20 +165,7 @@ use crate::dns::doh_response::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
     any(feature = "tokio", feature = "smol", feature = "compio", test)
 ))]
 use crate::dns::doq_proto::{encode_doq_query_frame, validate_doq_port};
-use crate::dns::wire::TCP_LENGTH_PREFIX_LEN;
-#[cfg(any(feature = "dot", feature = "doh"))]
-use crate::tls::TlsStream;
-
-/// Whether a pooled exchange is using a freshly dialed connection or a
-/// reused/coalesced connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConnReuse {
-    Fresh,
-    Reused,
-}
-
-/// Whether a failed pooled exchange attempt may be retried transparently on a
-/// fresh connection.
+pub(super) use crate::dns::proto::ConnReuse;
 #[cfg(any(
     feature = "doh",
     feature = "tokio",
@@ -188,11 +174,19 @@ pub(super) enum ConnReuse {
     test,
     feature = "__fuzz"
 ))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RetryDisposition {
-    Retryable,
-    Terminal,
-}
+pub(super) use crate::dns::proto::RetryDisposition;
+use crate::dns::proto::framed::is_retryable_framed_close;
+#[cfg(any(
+    feature = "doh",
+    all(feature = "dns", feature = "__fuzz"),
+    all(
+        any(feature = "doq", feature = "doh3"),
+        any(feature = "tokio", feature = "smol", feature = "compio", test)
+    )
+))]
+pub(super) use crate::dns::proto::is_retryable_reused_io_kind;
+#[cfg(any(feature = "dot", feature = "doh"))]
+use crate::tls::TlsStream;
 
 /// Pool eviction action for a multiplexed HTTP/2 DoH connection after a
 /// request failure.
@@ -2914,43 +2908,13 @@ pub(super) async fn compio_doh3_exchange(
 
 // ── Inline keep-alive reuse for AsyncIoTransport<R> (zero detached tasks) ────
 
-/// I/O error kinds that indicate a reused pooled connection was closed or
-/// disrupted by the peer/network and is safe to replace with a fresh dial.
-///
-/// Explicitly excludes permanent/local errors (`PermissionDenied`,
-/// `InvalidInput`), post-handshake TLS errors surfaced as `InvalidData`, and
-/// socket `TimedOut` (which must not silently double an attempt timeout).
-pub(super) fn is_retryable_reused_io_kind(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::WriteZero
-    )
-}
-
-pub(super) fn is_reused_framed_close(err: &DnsError) -> bool {
-    match err {
-        DnsError::UnexpectedEof => true,
-        DnsError::Io { kind, .. } => is_retryable_reused_io_kind(*kind),
-        _ => false,
-    }
-}
-
 /// Returns `true` when `reply` carries at least a 2-octet DNS Message ID that
 /// matches `query`'s encoded Message ID. Truncated or mismatched responses
 /// indicate a desynchronized peer stream that must be dropped rather than
 /// returned to the idle pool (while still delivering `reply` to
 /// `ExchangeMachine` for exact diagnostic classification).
 fn reply_matches_query_txid(query: &FramedDnsQuery, reply: &[u8]) -> bool {
-    reply.len() >= 2
-        && query
-            .as_bytes()
-            .get(TCP_LENGTH_PREFIX_LEN..TCP_LENGTH_PREFIX_LEN + 2)
-            == Some(&reply[..2])
+    reply.len() >= 2 && u16::from_be_bytes([reply[0], reply[1]]) == query.txid()
 }
 
 pub(super) async fn async_io_tcp_exchange<R: crate::runtime::RuntimeCompletion>(
@@ -3018,7 +2982,7 @@ pub(super) async fn async_io_tcp_exchange<R: crate::runtime::RuntimeCompletion>(
             }
             Err(err) => {
                 drop(stream);
-                if reuse == ConnReuse::Reused && is_reused_framed_close(&err) && !retried {
+                if reuse == ConnReuse::Reused && is_retryable_framed_close(&err) && !retried {
                     retried = true;
                     continue;
                 }
@@ -3106,7 +3070,7 @@ pub(super) async fn async_io_dot_exchange<R: crate::runtime::RuntimeCompletion>(
             }
             Err(err) => {
                 drop(stream);
-                if reuse == ConnReuse::Reused && is_reused_framed_close(&err) && !retried {
+                if reuse == ConnReuse::Reused && is_retryable_framed_close(&err) && !retried {
                     retried = true;
                     continue;
                 }
@@ -3649,14 +3613,14 @@ pub(crate) mod fuzz_harness {
         TriggerShutdown,
     }
 
-    fn make_framed_query(txid: u16, short_malformed: bool) -> Option<FramedDnsQuery> {
+    fn make_framed_query(txid: u16, short_malformed: bool) -> Result<FramedDnsQuery, DnsError> {
         if short_malformed {
-            return FramedDnsQuery::encode(&[0x01]).ok();
+            return FramedDnsQuery::encode(&[0x01]);
         }
         let mut wire = vec![0u8; 12];
         wire[0..2].copy_from_slice(&txid.to_be_bytes());
         wire[2] = 0x01; // RD
-        FramedDnsQuery::encode(&wire).ok()
+        FramedDnsQuery::encode(&wire)
     }
 
     fn make_framed_reply_bytes(txid: u16, extra_len: u8) -> Vec<u8> {
@@ -3733,10 +3697,8 @@ pub(crate) mod fuzz_harness {
                     txid,
                     reuse,
                     short_malformed,
-                } => {
-                    if queries.len() < 12
-                        && let Some(q) = make_framed_query(*txid, *short_malformed)
-                    {
+                } => match make_framed_query(*txid, *short_malformed) {
+                    Ok(q) if queries.len() < 12 => {
                         let h = handle.clone();
                         let mode = if *reuse {
                             ConnReuse::Reused
@@ -3751,19 +3713,26 @@ pub(crate) mod fuzz_harness {
                                 verify_reply(*txid, &reply, &handle);
                             }
                             Poll::Ready(FramedSendOutcome::Failed { error, retry }) => {
-                                if *short_malformed {
-                                    assert_eq!(retry, RetryDisposition::Terminal);
-                                    assert!(matches!(
-                                        error,
-                                        DnsError::Framing(
-                                            crate::dns::DnsFramingKind::QueryFrameTooShort { .. }
-                                        )
-                                    ));
-                                }
+                                assert_eq!(error, DnsError::UnexpectedEof);
+                                assert_eq!(retry, RetryDisposition::Retryable);
+                                assert!(
+                                    !handle.is_usable(),
+                                    "immediate send_query failure must only happen on unusable handle"
+                                );
                             }
                         }
                     }
-                }
+                    Ok(_) => {}
+                    Err(error) => {
+                        assert!(*short_malformed);
+                        assert!(matches!(
+                            error,
+                            DnsError::Framing(crate::dns::DnsFramingKind::QueryFrameTooShort {
+                                actual: 1
+                            })
+                        ));
+                    }
+                },
                 FuzzFramedMuxOp::PollDriver => {
                     if !driver_done && driver_fut.as_mut().poll(&mut cx).is_ready() {
                         driver_done = true;

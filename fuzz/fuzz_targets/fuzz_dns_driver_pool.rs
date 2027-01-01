@@ -3,6 +3,7 @@
 use aioduct::__fuzz::dns_driver_pool::{
     FuzzFramedMuxOp, FuzzIdleOp, run_framed_mux_sequence, run_sync_and_idle_pool_invariants,
 };
+use aioduct::__fuzz::dns_framed_proto::{FuzzFramedMachineOp, run_framed_dns_machine_sequence};
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 
@@ -22,9 +23,111 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let mut u = Unstructured::new(data);
-    let mode = u.int_in_range(0..=2).unwrap_or(0);
+    let mode = u.int_in_range(0..=3).unwrap_or(0);
 
-    if mode == 0 || mode == 2 {
+    if mode == 0 || mode == 3 {
+        let idle_timeout_ms = u.int_in_range(0..=10_000).unwrap_or(500);
+        let max_in_flight = u.int_in_range(1..=6).unwrap_or(2);
+        let op_count = u.int_in_range(1..=48).unwrap_or(8);
+        let mut machine_ops = Vec::with_capacity(op_count);
+        for _ in 0..op_count {
+            let op = match u.int_in_range(0..=14).unwrap_or(0) {
+                0 | 1 => {
+                    let payload_len = if u.int_in_range(0..=15).unwrap_or(1) == 0 {
+                        u.int_in_range(4_096..=65_533).unwrap_or(4_096)
+                    } else {
+                        u.int_in_range(0..=31).unwrap_or(10)
+                    };
+                    FuzzFramedMachineOp::EnqueueValid {
+                        txid: pick_txid(&mut u),
+                        payload_len,
+                        reuse: u.arbitrary().unwrap_or(true),
+                    }
+                }
+                2 => {
+                    let len = u.int_in_range(0..=40).unwrap_or(0);
+                    let mut raw = vec![0u8; len];
+                    let _ = u.fill_buffer(&mut raw);
+                    FuzzFramedMachineOp::EnqueueRaw {
+                        raw,
+                        reuse: u.arbitrary().unwrap_or(true),
+                    }
+                }
+                3 => FuzzFramedMachineOp::AdmitNext,
+                4 => FuzzFramedMachineOp::AdmitAll,
+                5 => FuzzFramedMachineOp::Cancel {
+                    idx: u.arbitrary().unwrap_or(0),
+                },
+                6 => {
+                    let max_bytes = if u.int_in_range(0..=7).unwrap_or(1) == 0 {
+                        u.int_in_range(512..=u16::MAX).unwrap_or(4_096)
+                    } else {
+                        u.int_in_range(1..=64).unwrap_or(8)
+                    };
+                    FuzzFramedMachineOp::WriteStep {
+                        max_bytes,
+                        write_zero: u.int_in_range(0..=11).unwrap_or(1) == 0,
+                    }
+                }
+                7 => FuzzFramedMachineOp::Flush,
+                8 => FuzzFramedMachineOp::WriteError {
+                    kind: u.arbitrary().unwrap_or(0),
+                },
+                9 | 10 => {
+                    let (extra_len, chunk_size) = if u.int_in_range(0..=15).unwrap_or(1) == 0 {
+                        (
+                            u.int_in_range(4_096..=65_533).unwrap_or(4_096),
+                            u.int_in_range(256..=8_192).unwrap_or(1_024),
+                        )
+                    } else {
+                        (
+                            u.int_in_range(0..=24).unwrap_or(4),
+                            u.int_in_range(1..=32).unwrap_or(7),
+                        )
+                    };
+                    FuzzFramedMachineOp::ReadValidReply {
+                        txid: pick_txid(&mut u),
+                        extra_len,
+                        chunk_size,
+                    }
+                }
+                11 => {
+                    let len = u.int_in_range(0..=48).unwrap_or(0);
+                    let mut bytes = vec![0u8; len];
+                    let _ = u.fill_buffer(&mut bytes);
+                    FuzzFramedMachineOp::ReadRaw {
+                        bytes,
+                        chunk_size: u.int_in_range(1..=32).unwrap_or(5),
+                    }
+                }
+                12 => {
+                    if u.arbitrary().unwrap_or(false) {
+                        FuzzFramedMachineOp::ReadEof
+                    } else {
+                        FuzzFramedMachineOp::ReadError {
+                            kind: u.arbitrary().unwrap_or(0),
+                        }
+                    }
+                }
+                13 => FuzzFramedMachineOp::AdvanceTime {
+                    ms: u.int_in_range(0..=15_000).unwrap_or(100),
+                    check_timeout: u.arbitrary().unwrap_or(true),
+                },
+                _ => {
+                    if u.arbitrary().unwrap_or(false) {
+                        FuzzFramedMachineOp::SaturateClock
+                    } else {
+                        FuzzFramedMachineOp::Shutdown
+                    }
+                }
+            };
+            machine_ops.push(op);
+        }
+        let res = run_framed_dns_machine_sequence(idle_timeout_ms, max_in_flight, &machine_ops);
+        assert!(res.is_ok(), "FramedDnsMachine invariant failed: {res:?}");
+    }
+
+    if mode == 1 || mode == 3 {
         let idle_timeout_ms = u.int_in_range(1..=10_000).unwrap_or(500);
         let max_in_flight = u.int_in_range(1..=6).unwrap_or(2);
         let read_chunk = u.int_in_range(1..=32).unwrap_or(8);
@@ -80,7 +183,7 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
-    if mode == 1 || mode == 2 {
+    if mode == 2 || mode == 3 {
         let max_idle_per_key = u.int_in_range(0..=4).unwrap_or(2);
         let max_buckets = u.int_in_range(1..=4).unwrap_or(2);
         let idle_timeout_ms = u.int_in_range(1..=10_000).unwrap_or(500);

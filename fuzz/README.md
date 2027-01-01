@@ -341,13 +341,15 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   policies verifying canonical address deduplication, stable member generations,
   stale-round rejection, `confirmed_empty` pinning, and policy-bounded refresh
   scheduling.
-- `fuzz_dns_driver_pool`: fuzzes internal Sans-IO `aioduct::dns::driver::pool`
+- `fuzz_dns_driver_pool`: fuzzes internal Sans-IO `aioduct::dns::proto::framed`
+  (`FramedDnsMachine`) directly alongside `aioduct::dns::driver::pool`
   (`FramedMuxDriver`, `FramedMuxHandle`, `DialSlot`, `DialLeaderGuard`,
-  `ShutdownSignal`, `ReplyChannel`, and idle LRU cache) over an in-memory
-  chunked/fault-injecting stream and deterministic clock verifying RFC 7766
-  §6.2.1/§7 pipelining and TXID demuxing integrity, cancellation tainting,
-  bounded shutdown eviction, single-flight leader-cancel wakeups, and LRU/TTL
-  bounds.
+  `ShutdownSignal`, `ReplyChannel`, and idle LRU cache) over both pure
+  synchronous byte-chunked transitions and an in-memory chunked/fault-injecting
+  stream with deterministic clock verifying RFC 7766 §6.2.1/§6.2.3/§6.2.4/§7 &
+  RFC 7858 §3.4 pipelining, TXID collision deferral, out-of-order demuxing,
+  orphan tainting/recovery, retry classification, bounded shutdown eviction,
+  single-flight leader-cancel wakeups, and LRU/TTL bounds.
 - `fuzz_dns_engine_and_doh_pool`: fuzzes internal `aioduct::dns::driver::engine`
   (`run_resolve`, `drive_endpoints`, including RFC 6762 dual-stack mDNS
   multicast/unicast paths, multi-interface caps and `169.254/16` LAN upgrades,
