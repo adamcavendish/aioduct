@@ -251,9 +251,9 @@ in Tokio:
   transaction matching (RFC 5452 §9.1), automatic TCP fallback on truncation
   (`TC=1`), EDNS0 downgrade retry on `FORMERR`/`BADVERS`, and inline structured
   concurrency that releases UDP and unpooled exchange sockets immediately when
-  a lookup future or discovery stream is dropped (while pooled TCP, DoT, and
-  DoH connections remain managed per runtime scope and close on idle timeout or
-  resolver/runtime drop).
+  a lookup future or discovery stream is dropped (while pooled TCP, DoT, DoH,
+  and DoQ connections remain managed per runtime scope and close on idle
+  timeout or resolver/runtime drop).
 - On `TokioRuntime`, `SmolRuntime`, and `CompioRuntime`, `DnsResolver` drives
   each runtime's native UDP and TCP sockets directly (`Send` on poll runtimes,
   `!Send` on `CompioRuntime`). Custom or wrapper `RuntimeCompletion`
@@ -264,12 +264,13 @@ in Tokio:
 - Use `DnsConfig::from_system()?.with_name_servers(...)` to replace the primary
   upstream name servers on a system snapshot while keeping local hosts, search
   domains, split-DNS routes, and options.
-- Enable `dot` (DNS-over-TLS, RFC 7858) or `doh` (DNS-over-HTTPS, RFC 8484)
-  with either `rustls-ring` or `rustls-aws-lc-rs` for encrypted DNS on every
-  native runtime (`TokioClient`, `SmolClient`, `CompioClient`, and blocking
-  clients) without pulling in Tokio. Use `HttpEngineBuilder::dns_over_tls` /
-  `dns_over_https` for default WebPKI roots, or configure `NameServer::dot` /
-  `NameServer::doh` with `DnsResolver::builder().config(...).tls(RustlsConnector)`
+- Enable `dot` (DNS-over-TLS, RFC 7858), `doh` (DNS-over-HTTPS, RFC 8484), or
+  `doq` (DNS-over-QUIC, RFC 9250) with either `rustls-ring` or
+  `rustls-aws-lc-rs` for encrypted DNS on every native runtime (`TokioClient`,
+  `SmolClient`, `CompioClient`, and blocking clients) without pulling in Tokio.
+  Use `HttpEngineBuilder::dns_over_tls` / `dns_over_https` / `dns_over_quic`
+  for default WebPKI roots, or configure `NameServer::dot` / `NameServer::doh`
+  / `NameServer::doq` with `DnsResolver::builder().config(...).tls(RustlsConnector)`
   for custom ports, DoH paths, or trust roots (finishing with `.build()?` for a
   cross-runtime `DnsResolver<SystemClock>` attached via `.resolver(...)`, or
   `.build_for_runtime::<R>()?` for a runtime-bound `DnsResolver<R>` attached
@@ -277,12 +278,19 @@ in Tokio:
   ALPN `"dot"` and forbids port 53; DoH uses `POST` with
   `application/dns-message` over HTTP/2 (with HTTP/1.1 fallback), honors HTTP
   `Age` headers on DNS TTLs, ignores cookies, and never falls back to plaintext
+  DNS; DoQ uses QUIC + TLS 1.3 with strict ALPN `"doq"`, forbids port 53,
+  disables TLS session resumption and 0-RTT, pads queries to
+  128-octet blocks via EDNS(0) Padding (RFC 7830 / RFC 8467), maps one
+  client-initiated bidirectional QUIC stream per query with Message ID `0`,
+  cancels timed-out queries with `STOP_SENDING(DOQ_REQUEST_CANCELLED)`, rejects
+  forbidden `edns-tcp-keepalive` options with
+  `CONNECTION_CLOSE(DOQ_PROTOCOL_ERROR)`, and never falls back to plaintext
   DNS. Built-in native runtimes (`TokioRuntime`, `SmolRuntime`, `CompioRuntime`)
-  pool persistent multiplexed DoH HTTP/2 connections and pipelined TCP/DoT
+  pool persistent multiplexed DoH HTTP/2, DoQ QUIC, and pipelined TCP/DoT
   connections per upstream server and runtime scope (retiring connections on
-  idle timeout, `GOAWAY`, or resolver/runtime drop), while HTTP/1.1 DoH and
-  custom `RuntimeCompletion` runtimes reuse idle connections sequentially with
-  zero background tasks.
+  idle timeout, `GOAWAY`, `CONNECTION_CLOSE`, or resolver/runtime drop), while
+  HTTP/1.1 DoH and custom `RuntimeCompletion` runtimes reuse or drive
+  connections inline with zero background tasks.
 
 ### RuntimePoll (Send-capable runtimes)
 
@@ -450,9 +458,9 @@ or timeout provides no evidence that the endpoint set is empty.
 `DnsResolver` drives lookup state machines inline on the caller's runtime —
 with zero background tasks for UDP, HTTP/1.1 DoH, and custom
 `RuntimeCompletion` runtimes, and runtime-scoped pooled connection drivers for
-TCP/DoT pipelining and DoH HTTP/2 multiplexing on built-in runtimes — while
-custom resolvers that start independent tasks must manage their own
-cancellation and concurrency limits.
+TCP/DoT pipelining, DoH HTTP/2 multiplexing, and DoQ QUIC multiplexing on
+built-in runtimes — while custom resolvers that start independent tasks must
+manage their own cancellation and concurrency limits.
 
 ### Migrating a resolver to 0.3
 
@@ -534,7 +542,7 @@ A selected or pinned source reports each scoped
 
 With `dns`, `DnsResolver::from_system()?` and `DnsResolver::from_config(config)`
 query `AAAA` and `A` concurrently (RFC 8305 §3) across UDP, TCP, DoT (`dot`),
-and DoH (`doh`). `resolve_endpoints` streams a usable family as soon as its
+DoH (`doh`), and DoQ (`doq`). `resolve_endpoints` streams a usable family as soon as its
 scope is unambiguous while the other family is still pending, and respects
 `AddressFamily`, `EndpointSelection::{Initial, Refresh, Pinned}`, and
 `resolv.conf` `options no-aaaa`.

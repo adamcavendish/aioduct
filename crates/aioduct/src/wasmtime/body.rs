@@ -14,6 +14,12 @@ use super::policy::{
 };
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
+#[cfg(any(
+    all(feature = "dns", not(target_arch = "wasm32")),
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+use crate::dns::{DnsError, DnsQuicKind};
 use crate::runtime::time::SleepUntilMono;
 
 /// Per-request side-channel slot carrying the exact `wasmtime_wasi_http::Error`
@@ -437,9 +443,7 @@ fn endpoint_discovery_error_code(kind: crate::EndpointDiscoveryErrorKind) -> Err
     feature = "__fuzz",
     all(test, not(target_arch = "wasm32"))
 ))]
-fn dns_error_code(error: &crate::dns::DnsError) -> ErrorCode {
-    use crate::dns::DnsError;
-
+fn dns_error_code(error: &DnsError) -> ErrorCode {
     match error.leaf_failure() {
         DnsError::TimedOut
         | DnsError::Connect {
@@ -450,9 +454,23 @@ fn dns_error_code(error: &crate::dns::DnsError) -> ErrorCode {
             kind: std::io::ErrorKind::TimedOut,
             ..
         } => ErrorCode::DnsTimeout,
+        DnsError::Quic { kind, .. } => match kind {
+            DnsQuicKind::TimedOut => ErrorCode::DnsTimeout,
+            DnsQuicKind::Protocol
+            | DnsQuicKind::StatelessReset
+            | DnsQuicKind::VersionMismatch
+            | DnsQuicKind::Closed
+            | DnsQuicKind::StreamReset { .. }
+            | DnsQuicKind::StreamStopped { .. }
+            | DnsQuicKind::ApplicationClose { .. }
+            | DnsQuicKind::Transport { .. } => ErrorCode::DnsError {
+                rcode: None,
+                info_code: None,
+            },
+        },
         DnsError::NoNameServers
         | DnsError::InvalidServerTarget { .. }
-        | DnsError::ForbiddenDotPort { .. }
+        | DnsError::ForbiddenPlaintextPort { .. }
         | DnsError::UnsupportedTransport => ErrorCode::ConfigurationError,
         DnsError::Entropy { .. } => ErrorCode::InternalError(Some("dns entropy".to_owned())),
         DnsError::ServerRcode { rcode } => ErrorCode::DnsError {

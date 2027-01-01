@@ -19,7 +19,7 @@ use crate::dns::wire::Rcode;
     feature = "__fuzz",
     all(test, not(target_arch = "wasm32"))
 ))]
-use crate::dns::{DnsError, DnsHttpKind};
+use crate::dns::{DnsError, DnsHttpKind, DnsQuicKind};
 
 impl EndpointDiscoveryErrorKind {
     #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -92,10 +92,29 @@ impl EndpointDiscoveryErrorKind {
                     | DnsHttpKind::Transport,
                 ..
             } => Self::Transient,
+            DnsError::Quic { kind, .. } => match kind {
+                DnsQuicKind::TimedOut => Self::Timeout,
+                // RFC 9000 §20.1 transport error codes safe for endpoint retry:
+                // 0x0 = NO_ERROR, 0x1 = INTERNAL_ERROR, 0x2 = CONNECTION_REFUSED.
+                DnsQuicKind::StatelessReset
+                | DnsQuicKind::Closed
+                | DnsQuicKind::StreamReset { .. }
+                | DnsQuicKind::Transport { code: 0..=2 } => Self::Transient,
+                DnsQuicKind::ApplicationClose { code }
+                    if *code != DnsQuicKind::DOQ_PROTOCOL_ERROR =>
+                {
+                    Self::Transient
+                }
+                DnsQuicKind::Protocol
+                | DnsQuicKind::StreamStopped { .. }
+                | DnsQuicKind::VersionMismatch
+                | DnsQuicKind::ApplicationClose { .. }
+                | DnsQuicKind::Transport { .. } => Self::Permanent,
+            },
             DnsError::NoNameServers
             | DnsError::Entropy { .. }
             | DnsError::InvalidServerTarget { .. }
-            | DnsError::ForbiddenDotPort { .. }
+            | DnsError::ForbiddenPlaintextPort { .. }
             | DnsError::Wire(_)
             | DnsError::MalformedResponse(_)
             | DnsError::ResponseMismatch(_)

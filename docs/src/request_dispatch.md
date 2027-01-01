@@ -87,7 +87,7 @@ and blocking clients consume `HTTPS` records by default
   request URI origin, never the SVCB `TargetName`. Disabling TLS SNI
   (`tls_sni(false)`) disables `HTTPS` service-binding queries.
 - **Fail-closed protected DNS (RFC 9460 §3.1)**: When DNS responses are
-  cryptographically protected (DoT, DoH, local `DnssecPolicy::Validate`, or
+  cryptographically protected (DoT, DoH, DoQ, local `DnssecPolicy::Validate`, or
   DNSSEC `trust_ad`), `SERVFAIL`, transport, authentication (`DnsError::DnssecValidation`),
   or timeout failures abort the attempt instead of silently downgrading to
   plaintext `A`/`AAAA`. Plaintext UDP/TCP `TYPE65` errors fall back under

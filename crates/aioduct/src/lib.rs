@@ -316,9 +316,9 @@ pub use client::{HttpEngine, HttpEngineBuilder};
 pub use connector::{ConnectInfo, ConnectorService};
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub use dns::{
-    DnsConfig, DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResolver,
-    DnsResolverBuilder, DnsResponseMismatchKind, DnsSection, DnsTlsKind, DnsWireKind,
-    DnssecValidationKind,
+    DnsConfig, DnsEncryptedProtocol, DnsError, DnsFramingKind, DnsHttpKind, DnsQuicKind,
+    DnsRdataLengthExpectation, DnsResolver, DnsResolverBuilder, DnsResponseMismatchKind,
+    DnsSection, DnsTlsKind, DnsWireKind, DnssecValidationKind,
 };
 #[cfg(all(
     not(all(feature = "dns", not(target_arch = "wasm32"))),
@@ -326,8 +326,9 @@ pub use dns::{
 ))]
 #[doc(hidden)]
 pub use dns::{
-    DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResponseMismatchKind,
-    DnsSection, DnsTlsKind, DnsWireKind, DnssecValidationKind,
+    DnsEncryptedProtocol, DnsError, DnsFramingKind, DnsHttpKind, DnsQuicKind,
+    DnsRdataLengthExpectation, DnsResponseMismatchKind, DnsSection, DnsTlsKind, DnsWireKind,
+    DnssecValidationKind,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

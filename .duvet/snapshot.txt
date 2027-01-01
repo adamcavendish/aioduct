@@ -1870,6 +1870,24 @@ SPECIFICATION: references/rfc/rfc7766.txt
     TEXT[!SHOULD,implementation,test]:    same time (e.g., in a single "write" system call) to make it more
     TEXT[!SHOULD,implementation,test]:    likely that all the data will be transmitted in a single TCP segment.
 
+SPECIFICATION: references/rfc/rfc7830.txt
+  SECTION: [The "Padding" Option](#section-3)
+    TEXT[!MUST,implementation,test]: The
+    TEXT[!MUST,implementation,test]:    "Padding" option MUST occur at most, once per OPT meta-RR (and hence,
+    TEXT[!MUST,implementation,test]:    at most once per message).
+    TEXT[!SHOULD,implementation,test]:    The PADDING octets SHOULD be set to 0x00.
+    TEXT[!MUST,implementation,test]: PADDING
+    TEXT[!MUST,implementation,test]:    octets of any value MUST be accepted in the messages received.
+
+  SECTION: [Usage Considerations](#section-4)
+    TEXT[!MUST,implementation,test]: However, padded DNS messages MUST NOT exceed the number of
+    TEXT[!MUST,implementation,test]:    octets specified in the Requestor's Payload Size field encoded in the
+    TEXT[!MUST,implementation,test]:    RR Class Field (see Sections 6.2.3 and 6.2.4 of [RFC6891]).
+
+  SECTION: [Security Considerations](#section-6)
+    TEXT[!MUST,implementation,test]:    Therefore, implementations MUST NOT use this option if the DNS
+    TEXT[!MUST,implementation,test]:    transport is not encrypted.
+
 SPECIFICATION: references/rfc/rfc7838.txt
   SECTION: [Host Authentication](#section-2.1)
     TEXT[!MUST,implementation,test]:    Clients MUST have reasonable assurances that the alternative service
@@ -2194,6 +2212,20 @@ SPECIFICATION: references/rfc/rfc8441.txt
     TEXT[!MUST,implementation,test]:       :scheme and :path pseudo-header fields of the target URI (see
     TEXT[!MUST,implementation,test]:       Section 5) MUST also be included.
 
+SPECIFICATION: references/rfc/rfc8467.txt
+  SECTION: [General Guidance](#section-3)
+    TEXT[!MUST,implementation,test]: Since padding will
+    TEXT[!MUST,implementation,test]:    reduce the message space available to other EDNS(0) options, the
+    TEXT[!MUST,implementation,test]:    "Padding" option MUST be the last EDNS(0) option applied before a DNS
+    TEXT[!MUST,implementation,test]:    message is sent.
+    TEXT[!MUST,implementation,test]:    Transport Protocol Independence: The message size used as input to
+    TEXT[!MUST,implementation,test]:    the various padding strategies MUST be calculated excluding the
+    TEXT[!MUST,implementation,test]:    potential extra 2-octet length field used in TCP transport.
+
+  SECTION: [Recommended Strategy: Block-Length Padding](#section-4.1)
+    TEXT[!SHOULD,implementation,test]:    (1)  Clients SHOULD pad queries to the closest multiple of 128
+    TEXT[!SHOULD,implementation,test]:         octets.
+
 SPECIFICATION: references/rfc/rfc8484.txt
   SECTION: [Selection of DoH Server](#section-3)
     TEXT[!MUST,implementation,test]:    A DoH client MUST NOT use a different URI simply because it was
@@ -2353,6 +2385,12 @@ SPECIFICATION: references/rfc/rfc9001.txt
     TEXT[!MUST,implementation,test]: Unless another
     TEXT[!MUST,implementation,test]:    mechanism is used for agreeing on an application protocol, endpoints
     TEXT[!MUST,implementation,test]:    MUST use ALPN for this purpose.
+    TEXT[!MUST,implementation,test]:    When using ALPN, endpoints MUST immediately close a connection (see
+    TEXT[!MUST,implementation,test]:    Section 10.2 of [QUIC-TRANSPORT]) with a no_application_protocol TLS
+    TEXT[!MUST,implementation,test]:    alert (QUIC error code 0x0178; see Section 4.8) if an application
+    TEXT[!MUST,implementation,test]:    protocol is not negotiated.  While [ALPN] only specifies that servers
+    TEXT[!MUST,implementation,test]:    use this alert, QUIC clients MUST use error 0x0178 to terminate a
+    TEXT[!MUST,implementation,test]:    connection when ALPN negotiation fails.
 
 SPECIFICATION: references/rfc/rfc9110.txt
   SECTION: [Deprecation of userinfo in http(s) URIs](#section-4.2.4)
@@ -3830,16 +3868,98 @@ SPECIFICATION: references/rfc/rfc9204.txt
     TEXT[implementation,test]:    the Cookie or Authorization header fields.
 
 SPECIFICATION: references/rfc/rfc9250.txt
+  SECTION: [Connection Establishment](#section-4.1)
+    TEXT[!MUST,implementation,test]: During connection establishment, DoQ
+    TEXT[!MUST,implementation,test]:    support is indicated by selecting the Application-Layer Protocol
+    TEXT[!MUST,implementation,test]:    Negotiation (ALPN) token "doq" in the crypto handshake.
+
   SECTION: [Port Selection](#section-4.1.1)
     TEXT[!MUST,implementation,test]:    By default, a DNS client desiring to use DoQ with a particular server
     TEXT[!MUST,implementation,test]:    MUST establish a QUIC connection to UDP port 853 on the server,
     TEXT[!MUST,implementation,test]:    unless there is a mutual agreement to use another port.
+    TEXT[!MUST,implementation,test]:    DoQ connections MUST NOT use UDP port 53.
+
+  SECTION: [Stream Mapping and Usage](#section-4.2)
+    TEXT[!MUST,implementation,test]:    All DNS messages (queries and responses) sent over DoQ connections
+    TEXT[!MUST,implementation,test]:    MUST be encoded as a 2-octet length field followed by the message
+    TEXT[!MUST,implementation,test]:    content as specified in [RFC1035].
+    TEXT[!MUST,implementation,test]:    The client MUST select the next available client-initiated
+    TEXT[!MUST,implementation,test]:    bidirectional stream for each subsequent query on a QUIC connection,
+    TEXT[!MUST,implementation,test]:    in conformance with the QUIC transport specification [RFC9000].
+    TEXT[!MUST,implementation,test]:    The client MUST send the DNS query over the selected stream and MUST
+    TEXT[!MUST,implementation,test]:    indicate through the STREAM FIN mechanism that no further data will
+    TEXT[!MUST,implementation,test]:    be sent on that stream.
 
   SECTION: [DNS Message IDs](#section-4.2.1)
     TEXT[!MUST,implementation,test]:    When sending queries over a QUIC connection, the DNS Message ID MUST
     TEXT[!MUST,implementation,test]:    be set to 0.  The stream mapping for DoQ allows for unambiguous
     TEXT[!MUST,implementation,test]:    correlation of queries and responses, so the Message ID field is not
     TEXT[!MUST,implementation,test]:    required.
+
+  SECTION: [Transaction Cancellation](#section-4.3.1)
+    TEXT[!MUST,implementation,test]: If a DoQ client wishes to cancel an outstanding
+    TEXT[!MUST,implementation,test]:    request, it MUST issue a QUIC STOP_SENDING, and it SHOULD use the
+    TEXT[!MUST,implementation,test]:    error code DOQ_REQUEST_CANCELLED.
+
+  SECTION: [Transaction Errors](#section-4.3.2)
+    TEXT[!MUST,implementation,test]:    If a server is incapable of sending a DNS response due to an internal
+    TEXT[!MUST,implementation,test]:    error, it SHOULD issue a QUIC RESET_STREAM frame.  The error code
+    TEXT[!MUST,implementation,test]:    SHOULD be set to DOQ_INTERNAL_ERROR.  The corresponding DNS
+    TEXT[!MUST,implementation,test]:    transaction MUST be abandoned.
+
+  SECTION: [Protocol Errors](#section-4.3.3)
+    TEXT[!SHOULD,implementation,test]:    *  a client or server receives a message with a non-zero Message ID
+    TEXT[!SHOULD,implementation,test]:    *  a client or server receives a STREAM FIN before receiving all the
+    TEXT[!SHOULD,implementation,test]:       bytes for a message indicated in the 2-octet length field
+    TEXT[!SHOULD,implementation,test]:    *  a client receives a STREAM FIN before receiving all the expected
+    TEXT[!SHOULD,implementation,test]:       responses
+    TEXT[!SHOULD,implementation,test]:    *  a client receives a different number of responses on a stream than
+    TEXT[!SHOULD,implementation,test]:       expected (e.g., multiple responses to a query for an A record)
+    TEXT[!SHOULD,implementation,test]:    *  a client receives a STOP_SENDING request
+    TEXT[!SHOULD,implementation,test]:    *  an implementation receives a message containing the edns-tcp-
+    TEXT[!SHOULD,implementation,test]:       keepalive EDNS(0) Option [RFC7828] (see Section 5.5.2)
+    TEXT[!SHOULD,implementation,test]:    *  a client or a server attempts to open a unidirectional QUIC stream
+    TEXT[!SHOULD,implementation,test]:    *  a server attempts to open a server-initiated bidirectional QUIC
+    TEXT[!SHOULD,implementation,test]:       stream
+    TEXT[!SHOULD,implementation,test]:    If a peer encounters such an error condition, it is considered a
+    TEXT[!SHOULD,implementation,test]:    fatal error.  It SHOULD forcibly abort the connection using QUIC's
+    TEXT[!SHOULD,implementation,test]:    CONNECTION_CLOSE mechanism and SHOULD use the DoQ error code
+    TEXT[!SHOULD,implementation,test]:    DOQ_PROTOCOL_ERROR.
+
+  SECTION: [Alternative Error Codes](#section-4.3.4)
+    TEXT[!MUST,implementation,test]:    Because new error codes can be defined without negotiation, use of an
+    TEXT[!MUST,implementation,test]:    error code in an unexpected context or receipt of an unknown error
+    TEXT[!MUST,implementation,test]:    code MUST be treated as equivalent to DOQ_UNSPECIFIED_ERROR.
+
+  SECTION: [Connection Management](#section-4.4)
+    TEXT[!SHOULD,implementation,test]: When a client prepares to send a new DNS
+    TEXT[!SHOULD,implementation,test]:    query to the server, it SHOULD check whether the idle time is
+    TEXT[!SHOULD,implementation,test]:    sufficiently lower than the idle timer.  If it is, the client SHOULD
+    TEXT[!SHOULD,implementation,test]:    send the DNS query over the existing connection.  If not, the client
+    TEXT[!SHOULD,implementation,test]:    SHOULD establish a new connection and send the query over that
+    TEXT[!SHOULD,implementation,test]:    connection.
+    TEXT[!SHOULD,implementation,test]: A client that has outstanding queries SHOULD close
+    TEXT[!SHOULD,implementation,test]:    the connection explicitly using QUIC's CONNECTION_CLOSE mechanism and
+    TEXT[!SHOULD,implementation,test]:    the DoQ error code DOQ_NO_ERROR.
+    TEXT[!MUST,implementation,test]: If a connection fails, all the
+    TEXT[!MUST,implementation,test]:    in-progress transactions on that connection MUST be abandoned.
+
+  SECTION: [Padding](#section-5.4)
+    TEXT[!MUST,implementation,test]:    *  If padding at the QUIC packet level is not available or not used,
+    TEXT[!MUST,implementation,test]:       DoQ MUST ensure that all DNS queries and responses are padded to a
+    TEXT[!MUST,implementation,test]:       small set of fixed sizes, using the EDNS(0) padding extension as
+    TEXT[!MUST,implementation,test]:       specified in [RFC7830].
+
+  SECTION: [Resource Management](#section-5.5.2)
+    TEXT[!MUST,implementation,test]: Clients and servers MUST NOT send
+    TEXT[!MUST,implementation,test]:    the edns-tcp-keepalive EDNS(0) Option [RFC7828] in any messages sent
+    TEXT[!MUST,implementation,test]:    on a DoQ connection (because it is specific to the use of TCP/TLS as
+    TEXT[!MUST,implementation,test]:    a transport).
+
+  SECTION: [Registration of a DoQ Identification String](#section-8.1)
+    TEXT[!MUST,implementation,test]:    The "doq" string identifies DoQ:
+    TEXT[!MUST,implementation,test]:    Protocol:  DoQ
+    TEXT[!MUST,implementation,test]:    Identification Sequence:  0x64 0x6F 0x71 ("doq")
 
 SPECIFICATION: references/rfc/rfc9276.txt
   SECTION: [Recommendation for Validating Resolvers](#section-3.2)

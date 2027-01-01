@@ -1,7 +1,8 @@
-//! Self-signed local TLS mock DNS-over-TLS (RFC 7858) and DNS-over-HTTPS
-//! (RFC 8484) test servers running on an isolated Tokio thread so every
-//! runtime (`tokio`, `smol`, `compio`, `blocking`, and custom
-//! `RuntimeCompletion`) can exercise encrypted DNS hermetically on loopback.
+//! Self-signed local TLS/QUIC mock DNS-over-TLS (RFC 7858), DNS-over-HTTPS
+//! (RFC 8484), and DNS-over-QUIC (RFC 9250) test servers running on an
+//! isolated Tokio thread so every runtime (`tokio`, `smol`, `compio`,
+//! `blocking`, and custom `RuntimeCompletion`) can exercise encrypted DNS
+//! hermetically on loopback.
 
 use std::collections::HashMap;
 #[cfg(feature = "doh")]
@@ -11,8 +12,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
+#[cfg(feature = "doq")]
+use std::time::Instant;
 
 use aioduct::tls::{Certificate, RustlsConnector};
+#[cfg(feature = "doq")]
+use aioduct_test_server::h3::quic::{
+    ConnectionError as QuicConnectionError, Endpoint as QuicEndpoint,
+    EndpointConfig as QuicEndpointConfig, HandshakeData as QuicHandshakeData, QuicServerConfig,
+    ServerConfig as QuicServerEndpointConfig, TokioServerRuntime,
+    TransportConfig as QuicTransportConfig, VarInt as QuicVarInt,
+};
 use aioduct_test_server::tls::{TlsCert, crypto_provider, generate_self_signed};
 #[cfg(feature = "doh")]
 use aioduct_test_server::{TokioExec, TokioIo};
@@ -30,10 +40,12 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 #[cfg(feature = "dot")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(any(feature = "dot", feature = "doh"))]
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 #[cfg(feature = "dot")]
 use tokio::sync::watch;
+#[cfg(any(feature = "dot", feature = "doh"))]
 use tokio_rustls::TlsAcceptor;
 
 #[cfg(feature = "doh")]
@@ -57,6 +69,7 @@ fn cached_self_signed(domains: &[&str]) -> TlsCert {
     }
 }
 
+#[cfg(any(feature = "dot", feature = "doh"))]
 fn make_server_config(cert: &TlsCert, alpns: &[&[u8]]) -> Arc<rustls::ServerConfig> {
     let mut cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
@@ -971,5 +984,552 @@ async fn handle_doh_http_request(
             io::ErrorKind::ConnectionReset,
             "simulated HTTP/2 single-stream reset",
         )),
+    }
+}
+
+// ── Mock DoQ (RFC 9250) Server ───────────────────────────────────────────────
+
+#[cfg(feature = "doq")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DoqAlpnMode {
+    Doq,
+    None,
+    WrongH2,
+    WrongDot,
+}
+
+#[cfg(feature = "doq")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DoqDelivery {
+    #[default]
+    Normal,
+    SplitChunks,
+    EmptyStreamFin,
+    ShortFrame,
+    TruncatedMidFrameFin,
+    ZeroLengthFrame,
+    TrailingExtraBytes,
+    NonZeroMessageId(u16),
+    ResetStream(u64),
+    CloseConnection(u64),
+    DanglingNoFin,
+}
+
+#[cfg(feature = "doq")]
+#[derive(Clone, Debug)]
+pub(crate) struct MockDoqReply {
+    pub(crate) reply: MockReply,
+    pub(crate) delivery: DoqDelivery,
+    pub(crate) close_conn_after_with_code: Option<u64>,
+}
+
+#[cfg(feature = "doq")]
+impl MockDoqReply {
+    pub(crate) fn ok(reply: MockReply) -> Self {
+        Self {
+            reply,
+            delivery: DoqDelivery::Normal,
+            close_conn_after_with_code: None,
+        }
+    }
+
+    pub(crate) fn with_delivery(mut self, delivery: DoqDelivery) -> Self {
+        self.delivery = delivery;
+        self
+    }
+
+    pub(crate) fn with_close_conn_after(mut self, error_code: u64) -> Self {
+        self.close_conn_after_with_code = Some(error_code);
+        self
+    }
+}
+
+#[cfg(feature = "doq")]
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedDoqQuery {
+    pub(crate) query: ParsedQuery,
+    pub(crate) sni: Option<String>,
+    pub(crate) alpn: Option<Vec<u8>>,
+    pub(crate) stream_id: u64,
+    pub(crate) client_sent_fin: bool,
+}
+
+#[cfg(feature = "doq")]
+#[derive(Clone, Copy, Debug)]
+enum DoqServerMode {
+    Normal,
+    StopSendingOnAccept {
+        code: u64,
+        stream_recv_window: Option<u32>,
+    },
+}
+
+#[cfg(feature = "doq")]
+fn make_doq_server_config(
+    cert: &TlsCert,
+    alpns: &[&[u8]],
+    stream_recv_window: Option<u32>,
+) -> QuicServerEndpointConfig {
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("configured test crypto provider supports TLS 1.3")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
+        .unwrap();
+    tls_cfg.alpn_protocols = alpns.iter().map(|a| a.to_vec()).collect();
+    tls_cfg.max_early_data_size = 0;
+
+    let mut transport = QuicTransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(10));
+    transport.keep_alive_interval(None);
+    if let Some(window) = stream_recv_window {
+        transport.stream_receive_window(QuicVarInt::from_u32(window));
+    }
+
+    let mut server_cfg = QuicServerEndpointConfig::with_crypto(Arc::new(
+        QuicServerConfig::try_from(tls_cfg).unwrap(),
+    ));
+    server_cfg.transport_config(Arc::new(transport));
+    server_cfg
+}
+
+#[cfg(feature = "doq")]
+pub(crate) struct MockDoqServer {
+    addr: SocketAddr,
+    cert_der: Vec<u8>,
+    queries: Arc<Mutex<Vec<RecordedDoqQuery>>>,
+    accepted_connections: Arc<AtomicUsize>,
+    closed_connections: Arc<AtomicUsize>,
+    observed_close_codes: Arc<Mutex<Vec<u64>>>,
+    observed_stop_sending_codes: Arc<Mutex<Vec<u64>>>,
+    max_concurrent_streams: Arc<AtomicUsize>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "doq")]
+impl MockDoqServer {
+    pub(crate) fn spawn<F>(domains: &[&str], alpn_mode: DoqAlpnMode, handler: F) -> Self
+    where
+        F: Fn(&RecordedDoqQuery) -> MockDoqReply + Send + Sync + 'static,
+    {
+        Self::spawn_inner(domains, alpn_mode, DoqServerMode::Normal, Arc::new(handler))
+    }
+
+    pub(crate) fn spawn_stop_sending(domains: &[&str], stop_code: u64) -> Self {
+        Self::spawn_inner(
+            domains,
+            DoqAlpnMode::Doq,
+            DoqServerMode::StopSendingOnAccept {
+                code: stop_code,
+                stream_recv_window: Some(16),
+            },
+            Arc::new(|_| MockDoqReply::ok(MockReply::drop_silently())),
+        )
+    }
+
+    pub(crate) fn spawn_stop_sending_normal_window(domains: &[&str], stop_code: u64) -> Self {
+        Self::spawn_inner(
+            domains,
+            DoqAlpnMode::Doq,
+            DoqServerMode::StopSendingOnAccept {
+                code: stop_code,
+                stream_recv_window: None,
+            },
+            Arc::new(|_| MockDoqReply::ok(MockReply::drop_silently())),
+        )
+    }
+
+    fn spawn_inner(
+        domains: &[&str],
+        alpn_mode: DoqAlpnMode,
+        mode: DoqServerMode,
+        handler: Arc<dyn Fn(&RecordedDoqQuery) -> MockDoqReply + Send + Sync>,
+    ) -> Self {
+        let cert = cached_self_signed(domains);
+        let cert_der = cert.cert_der.as_ref().to_vec();
+        let alpns: &[&[u8]] = match alpn_mode {
+            DoqAlpnMode::Doq => &[b"doq"],
+            DoqAlpnMode::None => &[],
+            DoqAlpnMode::WrongH2 => &[b"h2"],
+            DoqAlpnMode::WrongDot => &[b"dot"],
+        };
+        let stream_recv_window = match mode {
+            DoqServerMode::Normal => None,
+            DoqServerMode::StopSendingOnAccept {
+                stream_recv_window, ..
+            } => stream_recv_window,
+        };
+        let server_cfg = make_doq_server_config(&cert, alpns, stream_recv_window);
+
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let closed_connections = Arc::new(AtomicUsize::new(0));
+        let observed_close_codes = Arc::new(Mutex::new(Vec::new()));
+        let observed_stop_sending_codes = Arc::new(Mutex::new(Vec::new()));
+        let max_concurrent_streams = Arc::new(AtomicUsize::new(0));
+        let (addr_tx, addr_rx) = mpsc::channel();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+
+        let queries_bg = Arc::clone(&queries);
+        let accepted_bg = Arc::clone(&accepted_connections);
+        let closed_bg = Arc::clone(&closed_connections);
+        let close_codes_bg = Arc::clone(&observed_close_codes);
+        let stop_codes_bg = Arc::clone(&observed_stop_sending_codes);
+        let max_concurrent_bg = Arc::clone(&max_concurrent_streams);
+
+        let join = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            rt.block_on(async move {
+                let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = udp.local_addr().unwrap();
+                let endpoint = QuicEndpoint::new(
+                    QuicEndpointConfig::default(),
+                    Some(server_cfg),
+                    udp,
+                    Arc::new(TokioServerRuntime),
+                )
+                .unwrap();
+                let _ = addr_tx.send(addr);
+
+                let active_streams = Arc::new(AtomicUsize::new(0));
+
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => {
+                            endpoint.close(QuicVarInt::from_u32(0), b"shutdown");
+                            break;
+                        }
+                        incoming = endpoint.accept() => {
+                            let Some(incoming) = incoming else {
+                                break;
+                            };
+                            accepted_bg.fetch_add(1, Ordering::SeqCst);
+                            let handler = Arc::clone(&handler);
+                            let queries = Arc::clone(&queries_bg);
+                            let closed = Arc::clone(&closed_bg);
+                            let close_codes = Arc::clone(&close_codes_bg);
+                            let stop_codes = Arc::clone(&stop_codes_bg);
+                            let active_streams = Arc::clone(&active_streams);
+                            let max_concurrent = Arc::clone(&max_concurrent_bg);
+
+                            tokio::spawn(async move {
+                                let Ok(conn) = incoming.await else {
+                                    closed.fetch_add(1, Ordering::SeqCst);
+                                    return;
+                                };
+                                let peer = conn.remote_address();
+                                let (sni, alpn) = conn
+                                    .handshake_data()
+                                    .and_then(|d| d.downcast::<QuicHandshakeData>().ok())
+                                    .map(|hs| (hs.server_name, hs.protocol))
+                                    .unwrap_or((None, None));
+
+                                // Observe peer CONNECTION_CLOSE application error code and teardown.
+                                let conn_watch = conn.clone();
+                                let closed_watch = Arc::clone(&closed);
+                                let close_codes_watch = Arc::clone(&close_codes);
+                                tokio::spawn(async move {
+                                    let reason = conn_watch.closed().await;
+                                    if let QuicConnectionError::ApplicationClosed(app) = reason {
+                                        close_codes_watch
+                                            .lock()
+                                            .unwrap()
+                                            .push(app.error_code.into_inner());
+                                    }
+                                    closed_watch.fetch_add(1, Ordering::SeqCst);
+                                });
+
+                                let mut kept_stop_sends = Vec::new();
+                                loop {
+                                    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                                        break;
+                                    };
+                                    if let DoqServerMode::StopSendingOnAccept { code, .. } = mode {
+                                        let _ = recv.stop(
+                                            QuicVarInt::from_u64(code).unwrap_or(QuicVarInt::MAX),
+                                        );
+                                        // Keep the server send half open so dropping `send`
+                                        // does not emit an empty `STREAM FIN` racing ahead of
+                                        // the peer's `STOP_SENDING` handling.
+                                        kept_stop_sends.push(send);
+                                        continue;
+                                    }
+
+                                    let handler = Arc::clone(&handler);
+                                    let queries = Arc::clone(&queries);
+                                    let stop_codes = Arc::clone(&stop_codes);
+                                    let active_streams = Arc::clone(&active_streams);
+                                    let max_concurrent = Arc::clone(&max_concurrent);
+                                    let sni = sni.clone();
+                                    let alpn = alpn.clone();
+                                    let conn_for_stream = conn.clone();
+
+                                    tokio::spawn(async move {
+                                        let cur =
+                                            active_streams.fetch_add(1, Ordering::SeqCst) + 1;
+                                        max_concurrent.fetch_max(cur, Ordering::SeqCst);
+                                        struct ActiveGuard(Arc<AtomicUsize>);
+                                        impl Drop for ActiveGuard {
+                                            fn drop(&mut self) {
+                                                self.0.fetch_sub(1, Ordering::SeqCst);
+                                            }
+                                        }
+                                        let _guard = ActiveGuard(active_streams);
+
+                                        let mut len_buf = [0u8; 2];
+                                        if recv.read_exact(&mut len_buf).await.is_err() {
+                                            return;
+                                        }
+                                        let frame_len = usize::from(u16::from_be_bytes(len_buf));
+                                        if frame_len == 0 {
+                                            return;
+                                        }
+                                        let mut packet = vec![0u8; frame_len];
+                                        if recv.read_exact(&mut packet).await.is_err() {
+                                            return;
+                                        }
+                                        let client_sent_fin =
+                                            matches!(recv.read_chunk(1, true).await, Ok(None));
+
+                                        let Some(parsed) =
+                                            parse_query(&packet, TransportKind::Doq, peer)
+                                        else {
+                                            return;
+                                        };
+                                        let recorded = RecordedDoqQuery {
+                                            query: parsed.clone(),
+                                            sni,
+                                            alpn,
+                                            stream_id: u64::from(send.id()),
+                                            client_sent_fin,
+                                        };
+                                        queries.lock().unwrap().push(recorded.clone());
+
+                                        let doq_reply = handler(&recorded);
+                                        if let Some(gate) = &doq_reply.reply.gate {
+                                            gate.wait().await;
+                                        }
+                                        if doq_reply.reply.drop_silently {
+                                            if let Ok(Some(code)) = send.stopped().await {
+                                                stop_codes
+                                                    .lock()
+                                                    .unwrap()
+                                                    .push(code.into_inner());
+                                            }
+                                            return;
+                                        }
+
+                                        let txid_override = match doq_reply.delivery {
+                                            DoqDelivery::NonZeroMessageId(id) => Some(id),
+                                            _ => None,
+                                        };
+                                        let wire = doq_reply.reply.encode(
+                                            &parsed,
+                                            txid_override,
+                                            None,
+                                        );
+                                        let len_bytes = (wire.len() as u16).to_be_bytes();
+
+                                        match doq_reply.delivery {
+                                            DoqDelivery::Normal
+                                            | DoqDelivery::NonZeroMessageId(_) => {
+                                                let mut framed =
+                                                    Vec::with_capacity(2 + wire.len());
+                                                framed.extend_from_slice(&len_bytes);
+                                                framed.extend_from_slice(&wire);
+                                                let _ = send.write_all(&framed).await;
+                                                let _ = send.finish();
+                                            }
+                                            DoqDelivery::SplitChunks => {
+                                                let _ = send.write_all(&len_bytes[..1]).await;
+                                                tokio::time::sleep(Duration::from_millis(2)).await;
+                                                let _ = send.write_all(&len_bytes[1..]).await;
+                                                for chunk in wire.chunks(7) {
+                                                    tokio::time::sleep(Duration::from_millis(1))
+                                                        .await;
+                                                    let _ = send.write_all(chunk).await;
+                                                }
+                                                let _ = send.finish();
+                                            }
+                                            DoqDelivery::EmptyStreamFin => {
+                                                let _ = send.finish();
+                                            }
+                                            DoqDelivery::ShortFrame => {
+                                                let _ = send
+                                                    .write_all(&[0x00, 0x05, 0, 0, 0, 0, 0])
+                                                    .await;
+                                                let _ = send.finish();
+                                            }
+                                            DoqDelivery::TruncatedMidFrameFin => {
+                                                let half = (wire.len() / 2).max(1);
+                                                let mut partial = Vec::with_capacity(2 + half);
+                                                partial.extend_from_slice(&len_bytes);
+                                                partial.extend_from_slice(&wire[..half]);
+                                                let _ = send.write_all(&partial).await;
+                                                let _ = send.finish();
+                                            }
+                                            DoqDelivery::ZeroLengthFrame => {
+                                                let _ = send.write_all(&[0u8, 0u8]).await;
+                                                let _ = send.finish();
+                                            }
+                                            DoqDelivery::TrailingExtraBytes => {
+                                                let mut framed =
+                                                    Vec::with_capacity(2 + wire.len() + 2);
+                                                framed.extend_from_slice(&len_bytes);
+                                                framed.extend_from_slice(&wire);
+                                                framed.extend_from_slice(&[0x00, 0x0c]);
+                                                let _ = send.write_all(&framed).await;
+                                                let _ = send.finish();
+                                            }
+                                            DoqDelivery::ResetStream(code) => {
+                                                let _ = send.reset(
+                                                    QuicVarInt::from_u64(code)
+                                                        .unwrap_or(QuicVarInt::MAX),
+                                                );
+                                            }
+                                            DoqDelivery::CloseConnection(code) => {
+                                                conn_for_stream.close(
+                                                    QuicVarInt::from_u64(code)
+                                                        .unwrap_or(QuicVarInt::MAX),
+                                                    b"mock close",
+                                                );
+                                            }
+                                            DoqDelivery::DanglingNoFin => {
+                                                // RFC 9250 §§4.2, 4.3.3: send the full framed
+                                                // response WITHOUT `STREAM FIN` so the client's
+                                                // decoder holds it waiting for `FIN` until the
+                                                // caller times out and cancels via `STOP_SENDING`.
+                                                let mut framed =
+                                                    Vec::with_capacity(2 + wire.len());
+                                                framed.extend_from_slice(&len_bytes);
+                                                framed.extend_from_slice(&wire);
+                                                let _ = send.write_all(&framed).await;
+                                                if let Ok(Some(code)) = send.stopped().await {
+                                                    stop_codes
+                                                        .lock()
+                                                        .unwrap()
+                                                        .push(code.into_inner());
+                                                }
+                                                return;
+                                            }
+                                        }
+
+                                        if let Some(close_code) =
+                                            doq_reply.close_conn_after_with_code
+                                        {
+                                            // Wait briefly so the response datagram is flushed
+                                            // before the server emits CONNECTION_CLOSE.
+                                            tokio::time::sleep(Duration::from_millis(15)).await;
+                                            conn_for_stream.close(
+                                                QuicVarInt::from_u64(close_code)
+                                                    .unwrap_or(QuicVarInt::MAX),
+                                                b"idle close after reply",
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        let addr = addr_rx.recv().unwrap();
+        Self {
+            addr,
+            cert_der,
+            queries,
+            accepted_connections,
+            closed_connections,
+            observed_close_codes,
+            observed_stop_sending_codes,
+            max_concurrent_streams,
+            shutdown_tx: Some(shutdown_tx),
+            join: Some(join),
+        }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn trusted_connector(&self) -> RustlsConnector {
+        connector_trusting(&self.cert_der)
+    }
+
+    pub(crate) fn cert_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    pub(crate) fn queries(&self) -> Vec<RecordedDoqQuery> {
+        self.queries.lock().unwrap().clone()
+    }
+
+    pub(crate) fn accepted_connections(&self) -> usize {
+        self.accepted_connections.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn closed_connections(&self) -> usize {
+        self.closed_connections.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn max_concurrent_streams(&self) -> usize {
+        self.max_concurrent_streams.load(Ordering::SeqCst)
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if pred() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn has_close_code(&self, expected_code: u64) -> bool {
+        self.observed_close_codes
+            .lock()
+            .unwrap()
+            .contains(&expected_code)
+    }
+
+    #[cfg(feature = "blocking")]
+    pub(crate) fn wait_for_closed_connections(&self, min_closed: usize, timeout: Duration) -> bool {
+        Self::wait_until(timeout, || self.closed_connections() >= min_closed)
+    }
+
+    pub(crate) fn wait_for_close_code(&self, expected_code: u64, timeout: Duration) -> bool {
+        Self::wait_until(timeout, || self.has_close_code(expected_code))
+    }
+
+    pub(crate) fn wait_for_stop_sending_code(&self, expected_code: u64, timeout: Duration) -> bool {
+        Self::wait_until(timeout, || {
+            self.observed_stop_sending_codes
+                .lock()
+                .unwrap()
+                .contains(&expected_code)
+        })
+    }
+}
+
+#[cfg(feature = "doq")]
+impl Drop for MockDoqServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }

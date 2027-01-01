@@ -24,9 +24,11 @@ rustls-native-roots = ["rustls", "dep:rustls-native-certs"]
 dns = ["dep:socket2"]
 # Runtime-agnostic Sans-IO DNSSEC validation (RFC 4033/4034/4035/5155; requires rustls-ring or rustls-aws-lc-rs)
 dnssec = ["dns", "aws-lc-rs?/ring-sig-verify"]
-# Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484) and DNS-over-TLS (RFC 7858)
+# Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484), DNS-over-TLS (RFC 7858),
+# and DNS-over-QUIC (RFC 9250)
 doh = ["dns", "rustls"]
 dot = ["dns", "rustls"]
+doq = ["dns", "rustls", "dep:quinn-proto"]
 blocking = []
 tokio = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:tokio"]
 smol = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:smol", "dep:futures-io"]
@@ -174,6 +176,7 @@ features = [
     "dnssec",
     "doh",
     "dot",
+    "doq",
     "blocking",
     "tokio",
     "smol",

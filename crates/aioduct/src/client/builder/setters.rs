@@ -717,6 +717,54 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         Ok(self.dns(config))
     }
 
+    /// Use a client-owned, runtime-bound [`DnsResolver<R>`](crate::DnsResolver)
+    /// over native DNS-over-QUIC (RFC 9250) with parallel AAAA and A queries.
+    ///
+    /// Requires the `doq` feature (and a `rustls` crypto provider). Works across
+    /// `TokioClient`, `SmolClient`, `CompioClient`, and blocking clients without
+    /// requiring Tokio. Establishes a QUIC + TLS 1.3 connection to `server_ip`
+    /// on UDP port 853 using ALPN `"doq"` and verifies the server certificate
+    /// against `server_name` with standard WebPKI root certificates (independent
+    /// of origin TLS settings such as
+    /// [`danger_accept_invalid_certs`](Self::danger_accept_invalid_certs)).
+    ///
+    /// For custom DoQ ports or trust roots, configure a
+    /// [`DnsResolverBuilder`](crate::DnsResolverBuilder) from
+    /// [`NameServer::doq`](crate::dns::NameServer::doq) with
+    /// [`DnsResolverBuilder::tls`](crate::DnsResolverBuilder::tls), then pass a
+    /// cross-runtime resolver via [`resolver`](Self::resolver) or a
+    /// runtime-bound resolver via [`dns_resolver`](Self::dns_resolver).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`](crate::AioductError::InvalidUrl) if
+    /// `server_ip` is unspecified or `server_name` is empty or not a valid TLS
+    /// hostname or IP address.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "tokio", feature = "doq"))]
+    /// # fn main() -> Result<(), aioduct::AioductError> {
+    /// let client = aioduct::TokioClient::builder()
+    ///     .dns_over_quic("94.140.14.14".parse().unwrap(), "dns.adguard-dns.com")?
+    ///     .build()?;
+    /// # let _ = client;
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "tokio", feature = "doq")))]
+    /// # fn main() {}
+    /// ```
+    #[cfg(feature = "doq")]
+    pub fn dns_over_quic(self, server_ip: IpAddr, server_name: &str) -> Result<Self, AioductError> {
+        let server = crate::dns::NameServer::doq(
+            std::net::SocketAddr::new(server_ip, crate::dns::config::DEFAULT_DOQ_PORT),
+            server_name,
+        )?;
+        let config = crate::dns::DnsConfig::from_name_servers([server]);
+        Ok(self.dns(config))
+    }
+
     /// Configure HTTP/2 connection parameters (window sizes, keepalive, frame size).
     ///
     /// Invalid values are validated when [`build`](Self::build) is called,

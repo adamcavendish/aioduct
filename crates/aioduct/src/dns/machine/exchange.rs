@@ -28,11 +28,12 @@ use crate::dns::mdns::{
 };
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
-    DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DnsClass, Message, Name, Opcode, OptRecord, QueryOptions, Rcode,
-    Rdata, RecordType, WireMode, build_query, decode_message_resilient, encode_message,
+    DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DOQ_QUERY_PADDING_BLOCK_SIZE, DnsClass, MAX_DNS_MESSAGE_LEN,
+    Message, Name, Opcode, OptRecord, QueryOptions, Rcode, Rdata, RecordType, WireMode,
+    build_query, decode_message_resilient, encode_message, encode_message_with_block_padding,
     validate_response_matches_query,
 };
-use crate::dns::{DnsError, DnsResponseMismatchKind};
+use crate::dns::{DnsError, DnsQuicKind, DnsResponseMismatchKind};
 
 /// Randomness source for DNS transaction IDs and DNS 0x20 QNAME case bits.
 ///
@@ -168,8 +169,8 @@ pub(crate) enum QueryTransport {
     },
     /// DNS over QUIC (RFC 9250).
     DoQ {
-        /// TLS server name (SNI / certificate identity) for verification.
-        tls_server_name: String,
+        /// Pre-validated TLS server name (SNI / certificate identity) for verification.
+        tls_server_name: Arc<ValidatedTlsServerName>,
     },
     /// Multicast DNS transport seam (RFC 6762).
     Mdns,
@@ -240,7 +241,7 @@ impl QueryTransport {
                 endpoint: Arc::clone(endpoint),
             },
             NameServerProtocol::DoQ { tls_server_name } => Self::DoQ {
-                tls_server_name: tls_server_name.clone(),
+                tls_server_name: Arc::clone(tls_server_name),
             },
             NameServerProtocol::Mdns => Self::Mdns,
         }
@@ -727,6 +728,25 @@ impl ExchangeMachine {
             }
         }
 
+        if matches!(attempt.transport, QueryTransport::DoQ { .. })
+            && response.has_edns_tcp_keepalive()
+        {
+            //= references/rfc/rfc9250.txt#section-5.5.2
+            //# Clients and servers MUST NOT send
+            //# the edns-tcp-keepalive EDNS(0) Option [RFC7828] in any messages sent
+            //# on a DoQ connection (because it is specific to the use of TCP/TLS as
+            //# a transport).
+            tracker.record_failure(&self.servers[server_idx], now.store);
+            self.record_attempt_failure(
+                server_idx,
+                DnsError::Quic {
+                    kind: DnsQuicKind::Protocol,
+                    message: "DoQ response contained forbidden edns-tcp-keepalive option (RFC 9250 §5.5.2)".to_owned(),
+                },
+            );
+            return Some(self.dispatch_next_server(tracker, rng, now));
+        }
+
         //= references/rfc/rfc7858.txt#section-3.3
         //# Since pipelined responses can arrive out of order, clients MUST match
         //# responses to outstanding queries on the same TLS connection using the
@@ -822,10 +842,12 @@ impl ExchangeMachine {
         // RFC 6891 §6.2.2 / §7: if EDNS0 was advertised and the server returns
         // FORMERR, BADVERS, or NOTIMP, cache EDNS0 downgrade and retry the same
         // server once without an OPT record (except when validating DNSSEC,
-        // which mandates EDNS0 `DO=1` per RFC 4035 §3.2.1).
+        // which mandates EDNS0 `DO=1` per RFC 4035 §3.2.1, or on DoQ, which
+        // mandates EDNS(0) Padding per RFC 9250 §5.4).
         if edns0_used
             && !edns0_retried
             && !self.config.dnssec_validating
+            && !matches!(active_transport, QueryTransport::DoQ { .. })
             && matches!(rcode, Rcode::FormErr | Rcode::BadVers | Rcode::NotImp)
         {
             //= references/rfc/rfc6891.txt#section-7
@@ -1014,8 +1036,10 @@ impl ExchangeMachine {
         let server = &self.servers[server_idx];
         let transport =
             QueryTransport::from_server(server, self.config.options.use_vc, self.config.wire_mode);
+        let is_doq = matches!(transport, QueryTransport::DoQ { .. });
         let edns0_used = transport != QueryTransport::Mdns
             && (self.config.dnssec_validating
+                || is_doq
                 || (self.config.options.edns0 && tracker.edns0_allowed(server, now.store)));
         let attempt_timeout = if transport == QueryTransport::Mdns {
             self.config
@@ -1138,10 +1162,31 @@ impl ExchangeMachine {
             (txid, qname)
         };
 
-        let query = build_query(txid, qname, self.qtype, self.qclass, &query_options);
-        let packet = match encode_message(&query, encode_mode) {
-            Ok(packet) => packet,
-            Err(err) => return self.finish_err(err),
+        let mut query = build_query(txid, qname, self.qtype, self.qclass, &query_options);
+        let packet = if matches!(plan.transport, QueryTransport::DoQ { .. }) && plan.edns0_used {
+            //= references/rfc/rfc7830.txt#section-6
+            //# Therefore, implementations MUST NOT use this option if the DNS
+            //# transport is not encrypted.
+            //
+            //= references/rfc/rfc9250.txt#section-5.4
+            //# *  If padding at the QUIC packet level is not available or not used,
+            //#    DoQ MUST ensure that all DNS queries and responses are padded to a
+            //#    small set of fixed sizes, using the EDNS(0) padding extension as
+            //#    specified in [RFC7830].
+            match encode_message_with_block_padding(
+                &mut query,
+                encode_mode,
+                DOQ_QUERY_PADDING_BLOCK_SIZE,
+                MAX_DNS_MESSAGE_LEN,
+            ) {
+                Ok(packet) => packet,
+                Err(err) => return self.finish_err(err),
+            }
+        } else {
+            match encode_message(&query, encode_mode) {
+                Ok(packet) => packet,
+                Err(err) => return self.finish_err(err),
+            }
         };
 
         let bounded_deadline = clamp_deadline(plan.attempt_deadline.max(now), self.deadline);
@@ -3175,7 +3220,7 @@ mod tests {
                     endpoint: Arc::clone(&doh_ep),
                 },
             ),
-            NameServer::doq("9.9.9.9:853".parse().unwrap(), "dns.quad9.net".to_owned()),
+            NameServer::doq_for_test("9.9.9.9:853".parse().unwrap(), "dns.quad9.net").unwrap(),
         ];
 
         let mut cfg = ExchangeConfig::default();
@@ -3231,7 +3276,9 @@ mod tests {
         assert_eq!(
             t3,
             QueryTransport::DoQ {
-                tls_server_name: "dns.quad9.net".to_owned()
+                tls_server_name: Arc::new(
+                    crate::dns::config::parse_tls_server_name("dns.quad9.net").unwrap()
+                ),
             }
         );
 
@@ -3241,8 +3288,22 @@ mod tests {
         //# be set to 0.  The stream mapping for DoQ allows for unambiguous
         //# correlation of queries and responses, so the Message ID field is not
         //# required.
+        //
+        //= references/rfc/rfc9250.txt#section-5.4
+        //= type=test
+        //# If padding at the QUIC packet level is not available or not used,
+        //# DoQ MUST ensure that all DNS queries and responses are padded to a
+        //# small set of fixed sizes, using the EDNS(0) padding extension as
+        //# specified in [RFC7830].
+        assert_eq!(pkt3.len() % DOQ_QUERY_PADDING_BLOCK_SIZE, 0);
         let doq_query = decode_message(&pkt3, WireMode::Unicast).unwrap();
         assert_eq!(doq_query.header.id, 0);
+        assert!(
+            doq_query
+                .edns
+                .as_ref()
+                .is_some_and(|opt| opt.has_option(crate::dns::wire::EDNS_OPT_PADDING))
+        );
         assert!(doq_query.questions[0].qname.eq_exact_case(&example_name()));
 
         // DoQ response with matching ID = 0 succeeds even with case-variant QNAME.
@@ -3284,9 +3345,83 @@ mod tests {
             mdns_cfg,
             None,
         );
-        let (_, t_mdns, _, _) =
+        let (_, t_mdns, pkt_mdns, _) =
             expect_send(mdns_machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(t_mdns, QueryTransport::Mdns);
+
+        // RFC 7830 §6: plaintext UDP/mDNS queries MUST NOT carry EDNS(0) Padding.
+        let mut udp_machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![ns_udp("1.1.1.1:53")],
+            ExchangeConfig::default(),
+            None,
+        );
+        let (_, t_udp, pkt_udp, _) =
+            expect_send(udp_machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
+        assert_eq!(t_udp, QueryTransport::Udp);
+        //= references/rfc/rfc7830.txt#section-6
+        //= type=test
+        //# Therefore, implementations MUST NOT use this option if the DNS
+        //# transport is not encrypted.
+        for plaintext_pkt in [&pkt_udp, &pkt_mdns] {
+            let decoded = decode_message(plaintext_pkt, WireMode::Unicast).unwrap();
+            assert!(
+                !decoded
+                    .edns
+                    .as_ref()
+                    .is_some_and(|opt| opt.has_option(crate::dns::wire::EDNS_OPT_PADDING)),
+                "cleartext DNS queries MUST NOT include EDNS(0) Padding (RFC 7830 §6)"
+            );
+        }
+
+        // RFC 9250 §5.5.2: DoQ response carrying `edns-tcp-keepalive` is always
+        // classified as `DnsQuicKind::Protocol`, even when `QR=0` would also fail
+        // response-matching validation.
+        let mut ka_qr0_machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![
+                NameServer::doq_for_test("9.9.9.9:853".parse().unwrap(), "dns.quad9.net").unwrap(),
+            ],
+            ExchangeConfig {
+                options: LookupOptions {
+                    attempts: 1,
+                    ..LookupOptions::default()
+                },
+                ..ExchangeConfig::default()
+            },
+            None,
+        );
+        let (_, _, pkt_ka_q, _) =
+            expect_send(ka_qr0_machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
+        let mut ka_qr0 = decode_message(&pkt_ka_q, WireMode::Unicast).unwrap();
+        ka_qr0.header.qr = false;
+        ka_qr0.edns = Some(
+            OptRecord::new(1232).with_option(crate::dns::wire::EdnsOption {
+                code: crate::dns::wire::EDNS_OPT_TCP_KEEPALIVE,
+                data: vec![0x00, 0x3c],
+            }),
+        );
+        let ka_qr0_wire = encode_message(&ka_qr0, WireMode::Unicast).unwrap();
+        let ka_err = expect_complete(
+            ka_qr0_machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "9.9.9.9:853".parse().unwrap(),
+                        transport: QueryTransportKind::DoQ,
+                        packet: &ka_qr0_wire,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(ka_err.quic_kind(), Some(DnsQuicKind::Protocol));
     }
 
     #[test]
@@ -4557,10 +4692,9 @@ mod tests {
             example_name(),
             RecordType::A,
             DnsClass::In,
-            vec![NameServer::doq(
-                "9.9.9.9:853".parse().unwrap(),
-                "dns.quad9.net".to_owned(),
-            )],
+            vec![
+                NameServer::doq_for_test("9.9.9.9:853".parse().unwrap(), "dns.quad9.net").unwrap(),
+            ],
             ExchangeConfig::default(),
             None,
         );
@@ -4577,10 +4711,8 @@ mod tests {
         let mut tracker = ServerTracker::new();
         let mut rng = SeededDnsRng::new(0x1234);
 
-        let encrypted_server = NameServer::doq(
-            "192.0.2.1:853".parse().unwrap(),
-            "doq.example.test".to_owned(),
-        );
+        let encrypted_server =
+            NameServer::doq_for_test("192.0.2.1:853".parse().unwrap(), "doq.example.test").unwrap();
         let udp_server = ns_udp("192.0.2.2:53");
         let mut cfg = ExchangeConfig::default();
         cfg.options.attempts = 1;
@@ -4643,8 +4775,10 @@ mod tests {
             "mixed [encrypted TLS fail, UDP REFUSED] must preserve fatal error, got {err:?}"
         );
 
-        // Contrast: a single encrypted server cleanly returning NOTIMP (no fatal
-        // protected failure occurred) remains non-fatal for SVCB-optional fallback.
+        // Contrast: a single encrypted DoQ server cleanly returning NOTIMP
+        // (no fatal protected failure occurred) MUST NOT strip mandatory
+        // RFC 9250 §5.4 EDNS0 padding and remains non-fatal for SVCB-optional
+        // fallback.
         let mut tracker2 = ServerTracker::new();
         let mut single_enc = ExchangeMachine::new(
             example_name(),
@@ -4664,7 +4798,7 @@ mod tests {
             Vec::new(),
             None,
         );
-        let (_, _, pkt_no_edns, _) = expect_send(
+        let err_notimp = expect_complete(
             single_enc
                 .handle_event(
                     ExchangeEvent::Response {
@@ -4676,31 +4810,13 @@ mod tests {
                     &mut tracker2,
                     &mut rng,
                 )
-                .expect("NOTIMP with EDNS0 retries without EDNS0"),
-        );
-        let notimp2 = build_matching_response(
-            &pkt_no_edns,
-            Rcode::NotImp,
-            false,
-            Vec::new(),
-            Vec::new(),
-            None,
-        );
-        let err_notimp = expect_complete(
-            single_enc
-                .handle_event(
-                    ExchangeEvent::Response {
-                        from: encrypted_server.addr,
-                        transport: QueryTransportKind::DoQ,
-                        packet: &notimp2,
-                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
-                    },
-                    &mut tracker2,
-                    &mut rng,
-                )
-                .expect("exchange should complete"),
+                .expect("DoQ NOTIMP must not strip EDNS0 and should complete immediately"),
         )
         .unwrap_err();
+        assert!(
+            tracker2.edns0_allowed(&encrypted_server, t0.plus(Duration::from_millis(10))),
+            "RFC 9250 §5.4: DoQ must never record an EDNS0 downgrade failure"
+        );
         assert!(
             !err_notimp.is_fatal_service_binding_error(true),
             "single encrypted NOTIMP without fatal failure should stay non-fatal, got {err_notimp:?}"

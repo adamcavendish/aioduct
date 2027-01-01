@@ -1,5 +1,5 @@
 //! Multi-runtime integration contract tests for native Sans-IO DNS-over-TLS
-//! (RFC 7858) and DNS-over-HTTPS (RFC 8484).
+//! (RFC 7858), DNS-over-HTTPS (RFC 8484), and DNS-over-QUIC (RFC 9250).
 //!
 //! Exercises identical scenarios symmetrically across `TokioRuntime`,
 //! `SmolRuntime`, `CompioRuntime`, all three `Blocking*Client` wrappers, and
@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use aioduct::{AddressFamily, EndpointQuery, EndpointSelection};
 
-#[cfg(feature = "dot")]
+#[cfg(any(feature = "dot", feature = "doq"))]
 use super::mock_server::TransportKind;
 #[cfg(feature = "doh")]
 use super::mock_tls_server::RecordedDohRequest;
+#[cfg(feature = "doq")]
+use super::mock_tls_server::RecordedDoqQuery;
 #[cfg(feature = "dot")]
 use super::mock_tls_server::RecordedDotQuery;
 
@@ -191,6 +193,149 @@ fn assert_doh_age_ttl_oracle(ttl: Option<Duration>, expected_remaining_secs: u64
     assert!(
         remaining >= min_expected && remaining <= max_expected,
         "expected ttl within ~{expected_remaining_secs}s, got {remaining:?}"
+    );
+}
+
+#[cfg(feature = "doq")]
+fn assert_doq_happy_oracle(recorded: &[RecordedDoqQuery], expected_sni: &str) {
+    //= references/rfc/rfc9250.txt#section-4.1
+    //= type=test
+    //# During connection establishment, DoQ support is indicated by selecting
+    //# the Application-Layer Protocol Negotiation (ALPN) token "doq" in the
+    //# crypto handshake.
+    //= references/rfc/rfc9250.txt#section-8.1
+    //= type=test
+    //# The "doq" string identifies DoQ:
+    //#
+    //# Protocol:  DoQ
+    //#
+    //# Identification Sequence:  0x64 0x6F 0x71 ("doq")
+    //= references/rfc/rfc9250.txt#section-4.2
+    //= type=test
+    //# The client MUST select the next available client-initiated
+    //# bidirectional stream for each subsequent query on a QUIC connection,
+    //# in conformance with the QUIC transport specification [RFC9000].
+    //= references/rfc/rfc9250.txt#section-4.2
+    //= type=test
+    //# The client MUST send the DNS query over the selected stream and MUST
+    //# indicate through the STREAM FIN mechanism that no further data will
+    //# be sent on that stream.
+    //= references/rfc/rfc9250.txt#section-4.2
+    //= type=test
+    //# All DNS messages (queries and responses) sent over DoQ connections
+    //# MUST be encoded as a 2-octet length field followed by the message
+    //# content as specified in [RFC1035].
+    //= references/rfc/rfc9250.txt#section-4.2.1
+    //= type=test
+    //# When sending queries over a QUIC connection, the DNS Message ID MUST
+    //# be set to 0.
+    //= references/rfc/rfc9250.txt#section-5.4
+    //= type=test
+    //# *  If padding at the QUIC packet level is not available or not used,
+    //#    DoQ MUST ensure that all DNS queries and responses are padded to a
+    //#    small set of fixed sizes, using the EDNS(0) padding extension as
+    //#    specified in [RFC7830].
+    //= references/rfc/rfc7830.txt#section-3
+    //= type=test
+    //# The PADDING octets SHOULD be set to 0x00.
+    //= references/rfc/rfc8467.txt#section-4.1
+    //= type=test
+    //# (1)  Clients SHOULD pad queries to the closest multiple of 128
+    //#      octets.
+    assert!(!recorded.is_empty(), "expected at least one DoQ query");
+    for entry in recorded {
+        assert_eq!(entry.query.transport, TransportKind::Doq);
+        assert_eq!(entry.sni.as_deref(), Some(expected_sni));
+        assert_eq!(entry.alpn.as_deref(), Some(b"doq".as_slice()));
+        assert_eq!(
+            entry.query.txid, 0,
+            "DoQ queries must carry DNS Message ID 0 (RFC 9250 §4.2.1)"
+        );
+        assert!(
+            entry.client_sent_fin,
+            "DoQ client must send STREAM FIN immediately after the query (RFC 9250 §4.2)"
+        );
+        assert_eq!(
+            entry.stream_id % 4,
+            0,
+            "DoQ client queries must use client-initiated bidirectional streams (got {})",
+            entry.stream_id
+        );
+        assert!(
+            entry.query.has_edns0 && entry.query.has_edns_padding,
+            "DoQ client must pad outbound queries with zero-filled EDNS(0) Padding (RFC 9250 §5.4)"
+        );
+        //= references/rfc/rfc9250.txt#section-5.5.2
+        //= type=test
+        //# Clients and servers MUST NOT send
+        //# the edns-tcp-keepalive EDNS(0) Option [RFC7828] in any messages sent
+        //# on a DoQ connection (because it is specific to the use of TCP/TLS as
+        //# a transport).
+        assert!(
+            !entry.query.has_edns_tcp_keepalive,
+            "DoQ client must never send edns-tcp-keepalive (RFC 9250 §5.5.2)"
+        );
+        assert_eq!(
+            entry.query.raw_wire_len % 128,
+            0,
+            "DoQ queries must be padded to a 128-octet multiple (RFC 8467 §4.1), got {}",
+            entry.query.raw_wire_len
+        );
+    }
+}
+
+#[cfg(feature = "doq")]
+fn assert_doq_cancellation_oracle(observed_stop_sending: bool) {
+    //= references/rfc/rfc9250.txt#section-4.3.1
+    //= type=test
+    //# If a DoQ client wishes to cancel an outstanding
+    //# request, it MUST issue a QUIC STOP_SENDING, and it SHOULD use the
+    //# error code DOQ_REQUEST_CANCELLED.
+    assert!(
+        observed_stop_sending,
+        "expected DoQ server to observe STOP_SENDING(DOQ_REQUEST_CANCELLED = 0x3)"
+    );
+}
+
+#[cfg(feature = "doq")]
+fn assert_doq_protocol_abort_oracle(observed_protocol_close: bool, label: &str) {
+    //= references/rfc/rfc9250.txt#section-4.3.3
+    //= type=test
+    //# *  a client or server receives a message with a non-zero Message ID
+    //= references/rfc/rfc9250.txt#section-4.3.3
+    //= type=test
+    //# *  a client or server receives a STREAM FIN before receiving all the
+    //#    bytes for a message indicated in the 2-octet length field
+    //= references/rfc/rfc9250.txt#section-4.3.3
+    //= type=test
+    //# *  a client receives a STREAM FIN before receiving all the expected
+    //#    responses
+    //= references/rfc/rfc9250.txt#section-4.3.3
+    //= type=test
+    //# *  a client receives a different number of responses on a stream than
+    //#    expected (e.g., multiple responses to a query for an A record)
+    //= references/rfc/rfc9250.txt#section-4.3.3
+    //= type=test
+    //# *  a client receives a STOP_SENDING request
+    //= references/rfc/rfc9250.txt#section-4.3.3
+    //= type=test
+    //# *  an implementation receives a message containing the edns-tcp-
+    //#    keepalive EDNS(0) Option [RFC7828] (see Section 5.5.2)
+    //= references/rfc/rfc9250.txt#section-4.3.3
+    //= type=test
+    //# If a peer encounters such an error condition, it is considered a
+    //# fatal error.  It SHOULD forcibly abort the connection using QUIC's
+    //# CONNECTION_CLOSE mechanism and SHOULD use the DoQ error code
+    //# DOQ_PROTOCOL_ERROR.
+    //= references/rfc/rfc9250.txt#section-5.5.2
+    //= type=test
+    //# Clients and servers MUST NOT send
+    //# the edns-tcp-keepalive EDNS(0) Option [RFC7828] in any messages sent
+    //# on a DoQ connection (because it is specific to the use of TCP/TLS as
+    //# a transport).
+    assert!(
+        observed_protocol_close,
+        "expected DoQ server to observe CONNECTION_CLOSE(DOQ_PROTOCOL_ERROR = 0x2) for {label}"
     );
 }
 
@@ -2245,6 +2390,934 @@ macro_rules! doh_contract_mod {
     };
 }
 
+#[cfg(feature = "doq")]
+macro_rules! doq_contract_mod {
+    ($runtime:ident, $client:ident) => {
+        pub(super) mod doq {
+            use std::collections::HashSet;
+            use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::time::{Duration, Instant};
+
+            use aioduct::dns::{
+                DnsConfig, DnsError, DnsQuicKind, DnsResolver, DnsTlsKind, LookupSource, NameServer,
+            };
+            use aioduct::runtime::$runtime;
+            use aioduct::tls::{Certificate, RustlsConnector};
+            use aioduct::{
+                AddressFamily, AioductError, EndpointOutcome, Resolve, ResolveRequest,
+                RuntimeCompletion, ServiceBindingQuery, $client as Client,
+            };
+            use aioduct_test_server::h1::{H1Server, hello};
+            use futures_util::StreamExt;
+            use futures_util::future::join;
+            use http::StatusCode;
+
+            use super::super::super::super::mock_server::{
+                MockRecord, MockReply, ReplyGate, TYPE_A, TYPE_AAAA, TYPE_HTTPS,
+                encode_alpn_param_value, encode_svc_param_wire,
+            };
+            use super::super::super::super::mock_tls_server::{
+                DoqAlpnMode, DoqDelivery, MockDoqReply, MockDoqServer,
+            };
+            use super::super::super::{
+                assert_doq_cancellation_oracle, assert_doq_happy_oracle,
+                assert_doq_protocol_abort_oracle, endpoint_query,
+            };
+
+            fn doq_resolver(server: &MockDoqServer, host: &str) -> DnsResolver {
+                DnsResolver::builder()
+                    .config(
+                        DnsConfig::from_name_servers([
+                            NameServer::doq(server.addr(), host).unwrap(),
+                        ])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .tls(server.trusted_connector())
+                    .build()
+                    .unwrap()
+            }
+
+            #[test]
+            fn doq_happy_path_a_aaaa_cname_nxdomain_discovery_padding_and_split_chunks() {
+                let origin = H1Server::spawn(hello);
+                let origin_port = origin.addr.port();
+
+                let server =
+                    MockDoqServer::spawn(&["doq.example.test"], DoqAlpnMode::Doq, |entry| {
+                        match (entry.query.qname_lower.as_str(), entry.query.qtype) {
+                            ("dual.doq.test.", TYPE_A) => {
+                                MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                    name: "dual.doq.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(192, 0, 2, 40),
+                                }]))
+                                .with_delivery(DoqDelivery::SplitChunks)
+                            }
+                            ("dual.doq.test.", TYPE_AAAA) => {
+                                //= references/rfc/rfc7830.txt#section-3
+                                //= type=test
+                                //# PADDING
+                                //# octets of any value MUST be accepted in the messages received.
+                                MockDoqReply::ok(
+                                    MockReply::noerror(vec![MockRecord::Aaaa {
+                                        name: "dual.doq.test.".to_owned(),
+                                        ttl: 60,
+                                        ip: "2001:db8::40".parse::<Ipv6Addr>().unwrap(),
+                                    }])
+                                    .with_edns_padding_bytes(vec![0xAB; 32]),
+                                )
+                            }
+                            ("alias.doq.test.", TYPE_A) => MockDoqReply::ok(MockReply::noerror(
+                                vec![
+                                    MockRecord::Cname {
+                                        name: "alias.doq.test.".to_owned(),
+                                        ttl: 60,
+                                        target: "target.doq.test.".to_owned(),
+                                    },
+                                    MockRecord::A {
+                                        name: "target.doq.test.".to_owned(),
+                                        ttl: 60,
+                                        ip: Ipv4Addr::new(198, 51, 100, 40),
+                                    },
+                                ],
+                            )),
+                            ("svc.doq.test.", TYPE_HTTPS) => {
+                                let mut params = Vec::new();
+                                encode_svc_param_wire(
+                                    1,
+                                    &encode_alpn_param_value(&[b"h3", b"h2"]),
+                                    &mut params,
+                                );
+                                let mut reply = MockReply::noerror(vec![MockRecord::https_alias(
+                                    "svc.doq.test.",
+                                    60,
+                                    "edge.doq.test.",
+                                )]);
+                                reply.additionals = vec![
+                                    MockRecord::https_service(
+                                        "edge.doq.test.",
+                                        60,
+                                        1,
+                                        ".",
+                                        params,
+                                    ),
+                                    MockRecord::A {
+                                        name: "edge.doq.test.".to_owned(),
+                                        ttl: 60,
+                                        ip: Ipv4Addr::new(192, 0, 2, 45),
+                                    },
+                                ];
+                                MockDoqReply::ok(reply)
+                            }
+                            ("service.doq.test.", TYPE_A) => {
+                                MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                    name: "service.doq.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::LOCALHOST,
+                                }]))
+                            }
+                            ("service.doq.test.", TYPE_AAAA) => {
+                                MockDoqReply::ok(MockReply::nodata_with_soa("doq.test.", 60))
+                            }
+                            _ => MockDoqReply::ok(MockReply::nxdomain_with_soa("doq.test.", 30)),
+                        }
+                    });
+
+                let ns = NameServer::doq(server.addr(), "doq.example.test").unwrap();
+                assert!(ns.is_doq());
+                assert!(!ns.is_dot());
+                assert!(!ns.is_doh());
+                assert_eq!(ns.tls_server_name(), Some("doq.example.test"));
+
+                let cfg = DnsConfig::from_name_servers([ns])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0);
+                let resolver = DnsResolver::builder()
+                    .config(cfg)
+                    .tls(server.trusted_connector())
+                    .build()
+                    .unwrap();
+
+                let client = Client::builder()
+                    .resolver(resolver.clone())
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap();
+
+                $runtime::block_on(async {
+                    // Dual-stack A + AAAA (A delivered in split QUIC stream chunks).
+                    let addrs = resolver
+                        .resolve(
+                            ResolveRequest::new("dual.doq.test.", 443)
+                                .with_address_family(AddressFamily::PreferIpv4),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        addrs,
+                        vec![
+                            "192.0.2.40:443".parse::<SocketAddr>().unwrap(),
+                            "[2001:db8::40]:443".parse::<SocketAddr>().unwrap(),
+                        ]
+                    );
+
+                    // CNAME chain.
+                    let alias_addrs = resolver
+                        .resolve(
+                            ResolveRequest::new("alias.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        alias_addrs,
+                        vec!["198.51.100.40:443".parse::<SocketAddr>().unwrap()]
+                    );
+
+                    // Streaming endpoint discovery emits Addresses + NxDomain.
+                    let mut stream = resolver
+                        .resolve_endpoints(endpoint_query("dual.doq.test."))
+                        .drive::<$runtime>();
+                    let mut saw_v4 = false;
+                    let mut saw_v6 = false;
+                    while let Some(item) = stream.next().await {
+                        if let EndpointOutcome::Addresses(found) = item.unwrap().outcome {
+                            for addr in found {
+                                if addr.is_ipv4() {
+                                    saw_v4 = true;
+                                } else {
+                                    saw_v6 = true;
+                                }
+                            }
+                        }
+                    }
+                    assert!(saw_v4 && saw_v6);
+
+                    let mut nx_stream = resolver
+                        .resolve_endpoints(endpoint_query("missing.doq.test."))
+                        .drive::<$runtime>();
+                    let mut saw_nx = false;
+                    while let Some(item) = nx_stream.next().await {
+                        if matches!(item.unwrap().outcome, EndpointOutcome::NxDomain) {
+                            saw_nx = true;
+                        }
+                    }
+                    assert!(saw_nx);
+
+                    // RFC 9460 HTTPS service binding over DoQ.
+                    let binding = resolver
+                        .resolve_service_binding(ServiceBindingQuery::https("svc.doq.test.", 443))
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(binding.alias_target.as_deref(), Some("edge.doq.test."));
+                    assert_eq!(binding.endpoints.len(), 1);
+                    assert_eq!(binding.endpoints[0].target, "edge.doq.test.");
+                    assert_eq!(
+                        binding.endpoints[0].alpn,
+                        vec![b"h3".to_vec(), b"h2".to_vec()]
+                    );
+                    assert_eq!(
+                        binding.additional_addresses_for("edge.doq.test."),
+                        &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 45))]
+                    );
+
+                    // End-to-end HTTP request through HttpEngine using DoQ resolver.
+                    let resp = client
+                        .get(&format!("http://service.doq.test:{origin_port}/hello"))
+                        .unwrap()
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+                })
+                .unwrap();
+
+                let queries = server.queries();
+                assert_doq_happy_oracle(&queries, "doq.example.test");
+                assert_eq!(
+                    server.accepted_connections(),
+                    1,
+                    "all DoQ queries in one runtime scope must reuse a single pooled QUIC connection"
+                );
+                let unique_stream_ids: HashSet<u64> =
+                    queries.iter().map(|q| q.stream_id).collect();
+                assert_eq!(
+                    unique_stream_ids.len(),
+                    queries.len(),
+                    "each DoQ query must open a distinct client-initiated bidirectional QUIC stream"
+                );
+            }
+
+            #[test]
+            fn doq_multiplexing_dial_coalescing_out_of_order_and_stale_retry() {
+                let slow_gate = ReplyGate::new();
+                let gate_bg = slow_gate.clone();
+                let mux_server =
+                    MockDoqServer::spawn(&["mux.doq.test"], DoqAlpnMode::Doq, move |entry| {
+                        match (entry.query.qname_lower.as_str(), entry.query.qtype) {
+                            ("slow.mux.doq.test.", TYPE_A) => MockDoqReply::ok(
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "slow.mux.doq.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(192, 0, 2, 41),
+                                }])
+                                .with_gate(gate_bg.clone()),
+                            ),
+                            ("fast.mux.doq.test.", TYPE_A) => {
+                                MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                    name: "fast.mux.doq.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(192, 0, 2, 42),
+                                }]))
+                            }
+                            _ => MockDoqReply::ok(MockReply::nxdomain_with_soa("doq.test.", 30)),
+                        }
+                    });
+
+                let mux_resolver = doq_resolver(&mux_server, "mux.doq.test");
+
+                // Server that gracefully closes with DOQ_NO_ERROR after answering query #1
+                // so query #2 exercises stale-connection transparent 1-shot retry.
+                let query_seq = Arc::new(AtomicUsize::new(0));
+                let seq_bg = Arc::clone(&query_seq);
+                let idle_close_server = MockDoqServer::spawn(
+                    &["retry.doq.test"],
+                    DoqAlpnMode::Doq,
+                    move |entry| {
+                        let n = seq_bg.fetch_add(1, Ordering::SeqCst);
+                        let reply = MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                            name: entry.query.qname_lower.clone(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 43 + n as u8),
+                        }]));
+                        if n == 0 {
+                            reply.with_close_conn_after(DnsQuicKind::DOQ_NO_ERROR)
+                        } else {
+                            reply
+                        }
+                    },
+                );
+                let retry_resolver = doq_resolver(&idle_close_server, "retry.doq.test");
+
+                $runtime::block_on(async {
+                    // 1. Concurrent cold-start queries coalesce onto 1 QUIC dial and
+                    //    complete out-of-order without HOL blocking.
+                    let slow_fut = mux_resolver
+                        .resolve(
+                            ResolveRequest::new("slow.mux.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>();
+                    let fast_fut = async {
+                        let res = mux_resolver
+                            .resolve(
+                                ResolveRequest::new("fast.mux.doq.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        // Wait until server sees slow query in flight alongside fast,
+                        // then release gate once fast completes cleanly before slow.
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while mux_server.queries().len() < 2 && Instant::now() < deadline {
+                            $runtime::sleep(Duration::from_millis(5)).await;
+                        }
+                        slow_gate.open();
+                        res
+                    };
+                    let (slow_res, fast_res) = join(slow_fut, fast_fut).await;
+                    assert_eq!(
+                        slow_res.unwrap(),
+                        vec!["192.0.2.41:443".parse::<SocketAddr>().unwrap()]
+                    );
+                    assert_eq!(
+                        fast_res,
+                        vec!["192.0.2.42:443".parse::<SocketAddr>().unwrap()]
+                    );
+                    assert_eq!(
+                        mux_server.accepted_connections(),
+                        1,
+                        "concurrent cold-start DoQ lookups must coalesce onto 1 QUIC handshake"
+                    );
+                    assert!(
+                        mux_server.max_concurrent_streams() >= 2,
+                        "expected at least 2 concurrent DoQ streams, observed {}",
+                        mux_server.max_concurrent_streams()
+                    );
+
+                    // 2. Graceful server CONNECTION_CLOSE(DOQ_NO_ERROR) triggers transparent
+                    //    reconnection for subsequent queries.
+                    let first = retry_resolver
+                        .resolve(
+                            ResolveRequest::new("first.retry.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(first, vec!["192.0.2.43:443".parse::<SocketAddr>().unwrap()]);
+                    assert_eq!(idle_close_server.accepted_connections(), 1);
+
+                    // Wait for the server's graceful close to take effect.
+                    let close_deadline = Instant::now() + Duration::from_secs(2);
+                    while idle_close_server.closed_connections() < 1
+                        && Instant::now() < close_deadline
+                    {
+                        $runtime::sleep(Duration::from_millis(5)).await;
+                    }
+
+                    let second = retry_resolver
+                        .resolve(
+                            ResolveRequest::new("second.retry.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(second, vec!["192.0.2.44:443".parse::<SocketAddr>().unwrap()]);
+                    assert_eq!(idle_close_server.accepted_connections(), 2);
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn doq_stream_cancellation_sends_stop_sending_without_breaking_sibling_streams() {
+                let server =
+                    MockDoqServer::spawn(&["cancel.doq.test"], DoqAlpnMode::Doq, |entry| {
+                        match (entry.query.qname_lower.as_str(), entry.query.qtype) {
+                            ("dangling.doq.test.", _) => {
+                                MockDoqReply::ok(MockReply::noerror(vec![]))
+                                    .with_delivery(DoqDelivery::DanglingNoFin)
+                            }
+                            ("sibling.doq.test.", TYPE_A) => {
+                                MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                    name: "sibling.doq.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(192, 0, 2, 46),
+                                }]))
+                            }
+                            _ => MockDoqReply::ok(MockReply::nxdomain_with_soa("doq.test.", 30)),
+                        }
+                    });
+
+                let resolver = doq_resolver(&server, "cancel.doq.test");
+
+                $runtime::block_on(async {
+                    // Warm connection #1.
+                    let warm = resolver
+                        .resolve(
+                            ResolveRequest::new("sibling.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(warm, vec!["192.0.2.46:443".parse::<SocketAddr>().unwrap()]);
+                    assert_eq!(server.accepted_connections(), 1);
+
+                    // Time out a dangling stream on the pooled connection.
+                    let err = resolver
+                        .resolve(
+                            ResolveRequest::new("dangling.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only)
+                                .with_timeout(Some(Duration::from_millis(120))),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(err.is_timeout(), "expected timeout, got {err:?}");
+
+                    // Subsequent query MUST still succeed on the SAME QUIC connection!
+                    let after = resolver
+                        .resolve(
+                            ResolveRequest::new("sibling.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(after, vec!["192.0.2.46:443".parse::<SocketAddr>().unwrap()]);
+                    assert_eq!(
+                        server.accepted_connections(),
+                        1,
+                        "cancelling one DoQ stream must not close or taint the pooled QUIC connection"
+                    );
+                })
+                .unwrap();
+
+                assert_doq_cancellation_oracle(server.wait_for_stop_sending_code(
+                    DnsQuicKind::DOQ_REQUEST_CANCELLED,
+                    Duration::from_secs(3),
+                ));
+            }
+
+            #[test]
+            fn doq_tls_verification_alpn_strictness_port_53_and_builder_validation() {
+                // 1. RFC 9250 §4.1.1: port 53 forbidden on NameServer::doq.
+                //= references/rfc/rfc9250.txt#section-4.1.1
+                //= type=test
+                //# DoQ connections MUST NOT use UDP port 53.
+                let port53_err =
+                    NameServer::doq("1.1.1.1:53".parse().unwrap(), "one.one.one.one").unwrap_err();
+                assert!(
+                    matches!(port53_err, AioductError::InvalidUrl(_)),
+                    "expected InvalidUrl for DoQ port 53, got {port53_err:?}"
+                );
+                assert!(port53_err.to_string().contains("53"));
+
+                // 2. HttpEngineBuilder::dns_over_quic input validation.
+                assert!(
+                    Client::builder()
+                        .dns_over_quic(IpAddr::V4(Ipv4Addr::UNSPECIFIED), "dns.google")
+                        .is_err()
+                );
+                assert!(
+                    Client::builder()
+                        .dns_over_quic(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), "")
+                        .is_err()
+                );
+                assert!(
+                    Client::builder()
+                        .dns_over_quic(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), "bad/host")
+                        .is_err()
+                );
+                let _valid_v4 = Client::builder()
+                    .dns_over_quic(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), "one.one.one.one")
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let _valid_v6 = Client::builder()
+                    .dns_over_quic("2606:4700:4700::1111".parse().unwrap(), "one.one.one.one")
+                    .unwrap()
+                    .build()
+                    .unwrap();
+
+                let server =
+                    MockDoqServer::spawn(&["strict.doq.test"], DoqAlpnMode::Doq, |_| {
+                        MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                            name: "secure.doq.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 47),
+                        }]))
+                    });
+                let wrong_h2 =
+                    MockDoqServer::spawn(&["strict.doq.test"], DoqAlpnMode::WrongH2, |_| {
+                        MockDoqReply::ok(MockReply::noerror(vec![]))
+                    });
+                let wrong_dot =
+                    MockDoqServer::spawn(&["strict.doq.test"], DoqAlpnMode::WrongDot, |_| {
+                        MockDoqReply::ok(MockReply::noerror(vec![]))
+                    });
+                let no_alpn =
+                    MockDoqServer::spawn(&["strict.doq.test"], DoqAlpnMode::None, |_| {
+                        MockDoqReply::ok(MockReply::noerror(vec![]))
+                    });
+
+                $runtime::block_on(async {
+                    // 3. Untrusted self-signed cert fails TLS verification with zero queries sent.
+                    let untrusted = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::doq(
+                            server.addr(),
+                            "strict.doq.test",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    );
+                    let err = untrusted
+                        .resolve(
+                            ResolveRequest::new("secure.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        err.dns().and_then(DnsError::tls_kind),
+                        Some(DnsTlsKind::Certificate),
+                        "expected TLS certificate error for untrusted CA, got {err:?}"
+                    );
+                    assert!(server.queries().is_empty());
+
+                    // 4. Trusted CA but wrong SNI hostname is rejected.
+                    let wrong_sni = DnsResolver::builder()
+                        .config(
+                            DnsConfig::from_name_servers([NameServer::doq(
+                                server.addr(),
+                                "wrong-host.doq.test",
+                            )
+                            .unwrap()])
+                            .with_lookup_order([LookupSource::Dns])
+                            .with_timeout(Duration::from_secs(3))
+                            .with_attempts(1)
+                            .with_cache_max_entries(0),
+                        )
+                        .tls(server.trusted_connector())
+                        .build()
+                        .unwrap();
+                    let sni_err = wrong_sni
+                        .resolve(
+                            ResolveRequest::new("secure.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        sni_err.dns().and_then(DnsError::tls_kind),
+                        Some(DnsTlsKind::Certificate),
+                        "expected TLS certificate error for wrong SNI, got {sni_err:?}"
+                    );
+                    assert!(server.queries().is_empty());
+
+                    // 5. Wrong or missing ALPN MUST fail with AlpnMismatch (RFC 9250 §4.1).
+                    for (label, peer) in [
+                        ("h2", &wrong_h2),
+                        ("dot", &wrong_dot),
+                        ("none", &no_alpn),
+                    ] {
+                        let resolver = doq_resolver(peer, "strict.doq.test");
+                        let alpn_err = resolver
+                            .resolve(
+                                ResolveRequest::new("secure.doq.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap_err();
+                        assert_eq!(
+                            alpn_err.dns().and_then(DnsError::tls_kind),
+                            Some(DnsTlsKind::AlpnMismatch),
+                            "expected AlpnMismatch for server ALPN `{label}`, got {alpn_err:?}"
+                        );
+                        assert!(peer.queries().is_empty());
+                    }
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn doq_protocol_violations_abort_with_doq_protocol_error_and_reset_failover() {
+                const DOQ_ERROR_RESERVED: u64 = 0xd098_ea5e;
+
+                let nonzero_txid =
+                    MockDoqServer::spawn(&["bad-id.doq.test"], DoqAlpnMode::Doq, |_| {
+                        MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                            name: "bad-id.doq.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 50),
+                        }]))
+                        .with_delivery(DoqDelivery::NonZeroMessageId(0x1234))
+                    });
+                let empty_fin =
+                    MockDoqServer::spawn(&["empty.doq.test"], DoqAlpnMode::Doq, |_| {
+                        MockDoqReply::ok(MockReply::noerror(vec![]))
+                            .with_delivery(DoqDelivery::EmptyStreamFin)
+                    });
+                let short_frame =
+                    MockDoqServer::spawn(&["short.doq.test"], DoqAlpnMode::Doq, |_| {
+                        MockDoqReply::ok(MockReply::noerror(vec![]))
+                            .with_delivery(DoqDelivery::ShortFrame)
+                    });
+                let truncated =
+                    MockDoqServer::spawn(&["trunc.doq.test"], DoqAlpnMode::Doq, |_| {
+                        MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                            name: "trunc.doq.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 51),
+                        }]))
+                        .with_delivery(DoqDelivery::TruncatedMidFrameFin)
+                    });
+                let zero_len =
+                    MockDoqServer::spawn(&["zero.doq.test"], DoqAlpnMode::Doq, |_| {
+                        MockDoqReply::ok(MockReply::noerror(vec![]))
+                            .with_delivery(DoqDelivery::ZeroLengthFrame)
+                    });
+                let trailing =
+                    MockDoqServer::spawn(&["extra.doq.test"], DoqAlpnMode::Doq, |_| {
+                        MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                            name: "extra.doq.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 52),
+                        }]))
+                        .with_delivery(DoqDelivery::TrailingExtraBytes)
+                    });
+                let keepalive =
+                    MockDoqServer::spawn(&["ka.doq.test"], DoqAlpnMode::Doq, |_| {
+                        MockDoqReply::ok(
+                            MockReply::noerror(vec![MockRecord::A {
+                                name: "ka.doq.test.".to_owned(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(192, 0, 2, 53),
+                            }])
+                            .with_edns_tcp_keepalive(),
+                        )
+                    });
+                let stop_sending = MockDoqServer::spawn_stop_sending(
+                    &["stop.doq.test"],
+                    DnsQuicKind::DOQ_REQUEST_CANCELLED,
+                );
+                let stop_sending_normal = MockDoqServer::spawn_stop_sending_normal_window(
+                    &["stop-normal.doq.test"],
+                    DnsQuicKind::DOQ_REQUEST_CANCELLED,
+                );
+
+                let reset_primary =
+                    MockDoqServer::spawn(&["reset.doq.test"], DoqAlpnMode::Doq, |entry| {
+                        match entry.query.qname_lower.as_str() {
+                            "reset-only.doq.test." => {
+                                MockDoqReply::ok(MockReply::noerror(vec![]))
+                                    .with_delivery(DoqDelivery::ResetStream(
+                                        DnsQuicKind::DOQ_INTERNAL_ERROR,
+                                    ))
+                            }
+                            "reserved-reset.doq.test." => {
+                                MockDoqReply::ok(MockReply::noerror(vec![]))
+                                    .with_delivery(DoqDelivery::ResetStream(DOQ_ERROR_RESERVED))
+                            }
+                            "overload.doq.test." => {
+                                MockDoqReply::ok(MockReply::noerror(vec![]))
+                                    .with_delivery(DoqDelivery::CloseConnection(
+                                        DnsQuicKind::DOQ_EXCESSIVE_LOAD,
+                                    ))
+                            }
+                            _ => MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: entry.query.qname_lower.clone(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(192, 0, 2, 54),
+                            }])),
+                        }
+                    });
+                let healthy_backup =
+                    MockDoqServer::spawn(&["backup.doq.test"], DoqAlpnMode::Doq, |entry| {
+                        MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                            name: entry.query.qname_lower.clone(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 55),
+                        }]))
+                    });
+
+                async fn wait_for_close_code_async(
+                    server: &MockDoqServer,
+                    expected_code: u64,
+                    timeout: Duration,
+                ) -> bool {
+                    let deadline = Instant::now() + timeout;
+                    while !server.has_close_code(expected_code) && Instant::now() < deadline {
+                        $runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                    server.has_close_code(expected_code)
+                }
+
+                $runtime::block_on(async {
+                    for (label, host, server) in [
+                        ("non-zero Message ID", "bad-id.doq.test", &nonzero_txid),
+                        ("empty stream FIN", "empty.doq.test", &empty_fin),
+                        ("short DNS header frame", "short.doq.test", &short_frame),
+                        ("truncated FIN", "trunc.doq.test", &truncated),
+                        ("zero-length frame", "zero.doq.test", &zero_len),
+                        ("trailing extra bytes", "extra.doq.test", &trailing),
+                        ("edns-tcp-keepalive", "ka.doq.test", &keepalive),
+                    ] {
+                        let resolver = doq_resolver(server, host);
+                        let err = resolver
+                            .resolve(
+                                ResolveRequest::new(&format!("{host}."), 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap_err();
+                        assert_eq!(
+                            err.dns().and_then(DnsError::quic_kind),
+                            Some(DnsQuicKind::Protocol),
+                            "expected DnsQuicKind::Protocol for {label}, got {err:?}"
+                        );
+                        assert_doq_protocol_abort_oracle(
+                            wait_for_close_code_async(
+                                server,
+                                DnsQuicKind::DOQ_PROTOCOL_ERROR,
+                                Duration::from_secs(3),
+                            )
+                            .await,
+                            label,
+                        );
+                    }
+
+                    // Server sending STOP_SENDING while send stream is still open (exact code).
+                    let stop_resolver = doq_resolver(&stop_sending, "stop.doq.test");
+                    let stop_err = stop_resolver
+                        .resolve(
+                            ResolveRequest::new("stop.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        stop_err.dns().and_then(DnsError::quic_kind),
+                        Some(DnsQuicKind::StreamStopped {
+                            code: Some(DnsQuicKind::DOQ_REQUEST_CANCELLED),
+                        }),
+                        "expected StreamStopped(Some(0x3)) for peer STOP_SENDING, got {stop_err:?}"
+                    );
+                    assert_doq_protocol_abort_oracle(
+                        wait_for_close_code_async(
+                            &stop_sending,
+                            DnsQuicKind::DOQ_PROTOCOL_ERROR,
+                            Duration::from_secs(3),
+                        )
+                        .await,
+                        "peer STOP_SENDING (flow-controlled)",
+                    );
+
+                    // Server sending STOP_SENDING under normal (unclamped) QUIC stream window,
+                    // even after the 128-byte query + FIN has already been ACKed (`DataRecvd`).
+                    let stop_normal_resolver =
+                        doq_resolver(&stop_sending_normal, "stop-normal.doq.test");
+                    let stop_normal_err = stop_normal_resolver
+                        .resolve(
+                            ResolveRequest::new("stop-normal.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            stop_normal_err.dns().and_then(DnsError::quic_kind),
+                            Some(DnsQuicKind::StreamStopped { .. })
+                        ),
+                        "expected StreamStopped for normal-window peer STOP_SENDING, got {stop_normal_err:?}"
+                    );
+                    assert_doq_protocol_abort_oracle(
+                        wait_for_close_code_async(
+                            &stop_sending_normal,
+                            DnsQuicKind::DOQ_PROTOCOL_ERROR,
+                            Duration::from_secs(3),
+                        )
+                        .await,
+                        "peer STOP_SENDING (normal window)",
+                    );
+
+                    // Peer RESET_STREAM(DOQ_INTERNAL_ERROR) abandons only that single
+                    // transaction without closing the pooled QUIC connection (RFC 9250 §4.3.2).
+                    let reset_resolver = doq_resolver(&reset_primary, "reset.doq.test");
+                    let ok1 = reset_resolver
+                        .resolve(
+                            ResolveRequest::new("ok1.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(ok1, vec!["192.0.2.54:443".parse::<SocketAddr>().unwrap()]);
+                    assert_eq!(reset_primary.accepted_connections(), 1);
+
+                    let reset_err = reset_resolver
+                        .resolve(
+                            ResolveRequest::new("reset-only.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    //= references/rfc/rfc9250.txt#section-4.3.2
+                    //= type=test
+                    //# If a server is incapable of sending a DNS response due to an internal
+                    //# error, it SHOULD issue a QUIC RESET_STREAM frame.  The error code
+                    //# SHOULD be set to DOQ_INTERNAL_ERROR.  The corresponding DNS
+                    //# transaction MUST be abandoned.
+                    assert_eq!(
+                        reset_err.dns().and_then(DnsError::quic_kind),
+                        Some(DnsQuicKind::StreamReset {
+                            code: DnsQuicKind::DOQ_INTERNAL_ERROR,
+                        }),
+                        "expected StreamReset(0x1), got {reset_err:?}"
+                    );
+
+                    let ok2 = reset_resolver
+                        .resolve(
+                            ResolveRequest::new("ok2.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(ok2, vec!["192.0.2.54:443".parse::<SocketAddr>().unwrap()]);
+                    assert_eq!(
+                        reset_primary.accepted_connections(),
+                        1,
+                        "isolated RESET_STREAM(DOQ_INTERNAL_ERROR) must keep the pooled QUIC connection alive"
+                    );
+
+                    // Failover to backup DoQ server on DOQ_ERROR_RESERVED (0xd098ea5e)
+                    // RESET_STREAM (RFC 9250 §4.3.4).
+                    let combined_tls = RustlsConnector::with_extra_roots(&[
+                        Certificate::from_der(reset_primary.cert_der().to_vec()),
+                        Certificate::from_der(healthy_backup.cert_der().to_vec()),
+                    ]);
+                    let failover = DnsResolver::builder()
+                        .config(
+                            DnsConfig::from_name_servers([
+                                NameServer::doq(reset_primary.addr(), "reset.doq.test").unwrap(),
+                                NameServer::doq(healthy_backup.addr(), "backup.doq.test").unwrap(),
+                            ])
+                            .with_lookup_order([LookupSource::Dns])
+                            .with_timeout(Duration::from_secs(3))
+                            .with_attempts(1)
+                            .with_cache_max_entries(0),
+                        )
+                        .tls(combined_tls)
+                        .build()
+                        .unwrap();
+                    let failover_addrs = failover
+                        .resolve(
+                            ResolveRequest::new("reserved-reset.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        failover_addrs,
+                        vec!["192.0.2.55:443".parse::<SocketAddr>().unwrap()]
+                    );
+
+                    // Failover to backup DoQ server on CONNECTION_CLOSE(DOQ_EXCESSIVE_LOAD = 0x4).
+                    let overload_addrs = failover
+                        .resolve(
+                            ResolveRequest::new("overload.doq.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        overload_addrs,
+                        vec!["192.0.2.55:443".parse::<SocketAddr>().unwrap()]
+                    );
+                })
+                .unwrap();
+            }
+        }
+    };
+}
+
 macro_rules! encrypted_runtime_suite {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
@@ -2252,6 +3325,8 @@ macro_rules! encrypted_runtime_suite {
             dot_contract_mod!($runtime, $client);
             #[cfg(feature = "doh")]
             doh_contract_mod!($runtime, $client);
+            #[cfg(feature = "doq")]
+            doq_contract_mod!($runtime, $client);
         }
     };
 }
@@ -2272,6 +3347,8 @@ mod blocking_encrypted {
     use std::net::Ipv4Addr;
     use std::time::{Duration, Instant};
 
+    #[cfg(feature = "doq")]
+    use aioduct::dns::DnsQuicKind;
     use aioduct::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
     use aioduct_test_server::h1::{H1Server, hello};
     use http::StatusCode;
@@ -2279,6 +3356,8 @@ mod blocking_encrypted {
     use super::super::mock_server::{MockRecord, MockReply, TYPE_A, TYPE_AAAA};
     #[cfg(feature = "doh")]
     use super::super::mock_tls_server::{DohAlpnMode, MockDohReply, MockDohServer};
+    #[cfg(feature = "doq")]
+    use super::super::mock_tls_server::{DoqAlpnMode, DoqDelivery, MockDoqReply, MockDoqServer};
     #[cfg(feature = "dot")]
     use super::super::mock_tls_server::{DotAlpnMode, MockDotServer};
 
@@ -2580,13 +3659,179 @@ mod blocking_encrypted {
                         assert_eq!(req.sni.as_deref(), Some("blocking.doh.test"));
                     }
                 }
+
+                #[cfg(feature = "doq")]
+                {
+                    let doq = MockDoqServer::spawn(
+                        &["blocking.doq.test"],
+                        DoqAlpnMode::Doq,
+                        |entry| match (entry.query.qname_lower.as_str(), entry.query.qtype) {
+                            ("app.blocking-doq.test.", TYPE_A) => {
+                                MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                    name: "app.blocking-doq.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::LOCALHOST,
+                                }]))
+                            }
+                            ("app.blocking-doq.test.", TYPE_AAAA) => MockDoqReply::ok(
+                                MockReply::nodata_with_soa("blocking-doq.test.", 60),
+                            ),
+                            ("hang.blocking-doq.test.", _) => {
+                                MockDoqReply::ok(MockReply::noerror(vec![]))
+                                    .with_delivery(DoqDelivery::DanglingNoFin)
+                            }
+                            _ => MockDoqReply::ok(MockReply::nxdomain_with_soa(
+                                "blocking-doq.test.",
+                                60,
+                            )),
+                        },
+                    );
+                    let resolver = DnsResolver::builder()
+                        .config(
+                            DnsConfig::from_name_servers([NameServer::doq(
+                                doq.addr(),
+                                "blocking.doq.test",
+                            )
+                            .unwrap()])
+                            .with_lookup_order([LookupSource::Dns])
+                            .with_timeout(Duration::from_secs(3))
+                            .with_attempts(1)
+                            .with_cache_max_entries(0),
+                        )
+                        .tls(doq.trusted_connector())
+                        .build()
+                        .unwrap();
+
+                    // Session 1: resolves over pooled DoQ, cancels a dangling query, then drops.
+                    let session1 = aioduct::$blocking_client::new(
+                        aioduct::$async_client::builder()
+                            .resolver(resolver.clone())
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap(),
+                    )
+                    .unwrap();
+
+                    for i in 0..2 {
+                        let resp = session1
+                            .get(&format!("http://app.blocking-doq.test:{origin_port}/s1/{i}"))
+                            .unwrap()
+                            .send()
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().unwrap(), "hello aioduct");
+                    }
+                    assert_eq!(
+                        doq.accepted_connections(),
+                        1,
+                        "same blocking session must reuse a single pooled DoQ connection"
+                    );
+
+                    let t0 = Instant::now();
+                    let err = session1
+                        .get(&format!("http://hang.blocking-doq.test:{origin_port}/hang"))
+                        .unwrap()
+                        .timeout(Duration::from_millis(250))
+                        .send()
+                        .unwrap_err();
+                    assert!(
+                        err.is_timeout(),
+                        "expected timeout on stalled DoQ blocking session, got {err:?}"
+                    );
+                    assert!(t0.elapsed() < Duration::from_secs(5));
+                    // Drive a follow-up request on the same blocking session (pumping
+                    // current-thread blocking executors such as BlockingTokioClient) and
+                    // verify the pooled DoQ connection stays healthy after stream cancellation.
+                    let after_cancel = session1
+                        .get(&format!(
+                            "http://app.blocking-doq.test:{origin_port}/s1/after-cancel"
+                        ))
+                        .unwrap()
+                        .send()
+                        .unwrap();
+                    assert_eq!(after_cancel.status(), StatusCode::OK);
+                    assert_eq!(after_cancel.text().unwrap(), "hello aioduct");
+                    assert_eq!(
+                        doq.accepted_connections(),
+                        1,
+                        "blocking DoQ stream cancellation must keep the pooled QUIC connection alive"
+                    );
+                    assert!(
+                        doq.wait_for_stop_sending_code(
+                            DnsQuicKind::DOQ_REQUEST_CANCELLED,
+                            Duration::from_secs(3),
+                        ),
+                        "expected STOP_SENDING(DOQ_REQUEST_CANCELLED) on blocking DoQ timeout"
+                    );
+                    drop(session1);
+                    if $isolates_per_session {
+                        assert!(
+                            doq.wait_for_closed_connections(1, Duration::from_secs(5)),
+                            "dropping per-session runtime must tear down its pooled DoQ connection ({}/1)",
+                            doq.closed_connections()
+                        );
+                    }
+
+                    // Session 2 + concurrent threads sharing one DnsResolver.
+                    let resolver_a = resolver.clone();
+                    let resolver_b = resolver;
+                    let url_a = format!("http://app.blocking-doq.test:{origin_port}/shared-a");
+                    let url_b = format!("http://app.blocking-doq.test:{origin_port}/shared-b");
+                    let t_a = std::thread::spawn(move || {
+                        let client = aioduct::$blocking_client::new(
+                            aioduct::$async_client::builder()
+                                .resolver(resolver_a)
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        for _ in 0..2 {
+                            let resp = client.get(&url_a).unwrap().send().unwrap();
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            assert_eq!(resp.text().unwrap(), "hello aioduct");
+                        }
+                    });
+                    let t_b = std::thread::spawn(move || {
+                        let client = aioduct::$blocking_client::new(
+                            aioduct::$async_client::builder()
+                                .resolver(resolver_b)
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        for _ in 0..2 {
+                            let resp = client.get(&url_b).unwrap().send().unwrap();
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            assert_eq!(resp.text().unwrap(), "hello aioduct");
+                        }
+                    });
+                    t_a.join().unwrap();
+                    t_b.join().unwrap();
+
+                    let total_accepted = doq.accepted_connections();
+                    assert!(
+                        doq.wait_for_closed_connections(total_accepted, Duration::from_secs(5)),
+                        "dropping all blocking clients + shared DoQ resolver must close all pooled QUIC connections ({}/{})",
+                        doq.closed_connections(),
+                        total_accepted
+                    );
+                    let doq_queries = doq.queries();
+                    assert!(!doq_queries.is_empty());
+                    for entry in &doq_queries {
+                        assert_eq!(entry.sni.as_deref(), Some("blocking.doq.test"));
+                        assert_eq!(entry.alpn.as_deref(), Some(b"doq".as_slice()));
+                        assert_eq!(entry.query.txid, 0);
+                    }
+                }
             }
         };
     }
 
     #[cfg(feature = "tokio")]
     blocking_encrypted_test!(
-        tokio_blocking_dot_doh_sessions_and_cancellation,
+        tokio_blocking_encrypted_dns_sessions_and_cancellation,
         TokioClient,
         BlockingTokioClient,
         true
@@ -2594,7 +3839,7 @@ mod blocking_encrypted {
 
     #[cfg(feature = "smol")]
     blocking_encrypted_test!(
-        smol_blocking_dot_doh_sessions_and_cancellation,
+        smol_blocking_encrypted_dns_sessions_and_cancellation,
         SmolClient,
         BlockingSmolClient,
         false
@@ -2602,7 +3847,7 @@ mod blocking_encrypted {
 
     #[cfg(feature = "compio")]
     blocking_encrypted_test!(
-        compio_blocking_dot_doh_sessions_and_cancellation,
+        compio_blocking_encrypted_dns_sessions_and_cancellation,
         CompioClient,
         BlockingCompioClient,
         true
@@ -2618,6 +3863,8 @@ mod custom_runtime_encrypted {
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
+    #[cfg(feature = "doq")]
+    use aioduct::dns::DnsQuicKind;
     use aioduct::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
     use aioduct::{
         AddressFamily, AioductError, LocalMode, Resolve, ResolveRequest, RuntimeCompletion,
@@ -2627,8 +3874,12 @@ mod custom_runtime_encrypted {
     use super::super::mock_server::{MockRecord, MockReply, TYPE_A, TYPE_HTTPS};
     #[cfg(feature = "doh")]
     use super::super::mock_tls_server::{DohAlpnMode, MockDohReply, MockDohServer};
+    #[cfg(feature = "doq")]
+    use super::super::mock_tls_server::{DoqAlpnMode, MockDoqReply, MockDoqServer};
     #[cfg(feature = "dot")]
     use super::super::mock_tls_server::{DotAlpnMode, MockDotServer};
+    #[cfg(feature = "doq")]
+    use super::assert_doq_happy_oracle;
 
     struct BoxSleep(Pin<Box<dyn Future<Output = ()> + Send>>);
 
@@ -2722,7 +3973,7 @@ mod custom_runtime_encrypted {
     }
 
     #[test]
-    fn custom_send_and_local_runtimes_drive_async_io_dot_and_doh_h1_h2() {
+    fn custom_send_and_local_runtimes_drive_async_io_encrypted_dns() {
         #[cfg(feature = "dot")]
         {
             let dot = MockDotServer::spawn(&["custom.dot.test"], DotAlpnMode::Dot, |q| {
@@ -3015,6 +4266,113 @@ mod custom_runtime_encrypted {
                     &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 161))]
                 );
             }
+        }
+
+        #[cfg(feature = "doq")]
+        {
+            let doq =
+                MockDoqServer::spawn(&["custom.doq.test"], DoqAlpnMode::Doq, |entry| {
+                    match (entry.query.qname_lower.as_str(), entry.query.qtype) {
+                        ("doq.custom.test.", TYPE_A) => {
+                            MockDoqReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "doq.custom.test.".to_owned(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(192, 0, 2, 163),
+                            }]))
+                        }
+                        ("doq.custom.test.", TYPE_HTTPS) => {
+                            let mut reply = MockReply::noerror(vec![MockRecord::https_service(
+                                "doq.custom.test.",
+                                30,
+                                1,
+                                ".",
+                                Vec::new(),
+                            )]);
+                            reply.additionals = vec![MockRecord::A {
+                                name: "doq.custom.test.".to_owned(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(192, 0, 2, 163),
+                            }];
+                            MockDoqReply::ok(reply)
+                        }
+                        _ => MockDoqReply::ok(MockReply::nxdomain_with_soa("custom.test.", 30)),
+                    }
+                });
+            let resolver = DnsResolver::builder()
+                .config(
+                    DnsConfig::from_name_servers([
+                        NameServer::doq(doq.addr(), "custom.doq.test").unwrap()
+                    ])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0),
+                )
+                .tls(doq.trusted_connector())
+                .build()
+                .unwrap();
+
+            let send_addrs = CustomSendRuntime::block_on(
+                resolver
+                    .resolve(
+                        ResolveRequest::new("doq.custom.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    )
+                    .drive::<CustomSendRuntime>(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                send_addrs,
+                vec!["192.0.2.163:443".parse::<SocketAddr>().unwrap()]
+            );
+
+            let local_addrs = CustomLocalRuntime::block_on(
+                resolver
+                    .resolve(
+                        ResolveRequest::new("doq.custom.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    )
+                    .drive::<CustomLocalRuntime>(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                local_addrs,
+                vec!["192.0.2.163:443".parse::<SocketAddr>().unwrap()]
+            );
+
+            let send_sb = CustomSendRuntime::block_on(
+                resolver
+                    .resolve_service_binding(ServiceBindingQuery::https("doq.custom.test.", 443))
+                    .drive::<CustomSendRuntime>(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(send_sb.endpoints.len(), 1);
+            assert_eq!(
+                send_sb.additional_addresses_for("doq.custom.test."),
+                &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 163))]
+            );
+
+            let local_sb = CustomLocalRuntime::block_on(
+                resolver
+                    .resolve_service_binding(ServiceBindingQuery::https("doq.custom.test.", 443))
+                    .drive::<CustomLocalRuntime>(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(local_sb.endpoints.len(), 1);
+            assert_eq!(
+                local_sb.additional_addresses_for("doq.custom.test."),
+                &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 163))]
+            );
+
+            assert_doq_happy_oracle(&doq.queries(), "custom.doq.test");
+            assert!(
+                doq.wait_for_close_code(DnsQuicKind::DOQ_NO_ERROR, Duration::from_secs(3)),
+                "inline DoQ exchanges must send graceful CONNECTION_CLOSE(DOQ_NO_ERROR)"
+            );
         }
     }
 }

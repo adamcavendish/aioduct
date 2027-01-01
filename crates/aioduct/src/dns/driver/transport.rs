@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime};
 
 use super::pool::DnsConnPool;
-#[cfg(any(feature = "dot", feature = "doh"))]
+#[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
 use super::tls::DnsTlsConfig;
 use crate::dns::DnsError;
 use crate::dns::addr_select::{
@@ -20,7 +20,7 @@ use crate::dns::addr_select::{
 };
 #[cfg(feature = "doh")]
 use crate::dns::config::ValidatedDohEndpoint;
-#[cfg(feature = "dot")]
+#[cfg(any(feature = "dot", feature = "doq"))]
 use crate::dns::config::ValidatedTlsServerName;
 #[cfg(feature = "doh")]
 use crate::dns::doh_response::DohExchangeReply;
@@ -184,6 +184,18 @@ pub(super) trait DnsTransport: 'static {
         packet: Vec<u8>,
     ) -> impl Future<Output = (io::Result<usize>, Vec<u8>)>;
 
+    /// Best-effort synchronous non-blocking UDP send used strictly during
+    /// synchronous `Drop` teardown immediately before closing `sock` (for
+    /// example flushing a QUIC `CONNECTION_CLOSE` packet when a runtime shuts
+    /// down and cancels background driver tasks).
+    #[cfg(feature = "doq")]
+    fn udp_try_send(_sock: &Self::UdpSocket, _packet: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "synchronous UDP send unsupported",
+        ))
+    }
+
     /// Receive a single UDP datagram from a connected UDP socket into an owned
     /// buffer, returning the buffer (truncated to `n` on success) alongside `n`.
     fn udp_recv(
@@ -319,6 +331,23 @@ pub(super) trait DnsTransport: 'static {
         Self: Sized,
     {
         super::doh::exchange_doh::<Self>(server, endpoint, packet, tls_config)
+    }
+
+    /// Execute one DNS-over-QUIC (RFC 9250) exchange using `pool` when
+    /// supported by this transport, falling back to an inline single-shot DoQ
+    /// exchange by default.
+    #[cfg(feature = "doq")]
+    fn pooled_doq_exchange(
+        _pool: &DnsConnPool,
+        server: SocketAddr,
+        tls_server_name: &ValidatedTlsServerName,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>>
+    where
+        Self: Sized,
+    {
+        super::doq::exchange_doq::<Self>(server, tls_server_name, packet, tls_config)
     }
 }
 
@@ -652,6 +681,11 @@ impl DnsTransport for TokioTransport {
         (res, packet)
     }
 
+    #[cfg(feature = "doq")]
+    fn udp_try_send(sock: &Self::UdpSocket, packet: &[u8]) -> io::Result<usize> {
+        sock.try_send(packet)
+    }
+
     async fn udp_recv(sock: &Self::UdpSocket, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         buf.resize(UDP_RECV_BUF_LEN, 0);
         let res = sock.recv(&mut buf).await;
@@ -743,6 +777,17 @@ impl DnsTransport for TokioTransport {
     ) -> impl Future<Output = Result<DohExchangeReply, DnsError>> {
         super::pool::tokio_doh_exchange(pool, server, endpoint, packet, tls_config)
     }
+
+    #[cfg(feature = "doq")]
+    fn pooled_doq_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        tls_server_name: &ValidatedTlsServerName,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
+        super::pool::tokio_doq_exchange(pool, server, tls_server_name, packet, tls_config)
+    }
 }
 
 // ── Smol adapter ─────────────────────────────────────────────────────────────
@@ -777,6 +822,11 @@ impl DnsTransport for SmolTransport {
     async fn udp_send(sock: &Self::UdpSocket, packet: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         let res = sock.send(&packet).await;
         (res, packet)
+    }
+
+    #[cfg(feature = "doq")]
+    fn udp_try_send(sock: &Self::UdpSocket, packet: &[u8]) -> io::Result<usize> {
+        socket2::SockRef::from(sock).send(packet)
     }
 
     async fn udp_recv(sock: &Self::UdpSocket, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
@@ -870,6 +920,17 @@ impl DnsTransport for SmolTransport {
     ) -> impl Future<Output = Result<DohExchangeReply, DnsError>> {
         super::pool::smol_doh_exchange(pool, server, endpoint, packet, tls_config)
     }
+
+    #[cfg(feature = "doq")]
+    fn pooled_doq_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        tls_server_name: &ValidatedTlsServerName,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
+        super::pool::smol_doq_exchange(pool, server, tls_server_name, packet, tls_config)
+    }
 }
 
 // ── Compio adapter (native completion-based io_uring / IOCP, owned buffers) ──
@@ -906,6 +967,32 @@ impl DnsTransport for CompioTransport {
     async fn udp_send(sock: &Self::UdpSocket, packet: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         let res = sock.send(packet).await;
         (res.0, res.1)
+    }
+
+    #[cfg(feature = "doq")]
+    fn udp_try_send(sock: &Self::UdpSocket, packet: &[u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            socket2::SockRef::from(sock).send_with_flags(packet, libc::MSG_DONTWAIT)
+        }
+        #[cfg(windows)]
+        {
+            // Called strictly during `Drop` immediately before closing `sock`.
+            // Flipping `FIONBIO` guarantees Winsock `send` returns
+            // `WSAEWOULDBLOCK` immediately instead of blocking inside `Drop`,
+            // while still flushing `CONNECTION_CLOSE(DOQ_NO_ERROR)` cleanly.
+            let sock_ref = socket2::SockRef::from(sock);
+            sock_ref.set_nonblocking(true)?;
+            sock_ref.send(packet)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (sock, packet);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "non-blocking synchronous UDP send is unavailable on this platform",
+            ))
+        }
     }
 
     async fn udp_recv(sock: &Self::UdpSocket, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
@@ -1019,6 +1106,17 @@ impl DnsTransport for CompioTransport {
     ) -> impl Future<Output = Result<DohExchangeReply, DnsError>> {
         super::pool::compio_doh_exchange(pool, server, endpoint, packet, tls_config)
     }
+
+    #[cfg(feature = "doq")]
+    fn pooled_doq_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        tls_server_name: &ValidatedTlsServerName,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
+        super::pool::compio_doq_exchange(pool, server, tls_server_name, packet, tls_config)
+    }
 }
 
 // ── Generic async-io fallback adapter (custom RuntimeCompletion runtimes) ────
@@ -1051,6 +1149,11 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
     async fn udp_send(sock: &Self::UdpSocket, packet: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         let res = sock.write_with(|inner| inner.send(&packet)).await;
         (res, packet)
+    }
+
+    #[cfg(feature = "doq")]
+    fn udp_try_send(sock: &Self::UdpSocket, packet: &[u8]) -> io::Result<usize> {
+        sock.get_ref().send(packet)
     }
 
     async fn udp_recv(sock: &Self::UdpSocket, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {

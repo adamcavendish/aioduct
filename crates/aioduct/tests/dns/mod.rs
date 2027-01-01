@@ -5,7 +5,7 @@
 mod dnssec;
 #[cfg(all(
     any(feature = "tokio", feature = "smol", feature = "compio"),
-    any(feature = "dot", feature = "doh")
+    any(feature = "dot", feature = "doh", feature = "doq")
 ))]
 mod encrypted;
 #[cfg(all(
@@ -28,7 +28,7 @@ mod https_service_binding_h3;
 pub(crate) mod mock_server;
 #[cfg(all(
     any(feature = "tokio", feature = "smol", feature = "compio"),
-    any(feature = "dot", feature = "doh")
+    any(feature = "dot", feature = "doh", feature = "doq")
 ))]
 mod mock_tls_server;
 #[cfg(all(

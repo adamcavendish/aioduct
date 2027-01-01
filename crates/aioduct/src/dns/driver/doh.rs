@@ -1045,10 +1045,10 @@ mod tests {
             map_h2_aioduct_error(refused_err),
             DnsError::Http {
                 kind: DnsHttpKind::StreamReset {
-                    reason: Some(HttpProtocolError::H2_REFUSED_STREAM),
+                    reason: Some(code),
                 },
                 ..
-            }
+            } if code == u64::from(HttpProtocolError::H2_REFUSED_STREAM)
         ));
         for proto_code in [0x1u32, 0x2, 0x6] {
             let err = AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
