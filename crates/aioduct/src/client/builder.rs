@@ -69,15 +69,9 @@ pub(crate) trait BuildEngineMode<R: RuntimeCompletion>: ExecutionMode {
     fn resolve_connection_coalescing(enabled: bool) -> bool;
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    fn validate_h3_zero_rtt(h3_zero_rtt: bool) -> Result<(), AioductError>;
-
-    #[cfg(all(feature = "http3", feature = "rustls"))]
     fn build_h3_endpoint(
         inputs: H3BuildInputs<'_>,
     ) -> Result<Option<Self::H3Endpoints>, AioductError>;
-
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    fn resolve_prefer_h3(prefer_h3: bool) -> bool;
 }
 
 impl<R: RuntimePoll> BuildEngineMode<R> for SendMode {
@@ -102,17 +96,6 @@ impl<R: RuntimePoll> BuildEngineMode<R> for SendMode {
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    fn validate_h3_zero_rtt(h3_zero_rtt: bool) -> Result<(), AioductError> {
-        if h3_zero_rtt {
-            return Err(AioductError::Unsupported(
-                "HTTP/3 0-RTT is not supported: peer settings and early-data rejection cannot yet be validated"
-                    .to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(all(feature = "http3", feature = "rustls"))]
     fn build_h3_endpoint(
         inputs: H3BuildInputs<'_>,
     ) -> Result<Option<crate::h3_transport::Endpoints>, AioductError> {
@@ -132,12 +115,6 @@ impl<R: RuntimePoll> BuildEngineMode<R> for SendMode {
             inputs.h3_config,
             inputs.h3_udp_socket_factory,
         )?))
-    }
-
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    #[inline]
-    fn resolve_prefer_h3(prefer_h3: bool) -> bool {
-        prefer_h3
     }
 }
 
@@ -163,23 +140,25 @@ impl<R: RuntimeLocal> BuildEngineMode<R> for LocalMode {
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    #[inline]
-    fn validate_h3_zero_rtt(_h3_zero_rtt: bool) -> Result<(), AioductError> {
-        Ok(())
-    }
-
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    #[inline]
     fn build_h3_endpoint(
-        _inputs: H3BuildInputs<'_>,
-    ) -> Result<Option<Self::H3Endpoints>, AioductError> {
-        Ok(None)
-    }
-
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    #[inline]
-    fn resolve_prefer_h3(_prefer_h3: bool) -> bool {
-        false
+        inputs: H3BuildInputs<'_>,
+    ) -> Result<Option<crate::h3_transport::LocalEndpoints>, AioductError> {
+        if !inputs.enabled {
+            return Ok(None);
+        }
+        let tls = inputs
+            .tls
+            .ok_or_else(|| AioductError::Tls(crate::tls::TlsError::ConnectorNotConfigured))?;
+        let bind = crate::h3_transport::UdpBindOptions::from_local(inputs.local_address);
+        #[cfg(target_os = "linux")]
+        let bind = bind.with_interface(inputs.interface);
+        Ok(Some(crate::h3_transport::LocalEndpoints::new_with::<R>(
+            tls.config().clone(),
+            bind,
+            inputs.has_max_connections_per_key,
+            inputs.h3_config,
+            inputs.h3_udp_socket_factory,
+        )?))
     }
 }
 
@@ -620,7 +599,12 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
             if let Some(h3_config) = &self.h3_config {
                 h3_config.validate()?;
             }
-            M::validate_h3_zero_rtt(self.h3_zero_rtt)?;
+            if self.h3_zero_rtt {
+                return Err(AioductError::Unsupported(
+                    "HTTP/3 0-RTT is not supported: peer settings and early-data rejection cannot yet be validated"
+                        .to_owned(),
+                ));
+            }
         }
         #[cfg(unix)]
         {
@@ -793,7 +777,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 h3_enabled: h3_endpoint.is_some(),
                 #[cfg(all(feature = "http3", feature = "rustls"))]
-                prefer_h3: M::resolve_prefer_h3(self.prefer_h3),
+                prefer_h3: self.prefer_h3,
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 alt_svc_cache: crate::alt_svc::AltSvcCache::new_with_clock(R::now),
             },

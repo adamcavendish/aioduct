@@ -1,6 +1,6 @@
 //! One DNS future follows a Send request through fast checkout, FIFO waiting
 //! and dial admission for this route.
-use super::{ConnectionDeadline, HttpEngineCore};
+use super::super::{ConnectionDeadline, HttpEngineCore};
 use crate::body::BoxBodySend;
 use crate::error::AioductError;
 use crate::observer::AttemptObserver;
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::task::Poll;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn acquire<R: RuntimePoll>(
+pub(in crate::client) async fn acquire<R: RuntimePoll>(
     core: &HttpEngineCore<BoxBodySend>,
     original_uri: &http::Uri,
     route: AliasRoute<'_>,

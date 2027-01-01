@@ -17,7 +17,7 @@ use http_body_util::{BodyExt, Empty, Full};
 use super::super::connection_lifecycle::PooledSendOutcome;
 use super::super::dispatch_machine::{
     DirectConnectAction, DirectConnectComplete, DirectConnectEvent, DirectConnectMachine,
-    DirectDialTarget, DirectOriginProtocol, DispatchMode, DispatchRouteInput, DispatchRoutePlan,
+    DirectDialTarget, DirectOriginProtocol, DispatchRouteInput, DispatchRoutePlan,
     FreshSendDecision, PooledSendContext, PooledSendDecision, ProxyPlan, capture_fresh_replay_head,
     classify_fresh_send_result, classify_pooled_send_result, finalize_direct_connection,
 };
@@ -252,29 +252,8 @@ fn dispatch_route_plan_enforces_http3_deadlines_and_adaptive_h2c_rules() {
     let http_uri: Uri = "http://example.com/resource".parse().unwrap();
     let budget = StaleReplayBudget::default();
 
-    // Local mode rejects HTTP/3 explicitly.
-    let err = DispatchRoutePlan::resolve(
-        &core,
-        DispatchRouteInput {
-            original_uri: &https_uri,
-            request_method: &Method::GET,
-            request_version: Version::HTTP_11,
-            fresh_connection_required: false,
-            recovering_421: false,
-            protocol_hint: ProtocolHint::Http3,
-            force_addr: None,
-            body_replayability: BodyReplayability::Empty,
-            budget: &budget,
-            timeouts: AttemptTimeouts::default(),
-            first_byte_timeout: None,
-            mode: DispatchMode::Local,
-        },
-    )
-    .err()
-    .expect("Local HTTP/3 must fail");
-    assert!(matches!(err, AioductError::Unsupported(ref msg) if msg.contains("Local")));
-
-    // Send mode rejects HTTP/3 on HTTP origin and without h3_endpoint.
+    // HTTP/3 is rejected on HTTP origins and when h3_enabled is false, and
+    // allowed on direct HTTPS origins once h3_enabled is true.
     let err = DispatchRoutePlan::resolve(
         &core,
         DispatchRouteInput {
@@ -289,7 +268,6 @@ fn dispatch_route_plan_enforces_http3_deadlines_and_adaptive_h2c_rules() {
             budget: &budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .err()
@@ -310,12 +288,35 @@ fn dispatch_route_plan_enforces_http3_deadlines_and_adaptive_h2c_rules() {
             budget: &budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .err()
     .expect("HTTP/3 without endpoint must fail");
     assert!(matches!(err, AioductError::Unsupported(_)));
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    {
+        core.h3_enabled = true;
+        let plan = DispatchRoutePlan::resolve(
+            &core,
+            DispatchRouteInput {
+                original_uri: &https_uri,
+                request_method: &Method::GET,
+                request_version: Version::HTTP_11,
+                fresh_connection_required: false,
+                recovering_421: false,
+                protocol_hint: ProtocolHint::Http3,
+                force_addr: None,
+                body_replayability: BodyReplayability::Empty,
+                budget: &budget,
+                timeouts: AttemptTimeouts::default(),
+                first_byte_timeout: None,
+            },
+        )
+        .expect("HTTP/3 on direct HTTPS with h3_enabled must succeed");
+        assert_eq!(plan.effective_protocol, ProtocolHint::Http3);
+        core.h3_enabled = false;
+    }
 
     // Expired recovery deadline fails immediately when a rejected alias is present.
     let err = DispatchRoutePlan::resolve(
@@ -332,7 +333,6 @@ fn dispatch_route_plan_enforces_http3_deadlines_and_adaptive_h2c_rules() {
             budget: &budget,
             timeouts: AttemptTimeouts::new(None, Some(Duration::ZERO)),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .err()
@@ -357,7 +357,6 @@ fn dispatch_route_plan_enforces_http3_deadlines_and_adaptive_h2c_rules() {
             budget: &budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .err()
@@ -377,7 +376,6 @@ fn dispatch_route_plan_enforces_http3_deadlines_and_adaptive_h2c_rules() {
             budget: &budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Local,
         },
     )
     .expect("adaptive h2c over HTTP proxy");
@@ -407,7 +405,6 @@ fn dispatch_route_plan_enforces_http3_deadlines_and_adaptive_h2c_rules() {
             budget: &replay_budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .expect("POST plan");
@@ -742,7 +739,6 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
             budget: &fresh_budget,
             timeouts: AttemptTimeouts::new(None, Some(Duration::ZERO)),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .expect("direct adaptive h2c HTTP plan");
@@ -769,7 +765,6 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
             budget: &fresh_budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .expect("unforced direct adaptive h2c HTTP plan");
@@ -793,7 +788,6 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
             budget: &fresh_budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .expect("direct HTTPS plan");
@@ -819,7 +813,6 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
             budget: &fresh_budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .expect("proxied HTTPS plan");
@@ -849,7 +842,6 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
             budget: &fresh_budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .expect("no_connection_reuse plan");
@@ -871,7 +863,6 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
             budget: &fresh_budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .expect("fresh_connection_required replayable POST plan");
@@ -892,7 +883,6 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
             budget: &fresh_budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .expect("oneshot GET plan");
@@ -920,7 +910,6 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
             budget: &claimed_budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: Some(&fb),
-            mode: DispatchMode::Send,
         },
     )
     .err()
@@ -942,7 +931,6 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
             budget: &fresh_budget,
             timeouts: AttemptTimeouts::default(),
             first_byte_timeout: None,
-            mode: DispatchMode::Send,
         },
     )
     .err()
@@ -967,7 +955,6 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
                 budget: &fresh_budget,
                 timeouts: AttemptTimeouts::default(),
                 first_byte_timeout: None,
-                mode: DispatchMode::Send,
             },
         )
         .err()
@@ -982,7 +969,7 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
             RequestReplayPolicy::new(&Method::GET, BodyReplayability::Empty),
             ReplayReason::VersionFallback,
         ));
-        let send_plan = DispatchRoutePlan::resolve(
+        let fallback_plan = DispatchRoutePlan::resolve(
             &core,
             DispatchRouteInput {
                 original_uri: &https_uri,
@@ -996,15 +983,14 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
                 budget: &vf_budget,
                 timeouts: AttemptTimeouts::default(),
                 first_byte_timeout: None,
-                mode: DispatchMode::Send,
             },
         )
-        .expect("Send version_fallback downgrades Http3 to Http1");
-        assert!(send_plan.version_fallback);
-        assert_eq!(send_plan.effective_protocol, ProtocolHint::Http1);
-        assert_eq!(send_plan.pool_key.protocol, ProtocolHint::Http1);
+        .expect("version_fallback downgrades Http3 to Http1");
+        assert!(fallback_plan.version_fallback);
+        assert_eq!(fallback_plan.effective_protocol, ProtocolHint::Http1);
+        assert_eq!(fallback_plan.pool_key.protocol, ProtocolHint::Http1);
 
-        let local_plan = DispatchRoutePlan::resolve(
+        let auto_fallback_plan = DispatchRoutePlan::resolve(
             &core,
             DispatchRouteInput {
                 original_uri: &https_uri,
@@ -1018,12 +1004,11 @@ fn dispatch_route_plan_covers_adaptive_h2c_matrix_force_addr_reuse_and_deadlines
                 budget: &vf_budget,
                 timeouts: AttemptTimeouts::default(),
                 first_byte_timeout: None,
-                mode: DispatchMode::Local,
             },
         )
-        .expect("Local ignores H3 version_fallback");
-        assert!(!local_plan.version_fallback);
-        assert_eq!(local_plan.effective_protocol, ProtocolHint::Auto);
+        .expect("version_fallback downgrades Auto to Http1");
+        assert!(auto_fallback_plan.version_fallback);
+        assert_eq!(auto_fallback_plan.effective_protocol, ProtocolHint::Http1);
     }
 }
 

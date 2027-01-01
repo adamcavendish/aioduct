@@ -174,14 +174,6 @@ impl Capability {
         }
     }
 
-    // The native HTTP/3 driver requires RuntimePoll. Compio is LocalMode.
-    fn supports(self, runtime: Runtime) -> bool {
-        !matches!(
-            (self, runtime),
-            (Self::Http3 | Self::DnsHttp3, Runtime::Compio)
-        )
-    }
-
     fn is_enabled(self, features: &BTreeSet<String>) -> bool {
         self.required_features()
             .iter()
@@ -690,13 +682,6 @@ fn verify_matrix(
                         ));
                         continue;
                     }
-                    if !path.capability.supports(path.runtime) {
-                        violations.push(format!(
-                            "{logical_suite_key}: contract test `{scoped_test_name}` targets an unsupported runtime for `{}`",
-                            path.capability
-                        ));
-                        continue;
-                    }
                     index.insert(&logical_suite_key, path);
                 }
                 Err(error) => {
@@ -714,9 +699,6 @@ fn verify_matrix(
                 .collect();
             let group_label = format_group_label(suite, scope, *capability);
             for runtime in &enabled_runtimes {
-                if !capability.supports(*runtime) {
-                    continue;
-                }
                 let present = by_runtime.get(runtime);
                 let missing: Vec<&str> = union
                     .iter()
@@ -756,9 +738,6 @@ fn verify_matrix(
         }
         let feature_label = capability.required_features().join("+");
         for runtime in &enabled_runtimes {
-            if !capability.supports(*runtime) {
-                continue;
-            }
             if index.count_capability(*runtime, capability) == 0 {
                 violations.push(format!(
                     "no runnable `contract::{runtime}::{capability}::*` tests discovered while `{feature_label}` is enabled"
@@ -823,7 +802,6 @@ fn verify_matrix(
                 ));
             }
             if Capability::DnsHttp3.is_enabled(&config.features)
-                && Capability::DnsHttp3.supports(*runtime)
                 && has_dns_suite
                 && index.count_for(&dns_suite_key, *runtime, Capability::DnsHttp3) == 0
             {
@@ -914,9 +892,6 @@ fn verify_against_baseline(
     for key @ (suite, scope, capability) in all_keys {
         let group_label = format_group_label(suite, scope, *capability);
         for runtime in &target_runtimes {
-            if !capability.supports(*runtime) {
-                continue;
-            }
             compared_groups += 1;
             let expected = baseline
                 .groups
@@ -1113,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn http3_requires_each_enabled_poll_runtime_and_rejects_compio() {
+    fn http3_requires_each_enabled_runtime() {
         let mut config = all_runtimes_config();
         config.features.insert("http3".to_owned());
         let mut list = valid_full_list();
@@ -1126,7 +1101,7 @@ mod tests {
         };
 
         let empty = verify_matrix(&list, &config).unwrap_err();
-        assert_eq!(empty.len(), 2, "{empty:?}");
+        assert_eq!(empty.len(), 3, "{empty:?}");
         assert!(
             empty
                 .iter()
@@ -1137,7 +1112,11 @@ mod tests {
                 .iter()
                 .any(|msg| msg.contains("contract::smol::http3::*"))
         );
-        assert!(!empty.iter().any(|msg| msg.contains("compio")));
+        assert!(
+            empty
+                .iter()
+                .any(|msg| msg.contains("contract::compio::http3::*"))
+        );
 
         add(&mut list, "tokio");
         let missing = verify_matrix(&list, &config).unwrap_err();
@@ -1150,40 +1129,51 @@ mod tests {
         assert!(
             missing
                 .iter()
+                .any(|msg| msg.contains("runtime `compio` is missing scenarios")),
+            "{missing:?}"
+        );
+        assert!(
+            missing
+                .iter()
                 .any(|msg| msg.contains("contract::smol::http3::*")),
+            "{missing:?}"
+        );
+        assert!(
+            missing
+                .iter()
+                .any(|msg| msg.contains("contract::compio::http3::*")),
             "{missing:?}"
         );
 
         add(&mut list, "smol");
-        verify_matrix(&list, &config).unwrap();
+        let missing_compio = verify_matrix(&list, &config).unwrap_err();
+        assert!(
+            missing_compio
+                .iter()
+                .any(|msg| msg.contains("runtime `compio` is missing scenarios")),
+            "{missing_compio:?}"
+        );
+
         add(&mut list, "compio");
-        let unsupported = verify_matrix(&list, &config).unwrap_err();
-        assert_eq!(unsupported.len(), 1, "{unsupported:?}");
-        assert!(unsupported[0].contains("contract::compio::http3::rejection"));
+        verify_matrix(&list, &config).unwrap();
     }
 
     #[test]
-    fn dns_http3_requires_each_enabled_poll_runtime_and_rejects_compio() {
+    fn dns_http3_requires_each_enabled_runtime() {
         let mut config = all_runtimes_config();
         config.features.insert("dns".to_owned());
         config.features.insert("http3".to_owned());
         let mut list = valid_full_list();
-        list.rust_suites
-            .get_mut("aioduct::transport")
-            .unwrap()
-            .testcases
-            .insert(
-                "contract::tokio::http3::rejection".to_owned(),
-                testcase(false),
-            );
-        list.rust_suites
-            .get_mut("aioduct::transport")
-            .unwrap()
-            .testcases
-            .insert(
-                "contract::smol::http3::rejection".to_owned(),
-                testcase(false),
-            );
+        for runtime in ["tokio", "smol", "compio"] {
+            list.rust_suites
+                .get_mut("aioduct::transport")
+                .unwrap()
+                .testcases
+                .insert(
+                    format!("contract::{runtime}::http3::rejection"),
+                    testcase(false),
+                );
+        }
         list.rust_suites.insert(
             "aioduct::dns".to_owned(),
             suite(&[
@@ -1218,7 +1208,12 @@ mod tests {
                 .any(|msg| msg.contains("contract::smol::dns_http3::*")),
             "{empty:?}"
         );
-        assert!(!empty.iter().any(|msg| msg.contains("compio")));
+        assert!(
+            empty
+                .iter()
+                .any(|msg| msg.contains("contract::compio::dns_http3::*")),
+            "{empty:?}"
+        );
 
         let dns_suite = list.rust_suites.get_mut("aioduct::dns").unwrap();
         dns_suite.testcases.insert(
@@ -1232,6 +1227,12 @@ mod tests {
                 .any(|msg| msg.contains("runtime `smol` is missing scenarios")),
             "{missing:?}"
         );
+        assert!(
+            missing
+                .iter()
+                .any(|msg| msg.contains("runtime `compio` is missing scenarios")),
+            "{missing:?}"
+        );
 
         list.rust_suites
             .get_mut("aioduct::dns")
@@ -1241,7 +1242,13 @@ mod tests {
                 "https_service_binding_h3::contract::smol::dns_http3::first_hop".to_owned(),
                 testcase(false),
             );
-        verify_matrix(&list, &config).unwrap();
+        let missing_compio = verify_matrix(&list, &config).unwrap_err();
+        assert!(
+            missing_compio
+                .iter()
+                .any(|msg| msg.contains("runtime `compio` is missing scenarios")),
+            "{missing_compio:?}"
+        );
 
         list.rust_suites
             .get_mut("aioduct::dns")
@@ -1251,9 +1258,7 @@ mod tests {
                 "https_service_binding_h3::contract::compio::dns_http3::first_hop".to_owned(),
                 testcase(false),
             );
-        let unsupported = verify_matrix(&list, &config).unwrap_err();
-        assert_eq!(unsupported.len(), 1, "{unsupported:?}");
-        assert!(unsupported[0].contains("contract::compio::dns_http3::first_hop"));
+        verify_matrix(&list, &config).unwrap();
     }
 
     #[test]
@@ -1279,16 +1284,13 @@ mod tests {
             }
 
             let empty_violations = verify_matrix(&valid_full_list(), &config).unwrap_err();
-            let expected_runtimes: Vec<Runtime> = Runtime::ALL
-                .into_iter()
-                .filter(|rt| capability.supports(*rt))
-                .collect();
+            let expected_runtimes = Runtime::ALL;
             assert_eq!(
                 empty_violations.len(),
                 expected_runtimes.len(),
                 "capability `{capability}` produced unexpected violations: {empty_violations:?}"
             );
-            for runtime in &expected_runtimes {
+            for runtime in expected_runtimes {
                 assert!(
                     empty_violations
                         .iter()
@@ -1299,7 +1301,7 @@ mod tests {
 
             let mut populated = valid_full_list();
             let transport = populated.rust_suites.get_mut("aioduct::transport").unwrap();
-            for runtime in &expected_runtimes {
+            for runtime in expected_runtimes {
                 transport.testcases.insert(
                     format!("contract::{runtime}::{capability}::smoke"),
                     testcase(false),

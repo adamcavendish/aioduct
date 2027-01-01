@@ -84,7 +84,6 @@ pub(crate) use request::send_on_h3;
 #[allow(unused_imports)] // Consumed by compio HTTP/3 transport tests.
 pub(crate) use request::send_on_h3_local;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-#[allow(unused_imports)] // `send_request*_local` consumed by LocalMode dispatch & tests.
 pub(crate) use request::{
     H3ReplayEvidence, H3SendOutcome, connection_is_unusable, is_endpoint_failure, replay_evidence,
     send_request, send_request_local, send_request_pooled, send_request_pooled_local,
@@ -104,8 +103,6 @@ use transport_impl::prepare_h3_with_group;
 ))]
 pub(crate) use transport_impl::quic_client_config;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-#[allow(unused_imports)]
-// `Local*` and `connect_h3_addrs_local` consumed by LocalMode dispatch & tests.
 pub(crate) use transport_impl::{
     DialTarget, Endpoints, ExclusiveConfig, H3Acquisition, H3Connection, H3SendRequest,
     LocalEndpoints, LocalExclusiveConfig, connect_h3_addrs, connect_h3_addrs_local,
@@ -460,14 +457,12 @@ mod transport_impl {
     }
 
     #[derive(Clone)]
-    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
     pub enum LocalEndpoints {
         Shared(Rc<LocalSharedEndpoints>),
         Exclusive(LocalExclusiveConfig),
     }
 
     #[derive(Clone)]
-    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
     pub struct LocalExclusiveConfig {
         pub(super) runtime: Rc<dyn crate::quic::LocalQuicRuntime>,
         pub(super) client: quinn_proto::ClientConfig,
@@ -595,7 +590,6 @@ mod transport_impl {
         }
     }
 
-    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
     impl LocalEndpoints {
         fn max_field_section_size(&self) -> u64 {
             match self {
@@ -917,7 +911,6 @@ mod transport_impl {
 
     /// Thread-local (`LocalMode`) counterpart to [`connect_h3_addrs`] for
     /// completion-based runtimes such as `CompioRuntime`.
-    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
     pub(crate) async fn connect_h3_addrs_local<'a, R: RuntimeLocal>(
         endpoints: &'a LocalEndpoints,
         dials: &'a mut DialCandidates<PooledConnection<BoxBodyLocal>>,
@@ -951,7 +944,6 @@ mod transport_impl {
         .await
     }
 
-    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
     async fn connect_h3_addrs_local_erased<'a, 'cb, R: RuntimeLocal>(
         endpoints: &'a LocalEndpoints,
         dials: &'a mut DialCandidates<PooledConnection<BoxBodyLocal>>,

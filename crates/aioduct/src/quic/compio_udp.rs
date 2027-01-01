@@ -293,7 +293,6 @@ impl CompioUdpState {
 /// for every in-flight completion operation (and every `SharedFd` clone held by
 /// drivers) to finish/cancel before closing the OS socket descriptor.
 #[derive(Debug)]
-#[allow(dead_code)] // Consumed by exclusive endpoint disposal and compio QUIC tests.
 pub(crate) struct CompioUdpCloseHandle {
     socket: compio_net::UdpSocket,
 }
@@ -301,7 +300,6 @@ pub(crate) struct CompioUdpCloseHandle {
 impl CompioUdpCloseHandle {
     /// Wait for all remaining socket references and in-flight kernel
     /// completions to drain, then close the underlying OS UDP socket.
-    #[allow(dead_code)]
     pub(crate) async fn close(self) -> io::Result<()> {
         self.socket.close().await
     }
@@ -354,7 +352,6 @@ impl CompioUdpSocket {
 
     /// Create a clone of the underlying `compio_net::UdpSocket` for
     /// deterministic asynchronous closure after drivers and handles drain.
-    #[allow(dead_code)] // Consumed by exclusive endpoint disposal and compio QUIC tests.
     pub(crate) fn close_handle(&self) -> CompioUdpCloseHandle {
         CompioUdpCloseHandle {
             socket: self.io.clone(),

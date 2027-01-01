@@ -370,7 +370,16 @@ where
 {
     /// Execute the forwarded request.
     pub async fn send(self) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
-        let prepared = self.prepare_request(ForwardH3Policy::Disabled, |body| Box::pin(body))?;
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let h3_policy = if self.client.inner.core.h3_enabled {
+            ForwardH3Policy::Enabled
+        } else {
+            ForwardH3Policy::Disabled
+        };
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        let h3_policy = ForwardH3Policy::Disabled;
+
+        let prepared = self.prepare_request(h3_policy, |body| Box::pin(body))?;
         send_prepared(prepared).await
     }
 }

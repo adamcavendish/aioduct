@@ -396,7 +396,7 @@ impl FinalizedRequestState {
 
     /// Transfer responsibility for a reserved 421 retry token to the sending
     /// future while it signs, acquires a connection and waits for stream credit.
-    pub(super) fn take_send_replay(
+    pub(super) fn take_replay(
         &mut self,
     ) -> (
         Option<FinalizedRequestSnapshot>,

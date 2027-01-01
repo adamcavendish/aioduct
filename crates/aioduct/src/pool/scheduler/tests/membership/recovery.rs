@@ -12,7 +12,7 @@ use crate::pool::scheduler::{Assignment, Balance, Candidates};
 #[cfg(all(
     feature = "http3",
     feature = "rustls",
-    any(feature = "tokio", feature = "smol")
+    any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
 mod quic;
 

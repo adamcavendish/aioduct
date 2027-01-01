@@ -6,10 +6,9 @@ mod connection_deadline;
 mod connection_lifecycle;
 mod direct;
 mod discovery;
+mod dispatch;
 mod dispatch_common;
-mod dispatch_local;
 mod dispatch_machine;
-mod dispatch_send;
 mod execute_driver;
 mod execute_machine;
 mod h2_peer_settings;
@@ -467,6 +466,24 @@ impl<R, C: Default, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObse
     {
         Self::with_native_roots_connector(C::default())
     }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Create a client configured for HTTP/3 with rustls.
+    pub fn with_http3() -> Result<Self, AioductError>
+    where
+        M: EngineMode<R, C, crate::observer::NoopObserver>,
+    {
+        Self::with_http3_connector(C::default())
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Create a client that upgrades to HTTP/3 via Alt-Svc discovery.
+    pub fn with_alt_svc_h3() -> Result<Self, AioductError>
+    where
+        M: EngineMode<R, C, crate::observer::NoopObserver>,
+    {
+        Self::with_alt_svc_h3_connector(C::default())
+    }
 }
 
 impl<R, C, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObserver, M> {
@@ -512,6 +529,26 @@ impl<R, C, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObserver, M> 
             .tls(crate::tls::RustlsConnector::with_native_roots())
             .build()
             .expect("native-roots build")
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Create a client configured for HTTP/3 with rustls and a specific connector.
+    pub fn with_http3_connector(connector: C) -> Result<Self, AioductError>
+    where
+        M: EngineMode<R, C, crate::observer::NoopObserver>,
+    {
+        Self::builder_with_connector(connector).http3(true).build()
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Create a client that upgrades to HTTP/3 via Alt-Svc discovery with a specific connector.
+    pub fn with_alt_svc_h3_connector(connector: C) -> Result<Self, AioductError>
+    where
+        M: EngineMode<R, C, crate::observer::NoopObserver>,
+    {
+        Self::builder_with_connector(connector)
+            .alt_svc_h3(true)
+            .build()
     }
 }
 
@@ -676,51 +713,56 @@ impl<R, C, O: crate::observer::Observer, M: ExecutionMode> HttpEngine<R, C, O, M
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-impl<R: crate::runtime::RuntimePoll, C: crate::runtime::ConnectorSend + Default>
-    HttpEngine<R, C, crate::observer::NoopObserver, SendMode>
-{
-    /// Create a client configured for HTTP/3 with rustls.
-    pub fn with_http3() -> Result<Self, AioductError> {
-        Self::with_http3_connector(C::default())
+pub(crate) fn is_uri_proxied_for(
+    proxy: Option<&ProxySettings>,
+    proxy_chain: Option<&ProxyChain>,
+    uri: &http::Uri,
+) -> bool {
+    if proxy_chain.is_some() {
+        return true;
     }
-
-    /// Create a client that upgrades to HTTP/3 via Alt-Svc discovery.
-    pub fn with_alt_svc_h3() -> Result<Self, AioductError> {
-        Self::with_alt_svc_h3_connector(C::default())
-    }
+    let Some(settings) = proxy else {
+        return false;
+    };
+    // Fail closed: if proxy policy validation fails, treat as proxied so
+    // direct QUIC never bypasses a broken proxy configuration.
+    settings.selects_proxy_for(uri).unwrap_or(true)
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-impl<R: crate::runtime::RuntimePoll, C: crate::runtime::ConnectorSend>
-    HttpEngine<R, C, crate::observer::NoopObserver, SendMode>
-{
-    /// Create a client configured for HTTP/3 with rustls and a specific connector.
-    pub fn with_http3_connector(connector: C) -> Result<Self, AioductError> {
-        Self::builder_with_connector(connector).http3(true).build()
+pub(crate) fn alt_svc_target_is_direct_for(
+    proxy: Option<&ProxySettings>,
+    proxy_chain: Option<&ProxyChain>,
+    original_uri: &http::Uri,
+    origin_host: &str,
+    alt_host: Option<&str>,
+    alt_port: u16,
+) -> bool {
+    if proxy_chain.is_none() && proxy.is_none() {
+        return true;
     }
-
-    /// Create a client that upgrades to HTTP/3 via Alt-Svc discovery with a specific connector.
-    pub fn with_alt_svc_h3_connector(connector: C) -> Result<Self, AioductError> {
-        Self::builder_with_connector(connector)
-            .alt_svc_h3(true)
-            .build()
-    }
+    let host = alt_host.unwrap_or(origin_host);
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{alt_port}")
+    } else {
+        format!("{host}:{alt_port}")
+    };
+    let path_and_query = original_uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let Ok(alt_uri) = http::Uri::builder()
+        .scheme("https")
+        .authority(authority.as_str())
+        .path_and_query(path_and_query)
+        .build()
+    else {
+        return false;
+    };
+    !is_uri_proxied_for(proxy, proxy_chain, &alt_uri)
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B> HttpEngineCore<B> {
-    pub(crate) fn is_uri_proxied(&self, uri: &http::Uri) -> bool {
-        if self.proxy_chain.is_some() {
-            return true;
-        }
-        let Some(settings) = self.proxy.as_ref() else {
-            return false;
-        };
-        // Fail closed: if proxy policy validation fails, treat as proxied so
-        // direct QUIC never bypasses a broken proxy configuration.
-        settings.selects_proxy_for(uri).unwrap_or(true)
-    }
-
     pub(crate) fn alt_svc_target_is_direct(
         &self,
         original_uri: &http::Uri,
@@ -728,27 +770,14 @@ impl<B> HttpEngineCore<B> {
         alt_host: Option<&str>,
         alt_port: u16,
     ) -> bool {
-        if self.proxy_chain.is_none() && self.proxy.is_none() {
-            return true;
-        }
-        let host = alt_host.unwrap_or(origin_host);
-        let authority = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{alt_port}")
-        } else {
-            format!("{host}:{alt_port}")
-        };
-        let path_and_query = original_uri
-            .path_and_query()
-            .map_or("/", http::uri::PathAndQuery::as_str);
-        let Ok(alt_uri) = http::Uri::builder()
-            .scheme("https")
-            .authority(authority.as_str())
-            .path_and_query(path_and_query)
-            .build()
-        else {
-            return false;
-        };
-        !self.is_uri_proxied(&alt_uri)
+        alt_svc_target_is_direct_for(
+            self.proxy.as_ref(),
+            self.proxy_chain.as_ref(),
+            original_uri,
+            origin_host,
+            alt_host,
+            alt_port,
+        )
     }
 }
 
@@ -780,15 +809,13 @@ impl<R, C, O: crate::observer::Observer> HttpEngine<R, C, O, LocalMode> {
     }
 }
 
-/// Internal type aliases preserving concise signatures across internal Send/Local modules.
+/// Internal type aliases preserving concise signatures across internal Send/Local tests.
 #[cfg(test)]
 pub(crate) type HttpEngineSend<R, C, O = crate::observer::NoopObserver> =
     HttpEngine<R, C, O, SendMode>;
 #[cfg(all(test, feature = "compio"))]
 pub(crate) type HttpEngineLocal<R, C, O = crate::observer::NoopObserver> =
     HttpEngine<R, C, O, LocalMode>;
-pub(in crate::client) type HttpEngineInnerSend<R, C> = HttpEngineInner<R, C, SendMode>;
-pub(in crate::client) type HttpEngineInnerLocal<R, C> = HttpEngineInner<R, C, LocalMode>;
 
 // ── Shared free functions ────────────────────────────────────────────────────
 

@@ -1,4 +1,6 @@
 mod forward_local;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+mod h3_local;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

@@ -165,7 +165,6 @@ pub(crate) fn connect_endpoint(
 /// Initiate an outbound thread-local QUIC connection on `endpoint`, translating
 /// connect errors (or any already-recorded endpoint driver failure) into
 /// `AioductError`.
-#[allow(dead_code)] // Consumed by LocalMode HTTP/3 endpoints and compio transport tests.
 pub(crate) fn connect_local_endpoint(
     endpoint: &LocalQuicEndpoint,
     addr: SocketAddr,
@@ -437,7 +436,6 @@ enum LocalSharedSlot {
 /// address-family availability fail fast during client construction, while
 /// deferring `compio_net::UdpSocket::from_std` and `spawn_local` until the
 /// first QUIC dial inside an active thread-local runtime.
-#[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
 pub struct LocalSharedEndpoints {
     pub(super) has_ipv4: bool,
     pub(super) has_ipv6: bool,
@@ -449,7 +447,6 @@ pub struct LocalSharedEndpoints {
     pub(super) sni_enabled: bool,
 }
 
-#[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
 impl LocalSharedEndpoints {
     pub(super) fn bind_with_factory(
         runtime: Rc<dyn LocalQuicRuntime>,
@@ -499,7 +496,7 @@ impl LocalSharedEndpoints {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compio"))]
     pub(crate) fn is_attached(&self, ipv4: bool) -> bool {
         let slot = if ipv4 { &self.ipv4 } else { &self.ipv6 };
         matches!(&*slot.borrow(), LocalSharedSlot::Attached(_))
@@ -601,7 +598,6 @@ impl LocalSharedEndpoints {
 }
 
 impl super::LocalExclusiveConfig {
-    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
     pub(super) async fn connect<R: RuntimeLocal>(
         &self,
         ticket: DialTicket,
@@ -664,13 +660,11 @@ enum LocalExclusiveBackend {
     Poll(Arc<dyn H3UdpSocket>),
 }
 
-#[allow(dead_code)] // Consumed by LocalMode exclusive HTTP/3 endpoints and tests.
 pub(super) struct LocalExclusiveEndpoint {
     pub(super) endpoint: LocalQuicEndpoint,
     backend: LocalExclusiveBackend,
 }
 
-#[allow(dead_code)] // Consumed by LocalMode exclusive HTTP/3 endpoints and tests.
 impl LocalExclusiveEndpoint {
     #[cfg(all(test, feature = "compio"))]
     pub(super) fn bind(

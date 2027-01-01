@@ -1355,6 +1355,7 @@ impl<B: 'static> ConnectionPool<B> {
     ///
     /// Uses LIFO ordering (most recently returned first) and checks readiness
     /// on each candidate, trying all pooled connections before giving up.
+    #[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
     pub(crate) fn checkout(&self, key: &PoolKey) -> Option<PooledConnection<B>> {
         self.checkout_matching(key, |_| true)
     }

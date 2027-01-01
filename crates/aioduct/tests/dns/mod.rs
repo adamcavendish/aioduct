@@ -15,7 +15,7 @@ mod encrypted;
 ))]
 mod https_service_binding;
 #[cfg(all(
-    any(feature = "tokio", feature = "smol"),
+    any(feature = "tokio", feature = "smol", feature = "compio"),
     feature = "dns",
     feature = "http3",
     feature = "rustls"

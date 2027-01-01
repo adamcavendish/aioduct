@@ -262,12 +262,10 @@ impl<R: RuntimePoll> QuicRuntime for RuntimePollQuic<R> {
 
 /// Zero-sized [`LocalQuicRuntime`] implementation delegating to any [`RuntimeLocal`].
 #[cfg(all(feature = "http3", feature = "rustls"))]
-#[allow(dead_code)] // Consumed by thread-local HTTP/3 endpoints and compio QUIC unit tests.
 pub(crate) struct RuntimeLocalQuic<R: RuntimeLocal>(PhantomData<fn() -> R>);
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl<R: RuntimeLocal> RuntimeLocalQuic<R> {
-    #[allow(dead_code)]
     pub(crate) const fn new() -> Self {
         Self(PhantomData)
     }

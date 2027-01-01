@@ -30,12 +30,12 @@ use crate::observer::{
     AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, PhaseSkipReason,
     PoolLookupResult,
 };
-#[cfg(feature = "rustls")]
-use crate::pool::RejectedAlias;
 use crate::pool::{
     ActiveReservation, DialCandidates, HttpConnection, PoolKey, PooledConnection, ProtocolHint,
     RetryPeers,
 };
+#[cfg(feature = "rustls")]
+use crate::pool::{AliasRoute, RejectedAlias, TcpAdmission};
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::{FirstByte, TimeoutBodyMode, UploadProgress};
@@ -66,7 +66,6 @@ use super::{
 pub(super) use service_binding::{
     PooledServiceBindingContext, PooledServiceBindingOutcome, ServiceBindingDispatchState,
     ServiceBindingReacquire, SingleTcpCandidateContext, SingleTcpCandidateOutcome,
-    TcpServiceBindingDispatchContext, TcpServiceBindingOutcome,
 };
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) use service_binding::{
@@ -130,11 +129,60 @@ pub(super) fn restore_alt_used<B>(request: &mut Request<B>, saved: Option<SavedA
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) fn observe_h3_alt_svc_response<B>(
-    core: &HttpEngineCore<crate::body::BoxBodySend>,
+#[derive(Clone, Copy)]
+pub(super) struct AltSvcRouteGuard<'a> {
+    alt_svc_cache: &'a crate::alt_svc::AltSvcCache,
+    proxy: Option<&'a crate::proxy::ProxySettings>,
+    proxy_chain: Option<&'a crate::proxy::ProxyChain>,
+    original_uri: &'a Uri,
+    origin_host: &'a str,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<'a> AltSvcRouteGuard<'a> {
+    pub(super) fn new<B>(
+        core: &'a HttpEngineCore<B>,
+        original_uri: &'a Uri,
+        origin_host: &'a str,
+    ) -> Self {
+        Self {
+            alt_svc_cache: &core.alt_svc_cache,
+            proxy: core.proxy.as_ref(),
+            proxy_chain: core.proxy_chain.as_ref(),
+            original_uri,
+            origin_host,
+        }
+    }
+
+    pub(super) fn still_selects(&self, key: &PoolKey, used_alt_svc: bool) -> bool {
+        if self.proxy.is_some() || self.proxy_chain.is_some() {
+            self.alt_svc_cache
+                .still_selects_if(key, used_alt_svc, |host, port| {
+                    super::alt_svc_target_is_direct_for(
+                        self.proxy,
+                        self.proxy_chain,
+                        self.original_uri,
+                        self.origin_host,
+                        host,
+                        port,
+                    )
+                })
+        } else {
+            self.alt_svc_cache.still_selects(key, used_alt_svc)
+        }
+    }
+
+    pub(super) fn still_advertises_origin_h3(&self, origin: &crate::pool::PoolOrigin) -> bool {
+        self.alt_svc_cache.still_advertises_origin_h3(origin)
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) fn observe_h3_alt_svc_response<B, RB>(
+    core: &HttpEngineCore<B>,
     key: &PoolKey,
     used_alt_svc: bool,
-    resp: &mut Response<B>,
+    resp: &mut Response<RB>,
 ) {
     core.alt_svc_cache
         .observe_h3_response(key, used_alt_svc, resp.status());
@@ -143,15 +191,93 @@ pub(super) fn observe_h3_alt_svc_response<B>(
     }
 }
 
-/// Mode-specific transport hooks shared across pooled and fresh dispatch paths.
+#[inline]
+fn guard_h3_opening_for_conn<B>(
+    conn: &PooledConnection<B>,
+    recovery: DispatchDeadline,
+    request: &mut Request<B>,
+) {
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    if conn.is_h3() {
+        recovery.guard_h3_opening(request);
+    }
+    #[cfg(not(all(feature = "http3", feature = "rustls")))]
+    let _ = (conn, recovery, request);
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+type SavedAltUsedSlot = Option<SavedAltUsed>;
+#[cfg(not(all(feature = "http3", feature = "rustls")))]
+struct SavedAltUsedSlot;
+
+#[inline]
+fn apply_alt_used_for_conn<B>(
+    conn: &PooledConnection<B>,
+    key: &PoolKey,
+    h3_advertised: bool,
+    request: &mut Request<B>,
+) -> SavedAltUsedSlot {
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    {
+        if conn.is_h3() {
+            apply_alt_used(request, key, h3_advertised)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(all(feature = "http3", feature = "rustls")))]
+    {
+        let _ = (conn, key, h3_advertised, request);
+        SavedAltUsedSlot
+    }
+}
+
+#[inline]
+fn restore_alt_used_for_conn<B>(request: &mut Request<B>, saved: SavedAltUsedSlot) {
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    restore_alt_used(request, saved);
+    #[cfg(not(all(feature = "http3", feature = "rustls")))]
+    let _ = (request, saved);
+}
+
+#[inline]
+fn observe_h3_response_for_conn<B, RB>(
+    core: &HttpEngineCore<B>,
+    conn: &PooledConnection<B>,
+    key: &PoolKey,
+    h3_advertised: bool,
+    resp: &mut Response<RB>,
+) {
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    if conn.is_h3() {
+        observe_h3_alt_svc_response(core, key, h3_advertised, resp);
+    }
+    #[cfg(not(all(feature = "http3", feature = "rustls")))]
+    let _ = (core, conn, key, h3_advertised, resp);
+}
+
+#[inline]
+fn should_measure_tcp_for_conn<B>(core: &HttpEngineCore<B>, conn: &PooledConnection<B>) -> bool {
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    {
+        core.h3_enabled && !conn.is_h3()
+    }
+    #[cfg(not(all(feature = "http3", feature = "rustls")))]
+    {
+        let _ = (core, conn);
+        false
+    }
+}
+
+/// Mode-specific transport hooks shared across pooled, fresh, and HTTP/3
+/// dispatch paths.
 ///
-/// Async hooks take only a single lifetime (`&mut PooledConnection`) so that
-/// type-erased `Send` futures avoid nested RPITIT lifetime bounds.
+/// Async hooks avoid unnecessary nested RPITIT lifetime bounds so `SendMode`
+/// futures remain auto-`Send` while `LocalMode` stays `!Send`-compatible.
 pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
     FinishResponseMode<R> + TimeoutBodyMode + ObserveRequestBodyMode
 {
     type SendGuard;
-    type SavedAltUsed;
 
     fn record_pooled_checkout(
         core: &HttpEngineCore<Self::BoxBody>,
@@ -164,55 +290,75 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
 
     fn finish_send_ok(guard: &mut Self::SendGuard);
 
-    fn guard_h3_opening(
-        conn: &PooledConnection<Self::BoxBody>,
-        recovery: DispatchDeadline,
-        request: &mut Request<Self::BoxBody>,
-    );
-
-    fn apply_alt_used(
-        conn: &PooledConnection<Self::BoxBody>,
-        key: &PoolKey,
-        h3_advertised: bool,
-        request: &mut Request<Self::BoxBody>,
-    ) -> Self::SavedAltUsed;
-
-    fn restore_alt_used(request: &mut Request<Self::BoxBody>, saved: Self::SavedAltUsed);
-
-    fn observe_h3_response(
-        core: &HttpEngineCore<Self::BoxBody>,
-        conn: &PooledConnection<Self::BoxBody>,
-        key: &PoolKey,
-        h3_advertised: bool,
-        resp: &mut Response<ResponseBody<Self>>,
-    );
-
-    fn should_measure_tcp(
-        core: &HttpEngineCore<Self::BoxBody>,
-        conn: &PooledConnection<Self::BoxBody>,
-    ) -> bool;
-
     #[cfg(feature = "rustls")]
     fn checkout_verified_alias(
         core: &HttpEngineCore<Self::BoxBody>,
         key: &PoolKey,
         addrs: &[SocketAddr],
+        alternate: bool,
         excluded: Option<&RejectedAlias>,
         tls: &RustlsConnector,
     ) -> Option<PooledConnection<Self::BoxBody>>;
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    fn checkout_h3(
+    #[cfg(feature = "rustls")]
+    type AcquireAliasFuture<'a>: Future<Output = Result<Option<TcpAdmission<Self::BoxBody>>, AioductError>>
+        + 'a
+    where
+        Self: 'a;
+
+    #[cfg(feature = "rustls")]
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_alias<'a>(
+        core: &'a HttpEngineCore<Self::BoxBody>,
+        original_uri: &'a Uri,
+        authority_host: &'a str,
+        authority_port: u16,
+        route: AliasRoute<'a>,
+        bounded: bool,
+        deadline: &'a mut ConnectionDeadline,
+        attempt_observer: Option<&'a AttemptObserver>,
+        resolved: &'a mut Option<Result<Vec<SocketAddr>, AioductError>>,
+    ) -> Self::AcquireAliasFuture<'a>;
+
+    fn publish_multiplex(
         core: &HttpEngineCore<Self::BoxBody>,
         key: &PoolKey,
-    ) -> Option<PooledConnection<Self::BoxBody>>;
+        pooled: PooledConnection<Self::BoxBody>,
+        active: &mut ActiveReservation<Self::BoxBody>,
+        can_use_pooled_connection: bool,
+    ) -> PooledConnection<Self::BoxBody>;
 
+    #[cfg(test)]
     fn share_and_spawn_multiplex(
         core: &HttpEngineCore<Self::BoxBody>,
         key: &PoolKey,
         pooled: PooledConnection<Self::BoxBody>,
         can_use_pooled_connection: bool,
     ) -> PooledConnection<Self::BoxBody>;
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn is_shared_h3_endpoint(endpoint: &Self::H3Endpoints) -> bool;
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    type ConnectH3Future<'a>: Future<
+            Output = Result<
+                Option<crate::h3_transport::H3Acquisition<Self::BoxBody>>,
+                AioductError,
+            >,
+        > + 'a
+    where
+        Self: 'a;
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn connect_h3_addrs<'a>(
+        endpoints: &'a Self::H3Endpoints,
+        dials: &'a mut DialCandidates<PooledConnection<Self::BoxBody>>,
+        active: &'a mut ActiveReservation<Self::BoxBody>,
+        target: crate::h3_transport::DialTarget<'a, impl Fn() -> bool + Send + Sync + 'a>,
+        retain_peer_chain: bool,
+        observation: Option<crate::observer::ConnectionObservationOwner>,
+        on_quic_complete: impl FnOnce() + Send + 'a,
+    ) -> Self::ConnectH3Future<'a>;
 
     fn send_prepared(
         conn: &mut PooledConnection<Self::BoxBody>,
@@ -231,12 +377,119 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
     ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendOutcome<Self::BoxBody>>>;
 }
 
+/// Mode-specific Unix domain socket connection hook (`SendMode` only).
+pub(super) trait DispatchUnixMode<R: RuntimeCompletion, C>: ExecutionMode {
+    #[cfg(unix)]
+    type ConnectUnixFuture<'a>: Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>
+        + 'a
+    where
+        Self: 'a,
+        R: 'a,
+        C: 'a;
+
+    #[cfg(unix)]
+    fn connect_unix_socket<'a>(
+        engine: &'a HttpEngineInner<R, C, Self>,
+        unix_path: &'a std::path::Path,
+        effective_protocol: ProtocolHint,
+        dials: DialCandidates<PooledConnection<Self::BoxBody>>,
+        observation: Option<crate::observer::ConnectionObservationOwner>,
+    ) -> Self::ConnectUnixFuture<'a>;
+}
+
+impl<R: RuntimePoll, C: crate::runtime::ConnectorSend> DispatchUnixMode<R, C> for SendMode {
+    #[cfg(unix)]
+    type ConnectUnixFuture<'a>
+        = std::pin::Pin<
+        Box<dyn Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> + Send + 'a>,
+    >
+    where
+        Self: 'a,
+        R: 'a,
+        C: 'a;
+
+    #[cfg(unix)]
+    fn connect_unix_socket<'a>(
+        engine: &'a HttpEngineInner<R, C, Self>,
+        unix_path: &'a std::path::Path,
+        effective_protocol: ProtocolHint,
+        dials: DialCandidates<PooledConnection<Self::BoxBody>>,
+        observation: Option<crate::observer::ConnectionObservationOwner>,
+    ) -> Self::ConnectUnixFuture<'a> {
+        let unix_path = unix_path.to_path_buf();
+        Box::pin(async move {
+            let (candidate, ticket, observe) = dials.start::<R>().await?;
+            R::spawn_send(observe.run());
+            #[cfg(any(feature = "tokio", feature = "smol"))]
+            {
+                use crate::runtime::transport::{UnixTransport, connect_unix};
+                let force_h2c =
+                    matches!(effective_protocol, ProtocolHint::Http2 | ProtocolHint::H2c);
+                let io = connect_unix::<R>(ticket, unix_path).await?;
+                let mut conn = match io {
+                    #[cfg(feature = "tokio")]
+                    UnixTransport::Tokio(stream) => {
+                        engine
+                            .connect_plaintext_with_hint_observed(
+                                stream,
+                                force_h2c,
+                                observation.clone(),
+                                candidate.group(),
+                            )
+                            .await?
+                    }
+                    #[cfg(feature = "smol")]
+                    UnixTransport::Smol(stream) => {
+                        engine
+                            .connect_plaintext_with_hint_observed(
+                                stream,
+                                force_h2c,
+                                observation.clone(),
+                                candidate.group(),
+                            )
+                            .await?
+                    }
+                };
+                candidate.attach(&mut conn);
+                Ok(conn)
+            }
+            #[cfg(not(any(feature = "tokio", feature = "smol")))]
+            {
+                let _ = (engine, unix_path, effective_protocol, observation);
+                drop((candidate, ticket));
+                Err(AioductError::Unsupported(
+                    "Unix socket support requires Tokio or smol".into(),
+                ))
+            }
+        })
+    }
+}
+
+impl<R: RuntimeLocal, C> DispatchUnixMode<R, C> for LocalMode {
+    #[cfg(unix)]
+    type ConnectUnixFuture<'a>
+        = std::future::Ready<Result<PooledConnection<Self::BoxBody>, AioductError>>
+    where
+        Self: 'a,
+        R: 'a,
+        C: 'a;
+
+    #[cfg(unix)]
+    fn connect_unix_socket<'a>(
+        _engine: &'a HttpEngineInner<R, C, Self>,
+        _unix_path: &'a std::path::Path,
+        _effective_protocol: ProtocolHint,
+        _dials: DialCandidates<PooledConnection<Self::BoxBody>>,
+        _observation: Option<crate::observer::ConnectionObservationOwner>,
+    ) -> Self::ConnectUnixFuture<'a> {
+        std::future::ready(Err(AioductError::Unsupported(
+            "Unix domain sockets are unavailable on Local runtimes".into(),
+        )))
+    }
+}
+
 impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
     type SendGuard = ();
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    type SavedAltUsed = Option<SavedAltUsed>;
-    #[cfg(not(all(feature = "http3", feature = "rustls")))]
-    type SavedAltUsed = ();
 
     #[inline]
     fn record_pooled_checkout(
@@ -265,103 +518,105 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
     #[inline]
     fn finish_send_ok(_guard: &mut Self::SendGuard) {}
 
-    #[inline]
-    fn guard_h3_opening(
-        conn: &PooledConnection<Self::BoxBody>,
-        recovery: DispatchDeadline,
-        request: &mut Request<Self::BoxBody>,
-    ) {
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        if conn.is_h3() {
-            recovery.guard_h3_opening(request);
-        }
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let _ = (conn, recovery, request);
-    }
-
-    #[inline]
-    fn apply_alt_used(
-        conn: &PooledConnection<Self::BoxBody>,
-        key: &PoolKey,
-        h3_advertised: bool,
-        request: &mut Request<Self::BoxBody>,
-    ) -> Self::SavedAltUsed {
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        {
-            if conn.is_h3() {
-                apply_alt_used(request, key, h3_advertised)
-            } else {
-                None
-            }
-        }
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        {
-            let _ = (conn, key, h3_advertised, request);
-        }
-    }
-
-    #[inline]
-    fn restore_alt_used(request: &mut Request<Self::BoxBody>, saved: Self::SavedAltUsed) {
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        restore_alt_used(request, saved);
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let _ = (request, saved);
-    }
-
-    #[inline]
-    fn observe_h3_response(
-        core: &HttpEngineCore<Self::BoxBody>,
-        conn: &PooledConnection<Self::BoxBody>,
-        key: &PoolKey,
-        h3_advertised: bool,
-        resp: &mut Response<ResponseBody<Self>>,
-    ) {
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        if conn.is_h3() {
-            observe_h3_alt_svc_response(core, key, h3_advertised, resp);
-        }
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let _ = (core, conn, key, h3_advertised, resp);
-    }
-
-    #[inline]
-    fn should_measure_tcp(
-        core: &HttpEngineCore<Self::BoxBody>,
-        conn: &PooledConnection<Self::BoxBody>,
-    ) -> bool {
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        {
-            core.h3_enabled && !conn.is_h3()
-        }
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        {
-            let _ = (core, conn);
-            false
-        }
-    }
-
     #[cfg(feature = "rustls")]
     #[inline]
     fn checkout_verified_alias(
         core: &HttpEngineCore<Self::BoxBody>,
         key: &PoolKey,
         addrs: &[SocketAddr],
+        alternate: bool,
         excluded: Option<&RejectedAlias>,
         tls: &RustlsConnector,
     ) -> Option<PooledConnection<Self::BoxBody>> {
         core.pool
-            .checkout_verified_alias(key, addrs, false, excluded, tls)
+            .checkout_verified_alias(key, addrs, alternate, excluded, tls)
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(feature = "rustls")]
+    type AcquireAliasFuture<'a>
+        = std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<Option<TcpAdmission<Self::BoxBody>>, AioductError>>
+                + Send
+                + 'a,
+        >,
+    >
+    where
+        Self: 'a;
+
+    #[cfg(feature = "rustls")]
+    fn acquire_alias<'a>(
+        core: &'a HttpEngineCore<Self::BoxBody>,
+        original_uri: &'a Uri,
+        authority_host: &'a str,
+        authority_port: u16,
+        route: AliasRoute<'a>,
+        bounded: bool,
+        deadline: &'a mut ConnectionDeadline,
+        attempt_observer: Option<&'a AttemptObserver>,
+        resolved: &'a mut Option<Result<Vec<SocketAddr>, AioductError>>,
+    ) -> Self::AcquireAliasFuture<'a> {
+        Box::pin(async move {
+            #[cfg(feature = "http3")]
+            let key = route.target;
+            let lookup_deadline = *deadline;
+            let lookup = async move {
+                let mut dns = attempt_observer
+                    .and_then(|o| o.acquisition_scope(ConnectionAcquisitionPhase::Dns));
+                let resolve_deadline = lookup_deadline.acquisition_deadline();
+                let answer = lookup_deadline
+                    .run::<R, _, _>(async {
+                        #[cfg(feature = "http3")]
+                        if let Some((host, port)) = &key.h3_endpoint {
+                            return core
+                                .resolve_h3_authority::<R>(host, *port, resolve_deadline)
+                                .await;
+                        }
+                        core.resolve_all_authority_on::<R>(
+                            authority_host,
+                            authority_port,
+                            resolve_deadline,
+                        )
+                        .await
+                    })
+                    .await;
+                if let Some(dns) = &mut dns {
+                    dns.result(&answer);
+                }
+                answer
+            };
+            super::dispatch::alias::acquire::<R>(
+                core,
+                original_uri,
+                route,
+                bounded,
+                deadline,
+                attempt_observer,
+                lookup,
+                resolved,
+            )
+            .await
+        })
+    }
+
     #[inline]
-    fn checkout_h3(
+    fn publish_multiplex(
         core: &HttpEngineCore<Self::BoxBody>,
         key: &PoolKey,
-    ) -> Option<PooledConnection<Self::BoxBody>> {
-        core.pool.checkout_h3(key)
+        pooled: PooledConnection<Self::BoxBody>,
+        active: &mut ActiveReservation<Self::BoxBody>,
+        can_use_pooled_connection: bool,
+    ) -> PooledConnection<Self::BoxBody> {
+        let (first, notify) = core.share_multiplex(key, pooled, can_use_pooled_connection);
+        active.established(&first);
+        R::spawn_send(notify);
+        if can_use_pooled_connection {
+            core.pool.ensure_reaper::<R>();
+        }
+        first
     }
 
+    #[cfg(test)]
     #[inline]
     fn share_and_spawn_multiplex(
         core: &HttpEngineCore<Self::BoxBody>,
@@ -375,6 +630,49 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
         let (first, notify) = core.share_multiplex(key, pooled, can_use_pooled_connection);
         R::spawn_send(notify);
         first
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    fn is_shared_h3_endpoint(endpoint: &Self::H3Endpoints) -> bool {
+        matches!(endpoint, crate::h3_transport::Endpoints::Shared(_))
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    type ConnectH3Future<'a>
+        = std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        Option<crate::h3_transport::H3Acquisition<Self::BoxBody>>,
+                        AioductError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    >
+    where
+        Self: 'a;
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn connect_h3_addrs<'a>(
+        endpoints: &'a Self::H3Endpoints,
+        dials: &'a mut DialCandidates<PooledConnection<Self::BoxBody>>,
+        active: &'a mut ActiveReservation<Self::BoxBody>,
+        target: crate::h3_transport::DialTarget<'a, impl Fn() -> bool + Send + Sync + 'a>,
+        retain_peer_chain: bool,
+        observation: Option<crate::observer::ConnectionObservationOwner>,
+        on_quic_complete: impl FnOnce() + Send + 'a,
+    ) -> Self::ConnectH3Future<'a> {
+        Box::pin(crate::h3_transport::connect_h3_addrs::<R>(
+            endpoints,
+            dials,
+            active,
+            target,
+            retain_peer_chain,
+            observation,
+            on_quic_complete,
+        ))
     }
 
     #[inline]
@@ -431,7 +729,6 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
 
 impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
     type SendGuard = LocalH1SendGuard;
-    type SavedAltUsed = ();
 
     #[inline]
     fn record_pooled_checkout(
@@ -458,65 +755,58 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
         guard.disarm();
     }
 
-    #[inline]
-    fn guard_h3_opening(
-        _conn: &PooledConnection<Self::BoxBody>,
-        _recovery: DispatchDeadline,
-        _request: &mut Request<Self::BoxBody>,
-    ) {
-    }
-
-    #[inline]
-    fn apply_alt_used(
-        _conn: &PooledConnection<Self::BoxBody>,
-        _key: &PoolKey,
-        _h3_advertised: bool,
-        _request: &mut Request<Self::BoxBody>,
-    ) -> Self::SavedAltUsed {
-    }
-
-    #[inline]
-    fn restore_alt_used(_request: &mut Request<Self::BoxBody>, _saved: Self::SavedAltUsed) {}
-
-    #[inline]
-    fn observe_h3_response(
-        _core: &HttpEngineCore<Self::BoxBody>,
-        _conn: &PooledConnection<Self::BoxBody>,
-        _key: &PoolKey,
-        _h3_advertised: bool,
-        _resp: &mut Response<ResponseBody<Self>>,
-    ) {
-    }
-
-    #[inline]
-    fn should_measure_tcp(
-        _core: &HttpEngineCore<Self::BoxBody>,
-        _conn: &PooledConnection<Self::BoxBody>,
-    ) -> bool {
-        false
-    }
-
     #[cfg(feature = "rustls")]
     #[inline]
     fn checkout_verified_alias(
         _core: &HttpEngineCore<Self::BoxBody>,
         _key: &PoolKey,
         _addrs: &[SocketAddr],
+        _alternate: bool,
         _excluded: Option<&RejectedAlias>,
         _tls: &RustlsConnector,
     ) -> Option<PooledConnection<Self::BoxBody>> {
         None
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    #[inline]
-    fn checkout_h3(
-        _core: &HttpEngineCore<Self::BoxBody>,
-        _key: &PoolKey,
-    ) -> Option<PooledConnection<Self::BoxBody>> {
-        None
+    #[cfg(feature = "rustls")]
+    type AcquireAliasFuture<'a>
+        = std::future::Ready<Result<Option<TcpAdmission<Self::BoxBody>>, AioductError>>
+    where
+        Self: 'a;
+
+    #[cfg(feature = "rustls")]
+    fn acquire_alias<'a>(
+        _core: &'a HttpEngineCore<Self::BoxBody>,
+        _original_uri: &'a Uri,
+        _authority_host: &'a str,
+        _authority_port: u16,
+        _route: AliasRoute<'a>,
+        _bounded: bool,
+        _deadline: &'a mut ConnectionDeadline,
+        _attempt_observer: Option<&'a AttemptObserver>,
+        _resolved: &'a mut Option<Result<Vec<SocketAddr>, AioductError>>,
+    ) -> Self::AcquireAliasFuture<'a> {
+        std::future::ready(Ok(None))
     }
 
+    #[inline]
+    fn publish_multiplex(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        pooled: PooledConnection<Self::BoxBody>,
+        active: &mut ActiveReservation<Self::BoxBody>,
+        can_use_pooled_connection: bool,
+    ) -> PooledConnection<Self::BoxBody> {
+        let (first, notify) = core.share_multiplex(key, pooled, can_use_pooled_connection);
+        active.established(&first);
+        R::spawn_local(notify);
+        if can_use_pooled_connection {
+            core.pool.ensure_reaper_local::<R>();
+        }
+        first
+    }
+
+    #[cfg(test)]
     #[inline]
     fn share_and_spawn_multiplex(
         core: &HttpEngineCore<Self::BoxBody>,
@@ -532,15 +822,71 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
         first
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    fn is_shared_h3_endpoint(endpoint: &Self::H3Endpoints) -> bool {
+        matches!(endpoint, crate::h3_transport::LocalEndpoints::Shared(_))
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    type ConnectH3Future<'a>
+        = std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        Option<crate::h3_transport::H3Acquisition<Self::BoxBody>>,
+                        AioductError,
+                    >,
+                > + 'a,
+        >,
+    >
+    where
+        Self: 'a;
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn connect_h3_addrs<'a>(
+        endpoints: &'a Self::H3Endpoints,
+        dials: &'a mut DialCandidates<PooledConnection<Self::BoxBody>>,
+        active: &'a mut ActiveReservation<Self::BoxBody>,
+        target: crate::h3_transport::DialTarget<'a, impl Fn() -> bool + Send + Sync + 'a>,
+        retain_peer_chain: bool,
+        observation: Option<crate::observer::ConnectionObservationOwner>,
+        on_quic_complete: impl FnOnce() + Send + 'a,
+    ) -> Self::ConnectH3Future<'a> {
+        Box::pin(crate::h3_transport::connect_h3_addrs_local::<R>(
+            endpoints,
+            dials,
+            active,
+            target,
+            retain_peer_chain,
+            observation,
+            on_quic_complete,
+        ))
+    }
+
     #[inline]
     fn send_prepared(
         conn: &mut PooledConnection<Self::BoxBody>,
         request: Request<Self::BoxBody>,
         original_uri: Uri,
-        _write_timeout: Option<Duration>,
-        _measure_tcp: bool,
+        write_timeout: Option<Duration>,
+        measure_tcp: bool,
     ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, AioductError>> {
-        HttpEngineCore::send_on_connection::<Self>(conn, request, original_uri)
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        {
+            let fut = HttpEngineCore::send_on_connection_local::<R>(
+                conn,
+                request,
+                original_uri,
+                write_timeout,
+            );
+            crate::alt_svc::RequestTime::measure(measure_tcp, R::now, fut)
+        }
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        {
+            let _ = (write_timeout, measure_tcp);
+            HttpEngineCore::send_on_connection::<Self>(conn, request, original_uri)
+        }
     }
 
     #[inline]
@@ -548,11 +894,25 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
         conn: &mut PooledConnection<Self::BoxBody>,
         request: Request<Self::BoxBody>,
         original_uri: Uri,
-        _write_timeout: Option<Duration>,
-        _measure_tcp: bool,
+        write_timeout: Option<Duration>,
+        measure_tcp: bool,
     ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendOutcome<Self::BoxBody>>>
     {
-        HttpEngineCore::try_send_on_pooled_connection::<Self>(conn, request, original_uri)
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        {
+            let fut = HttpEngineCore::try_send_on_pooled_connection_local::<R>(
+                conn,
+                request,
+                original_uri,
+                write_timeout,
+            );
+            crate::alt_svc::RequestTime::measure(measure_tcp, R::now, fut)
+        }
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        {
+            let _ = (write_timeout, measure_tcp);
+            HttpEngineCore::try_send_on_pooled_connection::<Self>(conn, request, original_uri)
+        }
     }
 }
 
@@ -644,7 +1004,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             Some(clock) => clock.prepare_for_mode::<M>(request),
             None => request,
         };
-        let measure_tcp = M::should_measure_tcp(&self.core, conn);
+        let measure_tcp = should_measure_tcp_for_conn(&self.core, conn);
         let send = M::send_prepared(conn, request, original_uri, write_timeout, measure_tcp);
         let result = UploadProgress::watch::<R, _, _>(upload, send).await;
         if result.is_ok() {
@@ -672,7 +1032,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             Some(clock) => clock.prepare_for_mode::<M>(request),
             None => request,
         };
-        let measure_tcp = M::should_measure_tcp(&self.core, conn);
+        let measure_tcp = should_measure_tcp_for_conn(&self.core, conn);
         let send =
             M::try_send_pooled_prepared(conn, request, original_uri, write_timeout, measure_tcp);
         let result = UploadProgress::watch::<R, _, _>(upload, send).await;
@@ -719,14 +1079,16 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         // For H2/H3, check in the original connection immediately so concurrent
         // requests can multiplex onto it, and use a clone for this request.
         if pooled.is_h2_or_h3() {
-            pooled = M::share_and_spawn_multiplex(
+            pooled = M::publish_multiplex(
                 &self.core,
                 &pool_key,
                 pooled,
+                &mut active_reservation,
                 can_use_pooled_connection,
             );
+        } else {
+            active_reservation.established(&pooled);
         }
-        active_reservation.established(&pooled);
 
         let req_method = request.method().clone();
         let req_body_empty = request.body().is_end_stream();
@@ -865,9 +1227,9 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         {
             return reacquire_retired_h2(&conn, *connection_deadline, pool_key, request);
         }
-        M::guard_h3_opening(&conn, recovery, &mut request);
+        guard_h3_opening_for_conn(&conn, recovery, &mut request);
         recovery.check()?;
-        let saved_alt_used = M::apply_alt_used(
+        let saved_alt_used = apply_alt_used_for_conn(
             &conn,
             alt_svc_match_key.unwrap_or(&pool_key),
             h3_advertised,
@@ -888,12 +1250,12 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 first_byte_timeout,
             )
             .await;
-        match &mut send_result {
-            Err(
-                PooledSendOutcome::PreSubmitRejected { request, .. }
-                | PooledSendOutcome::Recovered { request, .. },
-            ) => M::restore_alt_used(request, saved_alt_used),
-            _ => drop(saved_alt_used),
+        if let Err(
+            PooledSendOutcome::PreSubmitRejected { request, .. }
+            | PooledSendOutcome::Recovered { request, .. },
+        ) = &mut send_result
+        {
+            restore_alt_used_for_conn(request, saved_alt_used);
         }
         // Close any remaining micro-window between the readiness check above
         // and synchronous submission: if the connection closed before
@@ -934,7 +1296,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             &ctx,
         )? {
             PooledSendDecision::Response(mut resp) => {
-                M::observe_h3_response(
+                observe_h3_response_for_conn(
                     &self.core,
                     &conn,
                     alt_svc_match_key.unwrap_or(&pool_key),

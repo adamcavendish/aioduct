@@ -24,7 +24,7 @@ mod h3;
 #[cfg(all(
     feature = "http3",
     feature = "rustls",
-    any(feature = "tokio", feature = "smol")
+    any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
 mod h3_rejection;
 mod observation;

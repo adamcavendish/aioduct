@@ -36,11 +36,11 @@ pub(crate) struct RequestTime {
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl RequestTime {
-    pub(crate) async fn measure<E>(
+    pub(crate) async fn measure<B, E>(
         enabled: bool,
         now: fn() -> Instant,
-        send: impl Future<Output = Result<crate::Response, E>>,
-    ) -> Result<crate::Response, E> {
+        send: impl Future<Output = Result<crate::Response<B>, E>>,
+    ) -> Result<crate::Response<B>, E> {
         let started = enabled.then(now);
         let mut response = send.await?;
         Self::record(started, now, &mut response);
@@ -1453,26 +1453,25 @@ mod tests {
 
             // RequestTime::measure and RequestTime::delay follow the runtime clock.
             let response = rt
-                .block_on(RequestTime::measure::<crate::AioductError>(
-                    true,
-                    FakeRuntime::now,
-                    async {
-                        use http_body_util::BodyExt as _;
-                        FakeRuntime::sleep(Duration::from_secs(4)).await;
-                        let body = crate::body::box_send_body(
-                            http_body_util::Empty::new().map_err(|never| match never {}),
-                        );
-                        let mut raw = http::Response::new(body);
-                        raw.headers_mut().insert(
-                            http::header::ALT_SVC,
-                            http::HeaderValue::from_static(r#"h3=":443"; ma=60"#),
-                        );
-                        Ok(crate::Response::from_boxed(
-                            raw,
-                            "https://example.com/".parse().unwrap(),
-                        ))
-                    },
-                ))
+                .block_on(RequestTime::measure::<
+                    crate::ResponseBody,
+                    crate::AioductError,
+                >(true, FakeRuntime::now, async {
+                    use http_body_util::BodyExt as _;
+                    FakeRuntime::sleep(Duration::from_secs(4)).await;
+                    let body = crate::body::box_send_body(
+                        http_body_util::Empty::new().map_err(|never| match never {}),
+                    );
+                    let mut raw = http::Response::new(body);
+                    raw.headers_mut().insert(
+                        http::header::ALT_SVC,
+                        http::HeaderValue::from_static(r#"h3=":443"; ma=60"#),
+                    );
+                    Ok(crate::Response::from_boxed(
+                        raw,
+                        "https://example.com/".parse().unwrap(),
+                    ))
+                }))
                 .unwrap();
             assert_eq!(RequestTime::delay(&response), Duration::from_secs(4));
             rt.advance(Duration::from_secs(2));
