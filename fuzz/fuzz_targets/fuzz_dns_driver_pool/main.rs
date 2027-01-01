@@ -1,5 +1,7 @@
 #![no_main]
 
+mod pool_conn;
+
 use aioduct::__fuzz::dns_driver_pool::{
     FuzzFramedMuxOp, FuzzIdleOp, run_framed_mux_sequence, run_sync_and_idle_pool_invariants,
 };
@@ -27,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let mut u = Unstructured::new(data);
-    let mode = u.int_in_range(0..=4).unwrap_or(0);
+    let mode = u.int_in_range(0..=5).unwrap_or(0);
 
     if mode == 0 || mode == 4 {
         let idle_timeout_ms = u.int_in_range(0..=10_000).unwrap_or(500);
@@ -276,6 +278,10 @@ fuzz_target!(|data: &[u8]| {
         }
         let res = check_attempt_policies(&pol_ops);
         assert!(res.is_ok(), "attempt policy invariant failed: {res:?}");
+    }
+
+    if mode == 5 || mode == 4 {
+        pool_conn::fuzz_pool_conn_proto(&mut u);
     }
 
     if mode == 2 || mode == 4 {

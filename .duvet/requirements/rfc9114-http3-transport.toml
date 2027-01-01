@@ -109,6 +109,20 @@ on the receiving parts of streams; see Section 2.4 of
 
 [[spec]]
 target = "references/rfc/rfc9114.txt#section-4.1.1"
+level = "SHOULD"
+quote = '''
+When the server cancels a request without performing any application
+processing, the request is considered "rejected".  The server SHOULD
+abort its response stream with the error code H3_REQUEST_REJECTED.
+In this context, "processed" means that some data from the stream was
+passed to some higher layer of software that might have taken some
+action as a result.  The client can treat requests rejected by the
+server as though they had never been sent at all, thereby allowing
+them to be retried later.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1.1"
 level = "MUST"
 quote = '''
 Client SHOULD use the error code H3_REQUEST_CANCELLED to cancel

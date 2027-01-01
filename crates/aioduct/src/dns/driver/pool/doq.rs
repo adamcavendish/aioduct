@@ -14,7 +14,7 @@
 //!   streams, RFC 9250 §5.8) marks the handle unusable immediately and retires
 //!   cleanly when cancelled or idle
 //! - Idle expiration uses lazily anchored `Timeline` / `MonoTime` /
-//!   `SleepUntilMono` clamped to `min(local, peer max_idle_timeout)`
+//!   [`ArmedMonoSleep`] clamped to `min(local, peer max_idle_timeout)`
 //! - Driver cancellation drops in strict order: `retire_guard` -> `handler`
 //!   (`fail_all`, marking unsent `queued`/`deferred` queries `Retryable`) ->
 //!   `CloseOnDropQuic` (`CONNECTION_CLOSE(DOQ_NO_ERROR)`).
@@ -22,10 +22,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Waker};
 use std::time::Duration;
@@ -43,23 +41,22 @@ use crate::dns::driver::doq::{
     doq_transport_config, drive_doq_stream_recv, forbidden_server_stream_error, stream_reset_error,
     unexpected_stop_sending_error,
 };
-use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
+use crate::dns::driver::engine::ArmedMonoSleep;
 use crate::dns::driver::quic::{
     CloseOnDropQuic, DnsQuicProto, EstablishedDnsQuic, MAX_CLOSE_FLUSH_PACKETS, QuicSessionHandler,
-    QuicStreamWriter, SendProgress, build_dns_quic_client_config, clamp_dns_quic_idle_timeout,
-    close_and_flush_dns_quic, close_and_try_flush_dns_quic_sync, compute_usable_quic_idle_window,
-    connect_dns_quic, drive_dns_quic, flush_pending_transmits,
+    QuicStreamWriter, SendProgress, build_dns_quic_client_config, close_and_flush_dns_quic,
+    close_and_try_flush_dns_quic_sync, connect_dns_quic, drive_dns_quic, flush_pending_transmits,
 };
 use crate::dns::driver::tls::DnsTlsConfig;
 use crate::dns::driver::transport::DnsTransport;
 use crate::dns::proto::doq::{
     DOQ_ALPN, DoqStreamDecoder, classify_doq_connection_retry, validate_doq_port,
 };
+use crate::dns::proto::pool_conn::{
+    QuicConnLiveness, QuicDriverLifecycle, QuicIdleDecision, QuicResetAction, QuicRetirement,
+    QuicStreamCredit, effective_quic_idle_timeout,
+};
 use crate::dns::{DnsError, DnsQuicKind};
-
-/// Maximum consecutive unsolicited `RESET_STREAM` frames accepted on a pooled
-/// DoQ connection before proactively closing and evicting it (RFC 9250 §4.3.2).
-const MAX_CONSECUTIVE_STREAM_RESETS: u32 = 8;
 
 fn closed_error(message: &str) -> DnsError {
     DnsError::Quic {
@@ -126,13 +123,7 @@ struct DoqMuxShared {
     queued: VecDeque<PendingDoqQuery>,
     cancelled: Vec<u64>,
     driver_waker: Option<Waker>,
-    last_server_activity: MonoTime,
-    last_dns_activity: MonoTime,
-    active_streams: usize,
-    usable_idle_window: Duration,
-    stream_credit_exhausted: bool,
-    retire_requested: bool,
-    closed: bool,
+    liveness: QuicConnLiveness,
 }
 
 /// `Clone + Send + Sync` handle submitting concurrent DNS queries over a
@@ -152,21 +143,7 @@ impl DoqMuxHandle {
     /// available bidirectional stream credit, and its idle time remains
     /// sufficiently below the negotiated idle timeout (RFC 9250 §§4.4, 5.8).
     pub(super) fn is_usable(&self, now: MonoTime) -> bool {
-        //= references/rfc/rfc9250.txt#section-4.4
-        //# When a client prepares to send a new DNS query to the server, it
-        //# SHOULD check whether the idle time is sufficiently lower than the
-        //# idle timer.  If it is, the client SHOULD send the DNS query over the
-        //# existing connection.  If not, the client SHOULD establish a new
-        //# connection and send the query over that connection.
-        let shared = self.shared.lock();
-        !shared.closed
-            && !shared.retire_requested
-            && !shared.stream_credit_exhausted
-            && now.saturating_duration_since(shared.last_server_activity)
-                < shared.usable_idle_window
-            && (shared.active_streams > 0
-                || now.saturating_duration_since(shared.last_dns_activity)
-                    < shared.usable_idle_window)
+        self.shared.lock().liveness.is_usable(now)
     }
 
     /// Mark this evicted or replaced pooled DoQ connection for graceful
@@ -175,10 +152,9 @@ impl DoqMuxHandle {
     pub(super) fn retire(&self) {
         let waker = {
             let mut shared = self.shared.lock();
-            if shared.closed {
+            if !shared.liveness.request_retirement() {
                 return;
             }
-            shared.retire_requested = true;
             shared.driver_waker.take()
         };
         if let Some(waker) = waker {
@@ -202,7 +178,7 @@ impl DoqMuxHandle {
         let query_id = next_pool_id();
         let (reply_rx, driver_waker) = {
             let mut shared = self.shared.lock();
-            if shared.closed || shared.retire_requested || shared.stream_credit_exhausted {
+            if !shared.liveness.can_accept_submission() {
                 // Query was never queued or transmitted on this connection, so
                 // one transparent retry on a fresh connection is always safe.
                 // Check before creating `reply_channel` so early return never
@@ -218,7 +194,7 @@ impl DoqMuxHandle {
             let (reply_tx, reply_rx) = reply_channel(move || {
                 let waker = {
                     let mut shared = cancel_shared.lock();
-                    if shared.closed {
+                    if shared.liveness.is_closed() {
                         return;
                     }
                     shared.cancelled.push(query_id);
@@ -272,22 +248,17 @@ where
     let id = next_pool_id();
     let timeline = established.timeline;
     let created_at = timeline.at(T::now());
-    let clamped_local_idle = clamp_dns_quic_idle_timeout(idle_timeout);
-    let effective_idle = established
-        .proto
-        .peer_max_idle_timeout()
-        .map_or(clamped_local_idle, |peer| clamped_local_idle.min(peer));
+    let effective_idle =
+        effective_quic_idle_timeout(idle_timeout, established.proto.peer_max_idle_timeout());
     let shared = Arc::new(Mutex::new(DoqMuxShared {
         queued: VecDeque::new(),
         cancelled: Vec::new(),
         driver_waker: None,
-        last_server_activity: established.proto.last_server_activity,
-        last_dns_activity: created_at,
-        active_streams: 0,
-        usable_idle_window: compute_usable_quic_idle_window(effective_idle),
-        stream_credit_exhausted: false,
-        retire_requested: false,
-        closed: false,
+        liveness: QuicConnLiveness::new(
+            created_at,
+            established.proto.last_server_activity,
+            effective_idle,
+        ),
     }));
     let handle = DoqMuxHandle {
         id,
@@ -298,9 +269,7 @@ where
         established: Some(established),
         shared,
         timeline,
-        idle_timeout: effective_idle,
-        max_in_flight: max_in_flight.max(1),
-        last_activity: created_at,
+        lifecycle: QuicDriverLifecycle::new(created_at, effective_idle, max_in_flight),
         shutdown: Some(ShutdownSubscription::new(shutdown)),
         on_evict: Some(on_evict),
     };
@@ -319,9 +288,7 @@ where
     established: Option<EstablishedDnsQuic<T>>,
     shared: Arc<Mutex<DoqMuxShared>>,
     timeline: Timeline,
-    idle_timeout: Duration,
-    max_in_flight: usize,
-    last_activity: MonoTime,
+    lifecycle: QuicDriverLifecycle,
     shutdown: Option<ShutdownSubscription>,
     on_evict: Option<E>,
 }
@@ -350,21 +317,15 @@ struct PooledDoqHandler<T: DnsTransport> {
     deferred: VecDeque<PendingDoqQuery>,
     active: HashMap<StreamId, ActiveDoqStream>,
     timeline: Timeline,
-    max_in_flight: usize,
-    idle_timeout: Duration,
-    last_activity: MonoTime,
-    published_dns_activity: MonoTime,
-    published_active_streams: usize,
-    idle_sleep: Option<Pin<Box<SleepUntilMono<T>>>>,
-    consecutive_stream_resets: u32,
-    stream_credit_exhausted: bool,
+    lifecycle: QuicDriverLifecycle,
+    idle_sleep: ArmedMonoSleep<T>,
     callers_notified: bool,
 }
 
 fn close_and_drain_shared_queued(shared: &Mutex<DoqMuxShared>) -> VecDeque<PendingDoqQuery> {
     let mut drained = VecDeque::new();
     let mut guard = shared.lock();
-    guard.closed = true;
+    guard.liveness.mark_closed();
     std::mem::swap(&mut guard.queued, &mut drained);
     guard.cancelled.clear();
     guard.driver_waker = None;
@@ -384,36 +345,28 @@ impl<T: DnsTransport> PooledDoqHandler<T> {
         ControlFlow::Continue(())
     }
 
-    fn set_stream_credit_exhausted(&mut self, exhausted: bool) {
-        if self.stream_credit_exhausted != exhausted {
-            self.stream_credit_exhausted = exhausted;
-            self.shared.lock().stream_credit_exhausted = exhausted;
+    fn publish_credit_change(&self, change: Option<QuicStreamCredit>) {
+        if let Some(credit) = change {
+            self.shared.lock().liveness.set_stream_credit(credit);
         }
     }
 
-    fn record_dns_activity(&mut self, now: MonoTime) {
-        self.last_activity = self.last_activity.max(now);
-        self.idle_sleep = None;
-    }
-
     fn publish_dns_activity_if_changed(&mut self) {
-        let active_streams = self.active.len();
-        if self.last_activity != self.published_dns_activity
-            || active_streams != self.published_active_streams
+        if let Some((last_dns_activity, active_streams)) =
+            self.lifecycle.take_published_update(self.active.len())
         {
-            let mut shared = self.shared.lock();
-            shared.last_dns_activity = self.last_activity;
-            shared.active_streams = active_streams;
-            self.published_dns_activity = self.last_activity;
-            self.published_active_streams = active_streams;
+            self.shared
+                .lock()
+                .liveness
+                .sync_driver_state(last_dns_activity, active_streams);
         }
     }
 
     fn sync_server_activity(&self, proto: &DnsQuicProto) {
-        let mut shared = self.shared.lock();
-        if proto.last_server_activity > shared.last_server_activity {
-            shared.last_server_activity = proto.last_server_activity;
-        }
+        self.shared
+            .lock()
+            .liveness
+            .record_server_activity(proto.last_server_activity);
     }
 
     fn apply_cancellations(
@@ -445,7 +398,7 @@ impl<T: DnsTransport> PooledDoqHandler<T> {
                 // Advance DNS activity so cancelling a long-running stream lets
                 // `drive_dns_quic` transmit `STOP_SENDING` instead of
                 // immediately firing a stale pre-cancel idle timeout.
-                self.record_dns_activity(now);
+                self.lifecycle.record_activity(now);
             }
         }
     }
@@ -458,7 +411,7 @@ impl<T: DnsTransport> PooledDoqHandler<T> {
         // Discard queries already canceled before opening a stream.
         self.deferred.retain(|q| !q.reply.is_canceled());
 
-        while self.active.len() < self.max_in_flight {
+        while self.lifecycle.can_admit_stream(self.active.len()) {
             let Some(next) = self.deferred.front() else {
                 break;
             };
@@ -475,16 +428,16 @@ impl<T: DnsTransport> PooledDoqHandler<T> {
                 // grants zero bidirectional stream credit, mark this handle
                 // unusable immediately so new queries dial fresh instead of
                 // piling behind a stream-credit-exhausted connection.
-                if self.active.is_empty() {
-                    self.set_stream_credit_exhausted(true);
-                }
+                let change = self.lifecycle.on_stream_credit_denied(self.active.len());
+                self.publish_credit_change(change);
                 break;
             };
-            self.set_stream_credit_exhausted(false);
+            let change = self.lifecycle.on_stream_credit_available();
+            self.publish_credit_change(change);
             let Some(pending) = self.deferred.pop_front() else {
                 break;
             };
-            self.record_dns_activity(now);
+            self.lifecycle.record_activity(now);
 
             let mut writer = QuicStreamWriter::new_with_fin(pending.frame);
             match writer.drive(proto, stream_id) {
@@ -595,11 +548,11 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
         // cancellations and newly queued queries, and installing `driver_waker`
         // so concurrent `ReplyReceiver::drop` / `send_query` / `retire` calls
         // can never observe a window with `driver_waker == None`.
-        let (cancelled, retire_requested) = {
+        let (cancelled, retirement) = {
             let mut shared = self.shared.lock();
-            if proto.last_server_activity > shared.last_server_activity {
-                shared.last_server_activity = proto.last_server_activity;
-            }
+            shared
+                .liveness
+                .record_server_activity(proto.last_server_activity);
             let cancelled = if shared.cancelled.is_empty() {
                 Vec::new()
             } else {
@@ -608,15 +561,15 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
             while let Some(q) = shared.queued.pop_front() {
                 self.deferred.push_back(q);
             }
-            if !shared.closed {
+            if !shared.liveness.is_closed() {
                 shared.driver_waker = Some(cx.waker().clone());
             }
-            (cancelled, shared.retire_requested)
+            (cancelled, shared.liveness.retirement())
         };
         if !cancelled.is_empty() {
             self.apply_cancellations(proto, cancelled, now);
         }
-        if retire_requested {
+        if retirement == QuicRetirement::Requested {
             // Never open new streams on a retired/evicted/idle-expired DoQ
             // connection (RFC 9250 §4.4): release any unsent deferred queries
             // immediately as Retryable so callers coalesce onto a fresh
@@ -634,22 +587,26 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
         // idle timer armed whenever zero streams are active (including while a
         // deferred query is stalled waiting on server `MAX_STREAMS_BIDI` so an
         // exhausted connection never suppresses idle expiry).
-        if self.active.is_empty() {
-            let should_retire =
-                retire_requested || (self.deferred.is_empty() && self.stream_credit_exhausted);
-            if should_retire {
+        match self
+            .lifecycle
+            .poll_idle(now, self.active.len(), self.deferred.len(), retirement)
+        {
+            QuicIdleDecision::Active => {
+                self.idle_sleep.clear();
+            }
+            QuicIdleDecision::ExitGracefully => {
+                self.idle_sleep.clear();
                 return ControlFlow::Break(DoqDriverExit::Graceful);
             }
-            let deadline = self.last_activity.saturating_add(self.idle_timeout);
-            let sleep = self.idle_sleep.get_or_insert_with(|| {
-                Box::pin(MonoDeadline::new(self.timeline, deadline).sleep::<T>())
-            });
-            if sleep.as_mut().poll(cx).is_ready() {
-                self.idle_sleep = None;
-                return ControlFlow::Break(DoqDriverExit::Graceful);
+            QuicIdleDecision::WaitIdleUntil(deadline) => {
+                if self
+                    .idle_sleep
+                    .poll_deadline(self.timeline, deadline, cx)
+                    .is_ready()
+                {
+                    return ControlFlow::Break(DoqDriverExit::Graceful);
+                }
             }
-        } else {
-            self.idle_sleep = None;
         }
 
         ControlFlow::Continue(())
@@ -673,7 +630,8 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
             StreamEvent::Available { dir: Dir::Bi } => {
                 // Server replenished `MAX_STREAMS_BIDI`; clear exhaustion so
                 // `on_poll` on the next pass admits deferred queries cleanly.
-                self.set_stream_credit_exhausted(false);
+                let change = self.lifecycle.on_stream_credit_available();
+                self.publish_credit_change(change);
                 ControlFlow::Continue(())
             }
             StreamEvent::Available { dir: Dir::Uni } => ControlFlow::Continue(()),
@@ -691,7 +649,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
                     ),
                     SendProgress::ClosedStream => {
                         if let Some(removed) = self.active.remove(&id) {
-                            self.record_dns_activity(now);
+                            self.lifecycle.record_activity(now);
                             self.publish_dns_activity_if_changed();
                             let _ = proto
                                 .conn
@@ -712,8 +670,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
                     RecvProgress::Pending => ControlFlow::Continue(()),
                     RecvProgress::Finished(payload) => {
                         self.check_peer_stop_sending(proto, Some(id))?;
-                        self.record_dns_activity(now);
-                        self.consecutive_stream_resets = 0;
+                        self.lifecycle.on_stream_finished(now);
                         if let Some(mut done) = self.active.remove(&id) {
                             self.publish_dns_activity_if_changed();
                             if !done.writer.finished {
@@ -760,7 +717,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
                         // only this single DNS transaction; an unexpected error
                         // code such as `DOQ_PROTOCOL_ERROR` on `RESET_STREAM`
                         // MUST be treated identically to `DOQ_UNSPECIFIED_ERROR`.
-                        self.record_dns_activity(now);
+                        let reset_action = self.lifecycle.on_peer_stream_reset(now);
                         let error = stream_reset_error(code.into_inner());
                         if let Some(removed) = self.active.remove(&id) {
                             self.publish_dns_activity_if_changed();
@@ -773,9 +730,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
                             let retry = classify_doq_connection_retry(&error, removed.reuse);
                             removed.reply.send(DoqSendOutcome::Failed { error, retry });
                         }
-                        self.consecutive_stream_resets =
-                            self.consecutive_stream_resets.saturating_add(1);
-                        if self.consecutive_stream_resets >= MAX_CONSECUTIVE_STREAM_RESETS {
+                        if reset_action == QuicResetAction::RetireThresholdReached {
                             return ControlFlow::Break(DoqDriverExit::Graceful);
                         }
                         ControlFlow::Continue(())
@@ -789,7 +744,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
                     }
                     RecvProgress::ClosedStream => {
                         if let Some(removed) = self.active.remove(&id) {
-                            self.record_dns_activity(now);
+                            self.lifecycle.record_activity(now);
                             self.publish_dns_activity_if_changed();
                             if !removed.writer.finished {
                                 let _ = proto
@@ -846,7 +801,7 @@ where
         };
 
         // Declaration order determines reverse drop order on cancellation:
-        // 1. `retire_guard` marks `shared.closed = true` and runs `on_evict` FIRST.
+        // 1. `retire_guard` marks `shared.liveness.mark_closed()` and runs `on_evict` FIRST.
         // 2. `handler` runs `Drop` -> `fail_all`, draining `shared.queued` and
         //    `deferred` as `Retryable` (and `active` via reuse policy) AFTER
         //    eviction so waking callers immediately dial fresh.
@@ -865,14 +820,8 @@ where
             deferred: VecDeque::new(),
             active: HashMap::new(),
             timeline: self.timeline,
-            max_in_flight: self.max_in_flight,
-            idle_timeout: self.idle_timeout,
-            last_activity: self.last_activity,
-            published_dns_activity: self.last_activity,
-            published_active_streams: 0,
-            idle_sleep: None,
-            consecutive_stream_resets: 0,
-            stream_credit_exhausted: false,
+            lifecycle: self.lifecycle,
+            idle_sleep: ArmedMonoSleep::new(),
             callers_notified: false,
         };
 
@@ -885,7 +834,7 @@ where
             fn drop(&mut self) {
                 {
                     let mut shared = self.shared.lock();
-                    shared.closed = true;
+                    shared.liveness.mark_closed();
                     shared.driver_waker = None;
                 }
                 if let Some(evict) = self.on_evict.take() {
@@ -990,36 +939,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_usable_idle_window_leaves_safety_margin_below_idle_timeout() {
-        assert_eq!(
-            compute_usable_quic_idle_window(Duration::from_secs(30)),
-            Duration::from_secs(29)
-        );
-        assert_eq!(
-            compute_usable_quic_idle_window(Duration::from_secs(2)),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            compute_usable_quic_idle_window(Duration::from_millis(800)),
-            Duration::from_millis(400)
-        );
-    }
-
-    #[test]
     fn doq_mux_handle_is_usable_evaluates_virtual_mono_time_boundaries() {
         let origin = MonoTime::ZERO.plus(Duration::from_secs(1_000));
-        let usable_window = compute_usable_quic_idle_window(Duration::from_secs(10)); // 9s
         let shared = Arc::new(Mutex::new(DoqMuxShared {
             queued: VecDeque::new(),
             cancelled: Vec::new(),
             driver_waker: None,
-            last_server_activity: origin,
-            last_dns_activity: origin,
-            active_streams: 0,
-            usable_idle_window: usable_window,
-            stream_credit_exhausted: false,
-            retire_requested: false,
-            closed: false,
+            liveness: QuicConnLiveness::new(origin, origin, Duration::from_secs(10)),
         }));
         let handle = DoqMuxHandle {
             id: 1,
@@ -1039,8 +965,10 @@ mod tests {
         // still fresh even if `last_dns_activity` aged past `usable_idle_window`.
         {
             let mut guard = shared.lock();
-            guard.active_streams = 1;
-            guard.last_server_activity = origin.plus(Duration::from_secs(5));
+            guard.liveness.sync_driver_state(origin, 1);
+            guard
+                .liveness
+                .record_server_activity(origin.plus(Duration::from_secs(5)));
         }
         assert!(handle.is_usable(origin.plus(Duration::from_secs(10))));
         // Once `last_server_activity` ages past `usable_idle_window`, unusable even with active stream.
@@ -1049,22 +977,25 @@ mod tests {
         // Stream-credit exhaustion, retirement, and close each flip usability off immediately.
         {
             let mut guard = shared.lock();
-            guard.active_streams = 0;
-            guard.last_server_activity = origin;
-            guard.last_dns_activity = origin;
-            guard.stream_credit_exhausted = true;
+            guard.liveness = QuicConnLiveness::new(origin, origin, Duration::from_secs(10));
+            guard
+                .liveness
+                .set_stream_credit(QuicStreamCredit::Exhausted);
         }
         assert!(!handle.is_usable(origin));
 
-        shared.lock().stream_credit_exhausted = false;
+        shared
+            .lock()
+            .liveness
+            .set_stream_credit(QuicStreamCredit::Available);
         assert!(handle.is_usable(origin));
         handle.retire();
         assert!(!handle.is_usable(origin));
 
         {
             let mut guard = shared.lock();
-            guard.retire_requested = false;
-            guard.closed = true;
+            guard.liveness = QuicConnLiveness::new(origin, origin, Duration::from_secs(10));
+            guard.liveness.mark_closed();
         }
         assert!(!handle.is_usable(origin));
     }

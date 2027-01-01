@@ -55,6 +55,14 @@ use crate::dns::mdns::{
 };
 #[cfg(any(feature = "doh", feature = "doh3"))]
 use crate::dns::proto::doh::DohExchangeReply;
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+use crate::dns::proto::pool_conn::TimerDeadline;
 use crate::dns::resolver::{DnsResolverState, ResolverClock};
 use crate::dns::system_conf::mdns_if::enumerate_mdns_interfaces;
 use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
@@ -704,6 +712,69 @@ impl<T: DnsTransport> Future for SleepUntilMono<T> {
             this.sleep,
             cx,
         )
+    }
+}
+
+/// Reusable armed monotonic sleep slot shared by pooled TCP/DoT, DoH, DoQ, and
+/// DoH3 drivers.
+///
+/// Re-arms only when the target [`MonoTime`] deadline changes, clears itself
+/// automatically on [`TimerDeadline::SaturatedPark`] or timer completion, and
+/// never fires prematurely on an unreachable saturated deadline.
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+pub(super) struct ArmedMonoSleep<T: DnsTransport> {
+    armed: Option<(MonoTime, Pin<Box<SleepUntilMono<T>>>)>,
+}
+
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+impl<T: DnsTransport> ArmedMonoSleep<T> {
+    pub(super) fn new() -> Self {
+        Self { armed: None }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.armed = None;
+    }
+
+    pub(super) fn poll_deadline(
+        &mut self,
+        timeline: Timeline,
+        deadline: TimerDeadline,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        let TimerDeadline::At(target_deadline) = deadline else {
+            self.armed = None;
+            return Poll::Pending;
+        };
+        let needs_reset = self
+            .armed
+            .as_ref()
+            .is_none_or(|(armed_deadline, _)| *armed_deadline != target_deadline);
+        if needs_reset {
+            self.armed = Some((
+                target_deadline,
+                Box::pin(MonoDeadline::new(timeline, target_deadline).sleep::<T>()),
+            ));
+        }
+        if let Some((_, sleep)) = self.armed.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            self.armed = None;
+            return Poll::Ready(());
+        }
+        Poll::Pending
     }
 }
 

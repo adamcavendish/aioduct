@@ -6,7 +6,10 @@ use aioduct::__fuzz::dns_wire::{
     StructuredWireInput, check_dnssec_rdata, check_name_from_ascii, check_raw_packet,
     check_structured_roundtrip, check_svcb_rdata, check_tcp_framing,
 };
-use aioduct::__fuzz::doh3_proto::check_doh3_proto;
+use aioduct::__fuzz::doh3_proto::{
+    DohRequestPhase, FUZZ_H3_REQUEST_REJECTED_CODE, RetryDisposition, check_doh3_proto,
+    classify_doh3_stream_reset_retry,
+};
 use aioduct::__fuzz::doq_proto::check_doq_proto;
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -49,11 +52,10 @@ fuzz_target!(|data: &[u8]| {
         "DoQ protocol framing/padding invariant failed: {doq_res:?}"
     );
 
-    let doh3_res = check_doh3_proto(data);
-    assert!(
-        doh3_res.is_ok(),
-        "DoH3 protocol framing/control/response invariant failed: {doh3_res:?}"
-    );
+    let doh3_head = check_doh3_proto(data).unwrap_or_else(|err| {
+        panic!("DoH3 protocol framing/control/response invariant failed: {err}");
+    });
+    check_doh3_stream_reset_invariants(data, doh3_head);
 
     if let Ok(text) = std::str::from_utf8(data) {
         let res = check_name_from_ascii(text);
@@ -62,6 +64,35 @@ fuzz_target!(|data: &[u8]| {
 
     fuzz_structured(data);
 });
+
+fn check_doh3_stream_reset_invariants(data: &[u8], received_response_head: bool) {
+    let phase = if received_response_head {
+        DohRequestPhase::AfterHeaders
+    } else {
+        DohRequestPhase::BeforeHeaders
+    };
+    let mut raw_code_bytes = [0u8; 8];
+    let copy_len = data.len().min(8);
+    raw_code_bytes[..copy_len].copy_from_slice(&data[..copy_len]);
+    let raw_code = u64::from_be_bytes(raw_code_bytes);
+    let rejected_retry = classify_doh3_stream_reset_retry(FUZZ_H3_REQUEST_REJECTED_CODE, phase);
+    let expected_rejected = if received_response_head {
+        RetryDisposition::Terminal
+    } else {
+        RetryDisposition::Retryable
+    };
+    assert_eq!(
+        rejected_retry, expected_rejected,
+        "DoH3 H3_REQUEST_REJECTED retry classification disagreed with decoded header phase"
+    );
+    if raw_code != FUZZ_H3_REQUEST_REJECTED_CODE {
+        assert_eq!(
+            classify_doh3_stream_reset_retry(raw_code, phase),
+            RetryDisposition::Terminal,
+            "non-H3_REQUEST_REJECTED DoH3 stream reset was marked retryable"
+        );
+    }
+}
 
 fn fuzz_structured(data: &[u8]) {
     let mut u = Unstructured::new(data);

@@ -55,10 +55,12 @@ pub(crate) enum H2ConnState {
     Closed,
 }
 
-/// Request lifecycle phase when an HTTP/2 DoH error occurred.
+/// Request lifecycle phase when an HTTP/2 or HTTP/3 DoH error occurred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DohRequestPhase {
+pub enum DohRequestPhase {
+    /// No response headers (interim or final) have been received yet.
     BeforeHeaders,
+    /// At least one interim or final response header block has been decoded.
     AfterHeaders,
 }
 

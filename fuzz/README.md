@@ -363,18 +363,22 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   stale-round rejection, `confirmed_empty` pinning, and policy-bounded refresh
   scheduling.
 - `fuzz_dns_driver_pool`: fuzzes internal Sans-IO `aioduct::dns::proto::framed`
-  (`FramedDnsMachine`) and `aioduct::dns::proto::pool` (`MuxPoolBucket`,
+  (`FramedDnsMachine`), `aioduct::dns::proto::pool` (`MuxPoolBucket`,
   `DohPoolBucket`, `IdlePoolBucket`, `FramedAttemptPolicy`,
-  `QuicAttemptPolicy`, `DohAttemptPolicy`, `InlineKeepAliveAttemptPolicy`)
-  directly alongside `aioduct::dns::driver::pool` (`FramedMuxDriver`,
+  `QuicAttemptPolicy`, `DohAttemptPolicy`, `InlineKeepAliveAttemptPolicy`), and
+  `aioduct::dns::proto::pool_conn` (`QuicConnLiveness`, `QuicDriverLifecycle`,
+  `DohH2Activity`, `DohH2DriverMachine`, idle-freshness and QUIC idle-window
+  bounds) directly alongside `aioduct::dns::driver::pool` (`FramedMuxDriver`,
   `FramedMuxHandle`, `DialSlot`, `DialLeaderGuard`, `ShutdownSignal`,
   `ReplyChannel`, and idle LRU cache) over pure shadow-oracle transitions and an
   in-memory chunked/fault-injecting stream with deterministic clock verifying
   RFC 7766 §6.2.1/§6.2.2/§6.2.3/§6.2.4/§7, RFC 7858 §3.4, RFC 8484 §5.2,
-  RFC 9113 §8.7, RFC 9114 §4.1.1, and RFC 9250 §4.4 pipelining, TXID
-  collision deferral, out-of-order demuxing, orphan tainting/recovery, 3-tier
-  LRU eviction, `touch_seq` overflow renormalization, exact conn/H2/H1/dial
-  handle conservation, retry/fallback/eviction policies, bounded shutdown
+  RFC 9113 §6.8/§8.7, RFC 9114 §4.1.1, and RFC 9250 §4.3.2/§4.4/§5.8
+  pipelining, TXID collision deferral, out-of-order demuxing, orphan
+  tainting/recovery, 3-tier LRU eviction, `touch_seq` overflow renormalization,
+  exact conn/H2/H1/dial handle conservation, stream-credit exhaustion,
+  consecutive-reset circuit breaking, `GOAWAY` drain-grace and idle-eviction
+  race transitions, retry/fallback/eviction policies, bounded shutdown
   eviction, single-flight leader-cancel wakeups, and LRU/TTL bounds.
 - `fuzz_dns_engine_and_doh_pool`: fuzzes internal `aioduct::dns::driver::engine`
   (`run_resolve`, `drive_endpoints`, including RFC 6762 dual-stack mDNS

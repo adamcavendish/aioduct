@@ -47,6 +47,7 @@ use windows_sys::Win32::Networking::WinSock::{WSAEMSGSIZE, WSAENOBUFS};
 
 use super::transport::{DnsTransport, UDP_RECV_BUF_LEN, map_connect_error, map_io_error};
 use crate::core::time::{MonoTime, Timeline};
+use crate::dns::proto::pool_conn::clamp_dns_quic_idle_timeout;
 use crate::dns::{DnsError, DnsQuicKind, DnsTlsKind};
 use crate::error::HttpProtocolError;
 use crate::quic::QuinnInstantBridge;
@@ -62,13 +63,6 @@ const MAX_STATELESS_TX_QUEUE: usize = 8;
 
 /// Maximum best-effort transmits flushed when closing a QUIC connection locally.
 pub(super) const MAX_CLOSE_FLUSH_PACKETS: usize = 2;
-
-/// Upper bound on QUIC `max_idle_timeout` passed into `quinn-proto` (365 days).
-///
-/// Stays far below host `Instant` overflow limits on macOS (`~584 yr`), Linux,
-/// and Windows while remaining comfortably above `MAX_SLEEP_SEGMENT` (24 days)
-/// so multi-segment pool idle timers exercise full segmentation.
-const MAX_DNS_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(365 * 86_400);
 
 /// Default QUIC idle timeout for unpooled inline DNS-over-QUIC / DoH3 exchanges.
 pub(super) const DEFAULT_INLINE_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -138,24 +132,6 @@ pub(super) fn read_dns_quic_chunk(proto: &mut DnsQuicProto, id: StreamId) -> Dns
         Ok(None) => DnsQuicChunk::Fin,
         Err(ReadError::Blocked) => DnsQuicChunk::Blocked,
         Err(ReadError::Reset(code)) => DnsQuicChunk::Reset(code),
-    }
-}
-
-/// Clamp a DNS QUIC idle timeout into `1 ms..=MAX_DNS_QUIC_IDLE_TIMEOUT` so
-/// `quinn-proto`'s internal `now + dt` idle timer can never overflow host
-/// `Instant`, and both transport negotiation and pool idle accounting agree.
-pub(super) fn clamp_dns_quic_idle_timeout(idle_timeout: Duration) -> Duration {
-    idle_timeout.clamp(Duration::from_millis(1), MAX_DNS_QUIC_IDLE_TIMEOUT)
-}
-
-/// Compute the usable idle safety margin below `idle_timeout` for pooled QUIC
-/// connection reuse (RFC 9250 §4.4 / RFC 9000 §10.1).
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
-pub(super) fn compute_usable_quic_idle_window(idle_timeout: Duration) -> Duration {
-    if idle_timeout >= Duration::from_secs(2) {
-        idle_timeout.saturating_sub(Duration::from_secs(1))
-    } else {
-        idle_timeout / 2
     }
 }
 

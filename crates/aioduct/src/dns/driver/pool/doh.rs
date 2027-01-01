@@ -94,7 +94,7 @@ use crate::dns::driver::doh_http::{
     test,
     feature = "__fuzz"
 ))]
-use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
+use crate::dns::driver::engine::ArmedMonoSleep;
 use crate::dns::driver::transport::DnsTransport;
 use crate::dns::proto::doh::{DohExchangeReply, classify_doh_retry, classify_h2_pre_header_retry};
 #[cfg(any(
@@ -107,6 +107,18 @@ use crate::dns::proto::doh::{DohExchangeReply, classify_doh_retry, classify_h2_p
 use crate::dns::proto::doh::{
     DohRequestPhase, H2ConnState, append_bounded_dns_chunk, classify_h2_error, finalize_doh_reply,
     validate_doh_response_head,
+};
+use crate::dns::proto::pool_conn::is_idle_fresh;
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+use crate::dns::proto::pool_conn::{
+    DOH_H2_DRAIN_GRACE, DohH2Activity, DohH2Admission, DohH2DriverAction, DohH2DriverMachine,
+    DohH2IdleEvictOutcome,
 };
 use crate::error::AioductError;
 #[cfg(any(
@@ -130,17 +142,6 @@ use crate::h2_transport::{FnNowH2Clock, H2Connection, H2Driver, H2SendOutcome};
     feature = "__fuzz"
 ))]
 const DOH_HTTP2_POOL_CONN_WINDOW_BYTES: u32 = 1024 * 1024;
-
-/// Maximum grace period a draining pooled DoH HTTP/2 driver waits for in-flight
-/// streams and wire close after admission closes (`GOAWAY` or handle eviction).
-#[cfg(any(
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-const DOH_H2_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 /// Pool lookup key for DNS-over-HTTPS connections.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -221,9 +222,8 @@ impl<T> DohSendOutcome<T> {
     feature = "__fuzz"
 ))]
 struct H2ActivityState {
-    active_streams: usize,
+    lifecycle: DohH2Activity,
     timeline: Timeline,
-    last_activity: MonoTime,
     driver_waker: Option<Waker>,
 }
 
@@ -279,14 +279,15 @@ impl PooledH2Handle {
         if !self.is_usable() {
             return None;
         }
-        let limit = max_in_flight.max(1);
         let waker = {
             let mut st = self.activity.lock();
-            if st.active_streams >= limit {
+            let timeline = st.timeline;
+            if !st
+                .lifecycle
+                .try_acquire_slot_with(max_in_flight, || timeline.at(T::now()))
+            {
                 return None;
             }
-            st.active_streams = st.active_streams.saturating_add(1);
-            st.last_activity = st.timeline.at(T::now());
             st.driver_waker.take()
         };
         Some((
@@ -332,8 +333,8 @@ impl<T: DnsTransport> ActiveStreamGuard<T> {
     fn enter(activity: &Arc<Mutex<H2ActivityState>>) -> Self {
         let waker = {
             let mut st = activity.lock();
-            st.active_streams = st.active_streams.saturating_add(1);
-            st.last_activity = st.timeline.at(T::now());
+            let now = st.timeline.at(T::now());
+            st.lifecycle.enter_slot(now);
             st.driver_waker.take()
         };
         if let Some(waker) = waker {
@@ -357,8 +358,8 @@ impl<T: DnsTransport> Drop for ActiveStreamGuard<T> {
     fn drop(&mut self) {
         let waker = {
             let mut st = self.activity.lock();
-            st.active_streams = st.active_streams.saturating_sub(1);
-            st.last_activity = st.timeline.at(T::now());
+            let now = st.timeline.at(T::now());
+            st.lifecycle.release_slot(now);
             st.driver_waker.take()
         };
         if let Some(waker) = waker {
@@ -447,9 +448,8 @@ where
 
     let id = next_pool_id();
     let activity = Arc::new(Mutex::new(H2ActivityState {
-        active_streams: 0,
+        lifecycle: DohH2Activity::new(timeline.at(T::now())),
         timeline,
-        last_activity: timeline.at(T::now()),
         driver_waker: None,
     }));
     // Hold only `Arc<H2Control>` (not a cloned `H2Connection`) so dropping all
@@ -482,6 +482,49 @@ where
     test,
     feature = "__fuzz"
 ))]
+struct H2DriverRuntime<S, T, Evict>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    T: DnsTransport,
+    Evict: FnOnce(u64) + 'static,
+{
+    // Declared before `conn` so drop-triggered cancellation also evicts the
+    // handle from the pool before tearing down the HTTP/2 transport.
+    evict_guard: EvictOnDrop<Evict>,
+    conn: Option<H2Driver<DnsTransportH2Clock<T>, S, Full<Bytes>>>,
+    idle_sleep: ArmedMonoSleep<T>,
+    drain_sleep: ArmedMonoSleep<T>,
+}
+
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+impl<S, T, Evict> H2DriverRuntime<S, T, Evict>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    T: DnsTransport,
+    Evict: FnOnce(u64) + 'static,
+{
+    fn teardown(&mut self) -> Poll<()> {
+        self.evict_guard.evict_now();
+        self.conn = None;
+        self.idle_sleep.clear();
+        self.drain_sleep.clear();
+        Poll::Ready(())
+    }
+}
+
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 #[allow(clippy::too_many_arguments)]
 fn run_h2_driver<S, T, Evict>(
     conn: H2Driver<DnsTransportH2Clock<T>, S, Full<Bytes>>,
@@ -498,134 +541,90 @@ where
     T: DnsTransport,
     Evict: FnOnce(u64) + 'static,
 {
-    // Construct the eviction guard and shutdown subscription outside the
-    // `async move` block so they live in State 0 of the returned future and
-    // run `on_evict(id)` even if the spawned future is dropped before its
-    // first poll.
-    let mut evict_guard = EvictOnDrop {
-        id,
-        on_evict: Some(on_evict),
+    // Construct the driver runtime (owning `evict_guard`) and shutdown
+    // subscription outside the `async move` block so they live in State 0 of
+    // the returned future and run `on_evict(id)` even if the spawned future is
+    // dropped before its first poll.
+    let mut rt = H2DriverRuntime {
+        evict_guard: EvictOnDrop {
+            id,
+            on_evict: Some(on_evict),
+        },
+        conn: Some(conn),
+        idle_sleep: ArmedMonoSleep::<T>::new(),
+        drain_sleep: ArmedMonoSleep::<T>::new(),
     };
     let shutdown_sub = ShutdownSubscription::new(shutdown);
 
     async move {
-        let mut conn = Some(conn);
-        let mut idle_sleep: Option<(MonoTime, Pin<Box<SleepUntilMono<T>>>)> = None;
-        let mut drain_sleep: Option<Pin<Box<SleepUntilMono<T>>>> = None;
-        let mut evicted_for_idle = false;
+        let mut machine = DohH2DriverMachine::new(idle_timeout, DOH_H2_DRAIN_GRACE);
 
         poll_fn(|cx| {
             if shutdown_sub.poll_triggered(cx) {
-                conn = None;
-                idle_sleep = None;
-                drain_sleep = None;
-                evict_guard.evict_now();
-                return Poll::Ready(());
+                return rt.teardown();
             }
 
-            if let Some(driver) = conn.as_mut()
+            if let Some(driver) = rt.conn.as_mut()
                 && Pin::new(driver).poll(cx).is_ready()
             {
-                conn = None;
-                idle_sleep = None;
-                drain_sleep = None;
-                evict_guard.evict_now();
-                return Poll::Ready(());
+                return rt.teardown();
             }
 
-            // RFC 9113 §6.8: if the server sent GOAWAY or all external handles
-            // dropped (including after an idle-eviction race), retire this
-            // connection from the pool immediately and bound remaining drain
-            // time by `DOH_H2_DRAIN_GRACE` so neither a stalled peer stream nor
-            // a blackholed socket can leak the background driver task.
-            if !control.is_accepting() {
-                evict_guard.evict_now();
-                idle_sleep = None;
-                let active_streams = {
-                    let mut st = activity.lock();
-                    st.driver_waker = Some(cx.waker().clone());
-                    st.active_streams
-                };
-                if evicted_for_idle && active_streams == 0 {
-                    conn = None;
-                    drain_sleep = None;
-                    return Poll::Ready(());
-                }
-                if drain_sleep.is_none() {
-                    let deadline = timeline.at(T::now()).saturating_add(DOH_H2_DRAIN_GRACE);
-                    drain_sleep =
-                        Some(Box::pin(MonoDeadline::new(timeline, deadline).sleep::<T>()));
-                }
-                if let Some(sleep) = drain_sleep.as_mut()
-                    && sleep.as_mut().poll(cx).is_ready()
-                {
-                    conn = None;
-                    drain_sleep = None;
-                    return Poll::Ready(());
-                }
-                return Poll::Pending;
-            }
-
-            // If idle eviction already retired this connection from the pool
-            // while a concurrent caller raced into an active stream, keep
-            // driving `conn` until all active streams finish and then exit.
-            if evicted_for_idle {
-                let active_streams = {
-                    let mut st = activity.lock();
-                    st.driver_waker = Some(cx.waker().clone());
-                    st.active_streams
-                };
-                if active_streams == 0 {
-                    conn = None;
-                    drain_sleep = None;
-                    return Poll::Ready(());
-                }
-                return Poll::Pending;
-            }
-
-            let (active_streams, last_activity) = {
+            let admission = if control.is_accepting() {
+                DohH2Admission::Accepting
+            } else {
+                DohH2Admission::ClosedOrGoAway
+            };
+            let snapshot = {
                 let mut st = activity.lock();
                 st.driver_waker = Some(cx.waker().clone());
-                (st.active_streams, st.last_activity)
+                st.lifecycle
+            };
+            let now = timeline.at(T::now());
+
+            let idle_expired = match machine.poll_step(now, admission, snapshot) {
+                DohH2DriverAction::Active | DohH2DriverAction::WaitActiveDrain => {
+                    rt.idle_sleep.clear();
+                    return Poll::Pending;
+                }
+                DohH2DriverAction::Exit => return rt.teardown(),
+                DohH2DriverAction::EvictAndWaitDrainUntil(deadline) => {
+                    rt.evict_guard.evict_now();
+                    rt.idle_sleep.clear();
+                    if rt
+                        .drain_sleep
+                        .poll_deadline(timeline, deadline, cx)
+                        .is_ready()
+                    {
+                        return rt.teardown();
+                    }
+                    return Poll::Pending;
+                }
+                DohH2DriverAction::EvictForIdle => true,
+                DohH2DriverAction::WaitIdleUntil(deadline) => rt
+                    .idle_sleep
+                    .poll_deadline(timeline, deadline, cx)
+                    .is_ready(),
             };
 
-            if active_streams == 0 {
-                let target_deadline = last_activity.saturating_add(idle_timeout);
-                let needs_reset = idle_sleep
-                    .as_ref()
-                    .is_none_or(|(deadline, _)| *deadline != target_deadline);
-                if needs_reset {
-                    idle_sleep = Some((
-                        target_deadline,
-                        Box::pin(MonoDeadline::new(timeline, target_deadline).sleep::<T>()),
-                    ));
-                }
-                if let Some((_, sleep)) = idle_sleep.as_mut()
-                    && sleep.as_mut().poll(cx).is_ready()
-                {
-                    // Evict from the pool before tearing down so no further
-                    // callers can check out this handle, then re-check
-                    // `active_streams` in case a concurrent caller raced in
-                    // between releasing `activity` and eviction.
-                    evict_guard.evict_now();
-                    let raced_active = {
-                        let mut st = activity.lock();
-                        st.driver_waker = Some(cx.waker().clone());
-                        st.active_streams
-                    };
-                    if raced_active == 0 {
-                        conn = None;
-                        idle_sleep = None;
-                        return Poll::Ready(());
-                    }
-                    evicted_for_idle = true;
-                    idle_sleep = None;
-                }
-            } else {
-                idle_sleep = None;
+            if !idle_expired {
+                return Poll::Pending;
             }
 
-            Poll::Pending
+            // Evict from the pool before tearing down so no further callers can
+            // check out this handle, then re-check `active_streams` in case a
+            // concurrent caller raced in between releasing `activity` and eviction.
+            rt.evict_guard.evict_now();
+            let raced_active = {
+                let mut st = activity.lock();
+                st.driver_waker = Some(cx.waker().clone());
+                st.lifecycle.active_streams()
+            };
+            rt.idle_sleep.clear();
+            match machine.on_idle_evicted(raced_active) {
+                DohH2IdleEvictOutcome::Exit => rt.teardown(),
+                DohH2IdleEvictOutcome::WaitActiveDrain => Poll::Pending,
+            }
         })
         .await;
     }
@@ -799,8 +798,7 @@ where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
     pub(super) fn is_expired(&self, now: MonoTime, idle_timeout: Duration) -> bool {
-        now.checked_duration_since(self.last_used)
-            .is_none_or(|age| age >= idle_timeout)
+        !is_idle_fresh(self.last_used, now, idle_timeout)
     }
 
     #[cfg(feature = "doh")]
@@ -961,10 +959,7 @@ where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
     pub(super) fn is_usable(&self, now: MonoTime, idle_timeout: Duration) -> bool {
-        !self.sender.is_closed()
-            && now
-                .checked_duration_since(self.last_used)
-                .is_some_and(|age| age < idle_timeout)
+        !self.sender.is_closed() && is_idle_fresh(self.last_used, now, idle_timeout)
     }
 
     #[cfg(feature = "doh")]

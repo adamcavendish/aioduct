@@ -28,6 +28,7 @@ pub(crate) mod doh3;
 pub(crate) mod doq;
 pub(crate) mod framed;
 pub(crate) mod pool;
+pub(crate) mod pool_conn;
 
 use std::io::ErrorKind;
 
@@ -52,8 +53,10 @@ pub(crate) enum ConnReuse {
 /// Whether a failed pooled DNS exchange attempt may be retried transparently on
 /// a fresh connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RetryDisposition {
+pub enum RetryDisposition {
+    /// One transparent retry on a fresh connection is safe.
     Retryable,
+    /// Failure must surface immediately without retrying on a fresh connection.
     Terminal,
 }
 

@@ -18,8 +18,8 @@ use http::{HeaderMap, HeaderValue, Method};
 #[cfg(test)]
 use super::doh::MAX_DOH_RESPONSE_BYTES;
 use super::doh::{
-    DOH_MEDIA_TYPE, DohExchangeReply, append_bounded_dns_chunk, finalize_doh_reply,
-    validate_doh_query_packet_len, validate_doh_response_head,
+    DOH_MEDIA_TYPE, DohExchangeReply, DohRequestPhase, append_bounded_dns_chunk,
+    finalize_doh_reply, validate_doh_query_packet_len, validate_doh_response_head,
 };
 use super::{ConnReuse, QUIC_TRANSPORT_NO_ERROR, RetryDisposition, is_retryable_reused_io_kind};
 use crate::dns::DnsQuicKind;
@@ -121,6 +121,38 @@ pub(crate) fn classify_doh3_connection_retry(
         | DnsError::DnssecValidation(_)
         | DnsError::UnsupportedTransport
         | DnsError::AllServersFailed { .. } => RetryDisposition::Terminal,
+    }
+}
+
+/// RFC 9114 §8.1 `H3_REQUEST_REJECTED` raw application error code (`0x010b`)
+/// exposed solely for fuzz targets.
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub const FUZZ_H3_REQUEST_REJECTED_CODE: u64 = H3ErrorCode::H3_REQUEST_REJECTED.value();
+
+/// Classify whether a peer QUIC `RESET_STREAM` on a DoH3 request stream
+/// permits one transparent retry on a fresh or existing HTTP/3 connection
+/// (RFC 9114 §§4.1.1, 8.1).
+///
+/// `H3_REQUEST_REJECTED` (`0x010b`) received before any response headers
+/// guarantees the server performed no application processing, so one retry is
+/// safe regardless of [`ConnReuse`]; all other stream resets remain terminal.
+pub fn classify_doh3_stream_reset_retry(raw_code: u64, phase: DohRequestPhase) -> RetryDisposition {
+    //= references/rfc/rfc9114.txt#section-4.1.1
+    //# When the server cancels a request without performing any application
+    //# processing, the request is considered "rejected".  The server SHOULD
+    //# abort its response stream with the error code H3_REQUEST_REJECTED.
+    //# In this context, "processed" means that some data from the stream was
+    //# passed to some higher layer of software that might have taken some
+    //# action as a result.  The client can treat requests rejected by the
+    //# server as though they had never been sent at all, thereby allowing
+    //# them to be retried later.
+    if raw_code == H3ErrorCode::H3_REQUEST_REJECTED.value()
+        && phase == DohRequestPhase::BeforeHeaders
+    {
+        RetryDisposition::Retryable
+    } else {
+        RetryDisposition::Terminal
     }
 }
 
@@ -667,7 +699,7 @@ pub(crate) mod fuzz_harness {
     /// Fuzz RFC 8484 DoH3 request encoding, chunk-invariant HTTP/3 response
     /// decoding, and peer unidirectional control/QPACK stream state transitions
     /// without panics or unbounded allocations.
-    pub fn check_doh3_proto(data: &[u8]) -> Result<(), String> {
+    pub fn check_doh3_proto(data: &[u8]) -> Result<bool, String> {
         let endpoint = parse_doh_endpoint_url("https://dns.fuzz.test/dns-query")
             .map_err(|err| format!("static fuzz endpoint failed: {err}"))?;
 
@@ -730,7 +762,7 @@ pub(crate) mod fuzz_harness {
             }
             stream_idx += 1;
         }
-        Ok(())
+        Ok(whole_head)
     }
 
     fn decode_all_chunks(
@@ -1274,5 +1306,41 @@ mod tests {
             classify_doh3_connection_retry(&bad_status, ConnReuse::Reused),
             RetryDisposition::Terminal
         );
+
+        //= references/rfc/rfc9114.txt#section-4.1.1
+        //= type=test
+        //# When the server cancels a request without performing any application
+        //# processing, the request is considered "rejected".  The server SHOULD
+        //# abort its response stream with the error code H3_REQUEST_REJECTED.
+        //# In this context, "processed" means that some data from the stream was
+        //# passed to some higher layer of software that might have taken some
+        //# action as a result.  The client can treat requests rejected by the
+        //# server as though they had never been sent at all, thereby allowing
+        //# them to be retried later.
+        assert_eq!(
+            classify_doh3_stream_reset_retry(
+                H3ErrorCode::H3_REQUEST_REJECTED.value(),
+                DohRequestPhase::BeforeHeaders
+            ),
+            RetryDisposition::Retryable
+        );
+        assert_eq!(
+            classify_doh3_stream_reset_retry(
+                H3ErrorCode::H3_REQUEST_REJECTED.value(),
+                DohRequestPhase::AfterHeaders
+            ),
+            RetryDisposition::Terminal
+        );
+        for code in [
+            H3ErrorCode::H3_NO_ERROR.value(),
+            H3ErrorCode::H3_REQUEST_CANCELLED.value(),
+            H3ErrorCode::H3_VERSION_FALLBACK.value(),
+            0xdead_beef,
+        ] {
+            assert_eq!(
+                classify_doh3_stream_reset_retry(code, DohRequestPhase::BeforeHeaders),
+                RetryDisposition::Terminal
+            );
+        }
     }
 }
