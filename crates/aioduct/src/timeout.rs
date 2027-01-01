@@ -1528,8 +1528,10 @@ pub(crate) mod fuzz_harness {
                                     completed_at_ns = Some(clock.now_ns());
                                 }
                             }
-                            Poll::Ready(Some(Ok(_))) => {
-                                if body.is_end_stream() && completed_at_ns.is_none() {
+                            Poll::Ready(Some(Ok(frame))) => {
+                                if (frame.is_trailers() || body.is_end_stream())
+                                    && completed_at_ns.is_none()
+                                {
                                     completed_at_ns = Some(clock.now_ns());
                                 }
                             }
@@ -2438,5 +2440,22 @@ mod tests {
                 Some(emitted_at.saturating_add(Duration::from_secs(2)))
             );
         });
+    }
+
+    #[cfg(feature = "__fuzz")]
+    #[test]
+    fn first_byte_fuzz_harness_tracks_trailers_before_eof() {
+        let events = [
+            fuzz_harness::FuzzBodyEvent::Trailers(vec![("x-checksum".to_owned(), "v1".to_owned())]),
+            fuzz_harness::FuzzBodyEvent::Pending,
+        ];
+        let ops = [
+            fuzz_harness::FuzzFirstByteOp::PollBody,
+            fuzz_harness::FuzzFirstByteOp::AdvanceNanos(1_000),
+            fuzz_harness::FuzzFirstByteOp::PollExpired,
+        ];
+        for local_mode in [false, true] {
+            fuzz_harness::run_first_byte_sequence(local_mode, 1_000, false, &events, &ops);
+        }
     }
 }
