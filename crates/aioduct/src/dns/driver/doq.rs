@@ -53,7 +53,8 @@ pub(super) const REASON_UNEXPECTED_STOP_SENDING: &[u8] = b"unexpected STOP_SENDI
 pub(super) const REASON_UNEXPECTED_SERVER_STREAM: &[u8] = b"unexpected server stream";
 
 /// Construct a hardened `quinn_proto::TransportConfig` for RFC 9250 DoQ:
-/// - Negotiates `idle_timeout` (clamped via [`super::quic::clamp_dns_quic_idle_timeout`]) without
+/// - Negotiates `idle_timeout` (clamped via
+///   [`crate::dns::proto::pool_conn::clamp_dns_quic_idle_timeout`]) without
 ///   spurious keep-alive probes (RFC 9250 §§4.4, 5.5.2)
 /// - Advertises 0 server-initiated bidi/uni streams (enforced at the QUIC
 ///   transport layer via `STREAM_LIMIT_ERROR` per RFC 9000 §4.6, backed by

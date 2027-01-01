@@ -8,12 +8,12 @@
 //! in the pure Sans-IO [`crate::dns::proto::framed::FramedDnsMachine`]. This
 //! module owns only the async `hyper::rt::Read + hyper::rt::Write` stream,
 //! lock-guarded submission queue, synchronous caller-drop orphan flag,
-//! [`SleepUntilMono`] timer, and [`ShutdownSubscription`].
+//! [`ArmedMonoSleep`] timer, and [`ShutdownSubscription`].
 
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::future::{Future, poll_fn};
+use std::future::poll_fn;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -27,9 +27,10 @@ use parking_lot::Mutex;
 use super::sync::{ReplySender, ShutdownSignal, ShutdownSubscription, next_pool_id, reply_channel};
 use crate::core::time::{MonoTime, Timeline};
 use crate::dns::DnsError;
-use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
+use crate::dns::driver::engine::ArmedMonoSleep;
 use crate::dns::driver::transport::{DnsTransport, map_io_error, map_read_error};
 use crate::dns::proto::framed::{FramedDnsEvent, FramedDnsMachine, FramedDnsQuery, FramedQueryId};
+use crate::dns::proto::pool_conn::TimerDeadline;
 use crate::dns::proto::{ConnReuse, RetryDisposition};
 
 /// Maximum consecutive ready passes inside one `poll()` before cooperatively
@@ -214,7 +215,7 @@ where
         machine: FramedDnsMachine::new(MonoTime::ZERO, idle_timeout, max_in_flight),
         slots: HashMap::new(),
         timeline,
-        idle_sleep: None,
+        idle_sleep: ArmedMonoSleep::new(),
         shutdown: ShutdownSubscription::new(shutdown),
         on_evict: Some(on_evict),
         closed_and_evicted: false,
@@ -237,7 +238,7 @@ where
     machine: FramedDnsMachine,
     slots: HashMap<FramedQueryId, DriverSlot>,
     timeline: Timeline,
-    idle_sleep: Option<(MonoTime, Pin<Box<SleepUntilMono<T>>>)>,
+    idle_sleep: ArmedMonoSleep<T>,
     shutdown: ShutdownSubscription,
     on_evict: Option<E>,
     closed_and_evicted: bool,
@@ -320,18 +321,10 @@ where
 
             // Arm, refresh, or clear idle timeout sleep per `machine.idle_deadline()`.
             if let Some(deadline) = self.machine.idle_deadline() {
-                let rearm = self
+                if self
                     .idle_sleep
-                    .as_ref()
-                    .is_none_or(|(armed, _)| *armed != deadline);
-                if rearm {
-                    self.idle_sleep = Some((
-                        deadline,
-                        Box::pin(MonoDeadline::new(self.timeline, deadline).sleep::<T>()),
-                    ));
-                }
-                if let Some((_, sleep)) = self.idle_sleep.as_mut()
-                    && sleep.as_mut().poll(cx).is_ready()
+                    .poll_deadline(self.timeline, TimerDeadline::At(deadline), cx)
+                    .is_ready()
                 {
                     let now = self.timeline.at(T::now()).max(deadline);
                     if self.machine.on_timeout(now) {
@@ -340,7 +333,7 @@ where
                     }
                 }
             } else {
-                self.idle_sleep = None;
+                self.idle_sleep.clear();
             }
 
             if !progressed {

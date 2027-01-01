@@ -27,6 +27,7 @@ use std::hash::Hash;
 use std::time::Duration;
 
 use super::framed::is_retryable_framed_close;
+use super::pool_conn::is_idle_fresh;
 use super::{ConnReuse, H2ConnAction, RetryDisposition};
 use crate::core::time::MonoTime;
 use crate::dns::DnsError;
@@ -944,8 +945,7 @@ where
         //# established using some other signalling mechanism, for example,
         //# [edns-tcp-keepalive].
         self.pop_usable(key, |_, last_used| {
-            now.checked_duration_since(last_used)
-                .is_some_and(|age| age < idle_timeout)
+            is_idle_fresh(last_used, now, idle_timeout)
         })
     }
 

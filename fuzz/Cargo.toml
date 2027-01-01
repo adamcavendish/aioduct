@@ -349,7 +349,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_dns_driver_pool"
-path = "fuzz_targets/fuzz_dns_driver_pool.rs"
+path = "fuzz_targets/fuzz_dns_driver_pool/main.rs"
 test = false
 doc = false
 bench = false

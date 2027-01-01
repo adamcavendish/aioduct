@@ -2351,6 +2351,12 @@ SPECIFICATION: references/rfc/rfc8985.txt
     TEXT[!MUST,implementation,test]:    ACK was lost for congestion control purposes.
 
 SPECIFICATION: references/rfc/rfc9000.txt
+  SECTION: [Idle Timeout](#section-10.1)
+    TEXT[implementation,test]:    Each endpoint advertises a max_idle_timeout, but the effective value
+    TEXT[implementation,test]:    at an endpoint is computed as the minimum of the two advertised
+    TEXT[implementation,test]:    values (or the sole advertised value, if only one endpoint advertises
+    TEXT[implementation,test]:    a non-zero value).
+
   SECTION: [Draining Connection State](#section-10.2.2)
     TEXT[!MUST,implementation,test]: While otherwise identical to the closing state, an
     TEXT[!MUST,implementation,test]:    endpoint in the draining state MUST NOT send any packets.
@@ -3691,6 +3697,14 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!SHOULD,implementation,test]:    implementation resets the sending parts of streams and aborts reading
     TEXT[!SHOULD,implementation,test]:    on the receiving parts of streams; see Section 2.4 of
     TEXT[!SHOULD,implementation,test]:    [QUIC-TRANSPORT].
+    TEXT[!SHOULD,implementation,test]:    When the server cancels a request without performing any application
+    TEXT[!SHOULD,implementation,test]:    processing, the request is considered "rejected".  The server SHOULD
+    TEXT[!SHOULD,implementation,test]:    abort its response stream with the error code H3_REQUEST_REJECTED.
+    TEXT[!SHOULD,implementation,test]:    In this context, "processed" means that some data from the stream was
+    TEXT[!SHOULD,implementation,test]:    passed to some higher layer of software that might have taken some
+    TEXT[!SHOULD,implementation,test]:    action as a result.  The client can treat requests rejected by the
+    TEXT[!SHOULD,implementation,test]:    server as though they had never been sent at all, thereby allowing
+    TEXT[!SHOULD,implementation,test]:    them to be retried later.
     TEXT[!MUST,implementation,test]:    Client SHOULD use the error code H3_REQUEST_CANCELLED to cancel
     TEXT[!MUST,implementation,test]:    requests.  Upon receipt of this error code, a server MAY abruptly
     TEXT[!MUST,implementation,test]:    terminate the response using the error code H3_REQUEST_REJECTED if no
@@ -3978,6 +3992,9 @@ SPECIFICATION: references/rfc/rfc9250.txt
     TEXT[!MUST,implementation,test]:    error, it SHOULD issue a QUIC RESET_STREAM frame.  The error code
     TEXT[!MUST,implementation,test]:    SHOULD be set to DOQ_INTERNAL_ERROR.  The corresponding DNS
     TEXT[!MUST,implementation,test]:    transaction MUST be abandoned.
+    TEXT[!MAY,implementation,test]: Clients MAY limit the number of
+    TEXT[!MAY,implementation,test]:    unsolicited QUIC RESET_STREAM frames received on a connection before
+    TEXT[!MAY,implementation,test]:    choosing to close the connection.
 
   SECTION: [Protocol Errors](#section-4.3.3)
     TEXT[!SHOULD,implementation,test]:    *  a client or server receives a message with a non-zero Message ID

@@ -165,6 +165,11 @@ pub mod dns_framed_proto {
     };
 }
 
+pub mod dns_pool_conn_proto {
+    pub use crate::core::time::MonoTime;
+    pub use crate::dns::proto::pool_conn::*;
+}
+
 pub mod dns_pool_proto {
     pub use crate::dns::proto::pool::fuzz_harness::{
         FuzzDohPoolOp, FuzzIdlePoolOp, FuzzMuxPoolOp, FuzzPolicyOp, check_attempt_policies,
@@ -260,7 +265,12 @@ pub mod doh_response {
 }
 
 pub mod doh3_proto {
+    pub use crate::dns::proto::RetryDisposition;
+    pub use crate::dns::proto::doh::DohRequestPhase;
     pub use crate::dns::proto::doh3::fuzz_harness::check_doh3_proto;
+    pub use crate::dns::proto::doh3::{
+        FUZZ_H3_REQUEST_REJECTED_CODE, classify_doh3_stream_reset_retry,
+    };
 }
 
 pub mod doq_proto {

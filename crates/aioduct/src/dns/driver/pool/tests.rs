@@ -4435,7 +4435,7 @@ mod doq_pool_tests {
                 "RFC 9250 §4.3.4: RESET_STREAM(DOQ_PROTOCOL_ERROR) must not abort the connection"
             );
 
-            // 2. Seven more consecutive RESET_STREAMs hit MAX_CONSECUTIVE_STREAM_RESETS (8)
+            // 2. Seven more consecutive RESET_STREAMs hit MAX_CONSECUTIVE_QUIC_STREAM_RESETS (8)
             //    and trigger graceful close + eviction.
             for _ in 0..7 {
                 let err = rt
@@ -4462,7 +4462,7 @@ mod doq_pool_tests {
             rt.run_until_stalled();
             assert!(
                 stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR),
-                "reaching MAX_CONSECUTIVE_STREAM_RESETS must gracefully close connection"
+                "reaching MAX_CONSECUTIVE_QUIC_STREAM_RESETS must gracefully close connection"
             );
 
             // 3. Subsequent healthy query opens connection #2 and succeeds.
@@ -5648,7 +5648,7 @@ mod doh3_pool_tests {
 
         // 2. Transparent pool retry on H3_REQUEST_REJECTED (0x010b) and GOAWAY(0);
         //    terminal non-retry on H3_VERSION_FALLBACK (0x0110) and H3_INTERNAL_ERROR,
-        //    plus MAX_CONSECUTIVE_STREAM_RESETS (8) eviction.
+        //    plus MAX_CONSECUTIVE_QUIC_STREAM_RESETS (8) eviction.
         FakeRuntime::enter(|rt| {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
@@ -5732,7 +5732,7 @@ mod doh3_pool_tests {
             );
             assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
 
-            // 7 more consecutive RESET_STREAMs (total 8) trigger MAX_CONSECUTIVE_STREAM_RESETS
+            // 7 more consecutive RESET_STREAMs (total 8) trigger MAX_CONSECUTIVE_QUIC_STREAM_RESETS
             // graceful close + eviction so the next healthy query opens Conn #2!
             for _ in 0..7 {
                 let err = rt
@@ -6531,7 +6531,7 @@ mod doh3_pool_tests {
             rt.run_until_stalled();
         });
 
-        // 5. `MAX_CONSECUTIVE_STREAM_RESETS` retires Conn #1 gracefully WITHOUT
+        // 5. `MAX_CONSECUTIVE_QUIC_STREAM_RESETS` retires Conn #1 gracefully WITHOUT
         //    aborting a healthy active sibling stream: sibling finishes cleanly,
         //    Conn #1 then closes with H3_NO_ERROR, and the next query opens Conn #2!
         FakeRuntime::enter(|rt| {
@@ -6623,7 +6623,7 @@ mod doh3_pool_tests {
             // have sent CONNECTION_CLOSE yet.
             assert!(
                 sibling_out.lock().is_none(),
-                "MAX_CONSECUTIVE_STREAM_RESETS must retire gracefully without aborting active sibling stream"
+                "MAX_CONSECUTIVE_QUIC_STREAM_RESETS must retire gracefully without aborting active sibling stream"
             );
             assert!(
                 !stats.has_close_code(H3ErrorCode::H3_NO_ERROR.value()),
@@ -6918,7 +6918,7 @@ mod doh3_pool_tests {
             rt.run_until_stalled();
         });
 
-        // 9. When the 8th consecutive `RESET_STREAM` (`MAX_CONSECUTIVE_STREAM_RESETS`)
+        // 9. When the 8th consecutive `RESET_STREAM` (`MAX_CONSECUTIVE_QUIC_STREAM_RESETS`)
         //    is `H3_REQUEST_REJECTED`, retirement MUST be published BEFORE waking the
         //    caller so `execute_pooled_doh3` immediately evicts Conn #1 and retries
         //    cleanly on Conn #2 instead of racing back onto the retiring handle!

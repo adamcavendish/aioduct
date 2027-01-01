@@ -85,6 +85,15 @@ transaction MUST be abandoned.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.2"
+level = "MAY"
+quote = '''
+Clients MAY limit the number of
+unsolicited QUIC RESET_STREAM frames received on a connection before
+choosing to close the connection.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9250.txt#section-4.3.3"
 level = "SHOULD"
 quote = '''

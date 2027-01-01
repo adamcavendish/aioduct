@@ -63,7 +63,8 @@ pub(super) fn h3_code_varint(code: H3ErrorCode) -> VarInt {
 }
 
 /// Construct a hardened `quinn_proto::TransportConfig` for DNS-over-HTTP/3:
-/// - Negotiates `idle_timeout` (clamped via [`super::quic::clamp_dns_quic_idle_timeout`])
+/// - Negotiates `idle_timeout` (clamped via
+///   [`crate::dns::proto::pool_conn::clamp_dns_quic_idle_timeout`])
 ///   without spurious keep-alive probes
 /// - Advertises 0 server-initiated bidirectional streams (RFC 9114 §6.1)
 /// - Advertises bounded server-initiated unidirectional streams for peer
