@@ -13,7 +13,7 @@ mod tests {
         let mut engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
             .build()
             .unwrap();
-        engine.inner.core.resolver = None;
+        engine.inner_mut().core.resolver = None;
         engine
     }
 

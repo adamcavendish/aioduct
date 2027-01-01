@@ -77,7 +77,7 @@ async fn observer_fires_connection_metrics_on_checkin() {
         .unwrap();
     let _ = resp.bytes().await.unwrap();
 
-    let conn_events = obs.conn_events.lock().unwrap();
+    let conn_events = obs.conn_events();
     assert!(
         !conn_events.is_empty(),
         "observer should receive connection metrics events on checkin, got: {conn_events:?}"
@@ -125,7 +125,7 @@ async fn observer_fires_connection_metrics_on_h2_multiplex_clone() {
         .unwrap();
     let _ = resp.bytes().await.unwrap();
 
-    let conn_events = obs.conn_events.lock().unwrap();
+    let conn_events = obs.conn_events();
     assert!(
         !conn_events.is_empty(),
         "observer should receive connection metrics for H2 multiplex"

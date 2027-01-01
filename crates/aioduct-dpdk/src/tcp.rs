@@ -458,7 +458,14 @@ impl<K: SocketConfig> SocketConfig for HybridTcpStream<K> {
     }
 }
 
-type RoutePredicate = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
+pub(crate) type RoutePredicate = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
+
+struct HybridTcpShared {
+    dpdk_cidrs: Box<[Ipv4Cidr]>,
+    route_predicate: Option<RoutePredicate>,
+    dpdk_connects: AtomicUsize,
+    kernel_connects: AtomicUsize,
+}
 
 /// Dual-path TCP connector routing matching IPv4 CIDRs (or a custom endpoint predicate) through
 /// DPDK and transparently falling back to a kernel connector `K` for all other destinations
@@ -471,18 +478,15 @@ type RoutePredicate = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
 pub struct HybridTcpConnector<K> {
     dpdk: DpdkTcpConnector,
     kernel: K,
-    dpdk_cidrs: Arc<[Ipv4Cidr]>,
-    route_predicate: Option<RoutePredicate>,
-    dpdk_connects: Arc<AtomicUsize>,
-    kernel_connects: Arc<AtomicUsize>,
+    shared: Arc<HybridTcpShared>,
 }
 
 impl<K> fmt::Debug for HybridTcpConnector<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HybridTcpConnector")
             .field("dpdk", &self.dpdk)
-            .field("dpdk_cidrs", &self.dpdk_cidrs)
-            .field("has_predicate", &self.route_predicate.is_some())
+            .field("dpdk_cidrs", &self.shared.dpdk_cidrs)
+            .field("has_predicate", &self.shared.route_predicate.is_some())
             .field("dpdk_connects", &self.dpdk_connects())
             .field("kernel_connects", &self.kernel_connects())
             .finish()
@@ -496,10 +500,12 @@ impl<K> HybridTcpConnector<K> {
         Self {
             dpdk: DpdkTcpConnector::new(worker),
             kernel,
-            dpdk_cidrs: Arc::from(dpdk_cidrs),
-            route_predicate: None,
-            dpdk_connects: Arc::new(AtomicUsize::new(0)),
-            kernel_connects: Arc::new(AtomicUsize::new(0)),
+            shared: Arc::new(HybridTcpShared {
+                dpdk_cidrs: dpdk_cidrs.into_boxed_slice(),
+                route_predicate: None,
+                dpdk_connects: AtomicUsize::new(0),
+                kernel_connects: AtomicUsize::new(0),
+            }),
         }
     }
 
@@ -511,34 +517,44 @@ impl<K> HybridTcpConnector<K> {
     where
         F: Fn(SocketAddr) -> bool + Send + Sync + 'static,
     {
+        Self::with_shared_predicate(worker, kernel, Arc::new(predicate))
+    }
+
+    pub(crate) fn with_shared_predicate(
+        worker: WorkerHandle,
+        kernel: K,
+        predicate: RoutePredicate,
+    ) -> Self {
         Self {
             dpdk: DpdkTcpConnector::new(worker),
             kernel,
-            dpdk_cidrs: Arc::from([]),
-            route_predicate: Some(Arc::new(predicate)),
-            dpdk_connects: Arc::new(AtomicUsize::new(0)),
-            kernel_connects: Arc::new(AtomicUsize::new(0)),
+            shared: Arc::new(HybridTcpShared {
+                dpdk_cidrs: Box::default(),
+                route_predicate: Some(predicate),
+                dpdk_connects: AtomicUsize::new(0),
+                kernel_connects: AtomicUsize::new(0),
+            }),
         }
     }
 
     fn should_use_dpdk(&self, addr: SocketAddr) -> bool {
-        if let Some(predicate) = &self.route_predicate {
+        if let Some(predicate) = &self.shared.route_predicate {
             to_ipv4_socket_addr(addr).is_some() && predicate(addr)
         } else {
-            matches_dpdk_target(addr, &self.dpdk_cidrs)
+            matches_dpdk_target(addr, &self.shared.dpdk_cidrs)
         }
     }
 
     /// Return the total number of connection attempts routed to the DPDK TCP path.
     #[must_use]
     pub fn dpdk_connects(&self) -> usize {
-        self.dpdk_connects.load(Ordering::Relaxed)
+        self.shared.dpdk_connects.load(Ordering::Relaxed)
     }
 
     /// Return the total number of connection attempts routed to the kernel fallback connector.
     #[must_use]
     pub fn kernel_connects(&self) -> usize {
-        self.kernel_connects.load(Ordering::Relaxed)
+        self.shared.kernel_connects.load(Ordering::Relaxed)
     }
 }
 
@@ -550,13 +566,13 @@ impl<K: ConnectorLocal> HybridTcpConnector<K> {
         lifetime: TransportLifetime,
     ) -> io::Result<HybridTcpStream<K::Stream>> {
         if self.should_use_dpdk(addr) {
-            self.dpdk_connects.fetch_add(1, Ordering::Relaxed);
+            self.shared.dpdk_connects.fetch_add(1, Ordering::Relaxed);
             self.dpdk
                 .dial(addr, local, lifetime)
                 .await
                 .map(HybridTcpStream::Dpdk)
         } else {
-            self.kernel_connects.fetch_add(1, Ordering::Relaxed);
+            self.shared.kernel_connects.fetch_add(1, Ordering::Relaxed);
             match local {
                 Some(local_ip) => self.kernel.connect_bound(addr, local_ip, lifetime).await,
                 None => self.kernel.connect(addr, lifetime).await,
@@ -597,16 +613,15 @@ impl<K: ConnectorSend> HybridTcpConnector<K> {
         let use_dpdk = self.should_use_dpdk(addr);
         let dpdk = self.dpdk.clone();
         let kernel = self.kernel.clone();
-        let dpdk_connects = Arc::clone(&self.dpdk_connects);
-        let kernel_connects = Arc::clone(&self.kernel_connects);
+        let shared = Arc::clone(&self.shared);
         async move {
             if use_dpdk {
-                dpdk_connects.fetch_add(1, Ordering::Relaxed);
+                shared.dpdk_connects.fetch_add(1, Ordering::Relaxed);
                 dpdk.dial(addr, local, lifetime)
                     .await
                     .map(HybridTcpStream::Dpdk)
             } else {
-                kernel_connects.fetch_add(1, Ordering::Relaxed);
+                shared.kernel_connects.fetch_add(1, Ordering::Relaxed);
                 match local {
                     Some(local_ip) => kernel.connect_bound(addr, local_ip, lifetime).await,
                     None => kernel.connect(addr, lifetime).await,

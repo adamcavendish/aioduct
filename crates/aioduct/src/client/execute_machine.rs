@@ -41,7 +41,6 @@ use crate::message_signatures::{MessageSignatureHeaders, PreparedAutomaticMessag
 use crate::mode::{ExecutionMode, SendMode};
 use crate::observer::{ResponseDisposition, ResponseSource};
 use crate::pool::{ProtocolHint, RejectedAlias, RetryPeers};
-use crate::redirect::RedirectPolicy;
 use crate::response::{Response, ResponseBody};
 
 /// Runtime-agnostic request body carrier owned by [`ExecuteMachine`].
@@ -1004,7 +1003,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         if self.recovered_421 {
             request.extensions_mut().insert(super::replay::Recovery421);
         }
-        let replay_bytes_for_stale = if matches!(self.core.redirect_policy, RedirectPolicy::None) {
+        let replay_bytes_for_stale = if self.core.redirect_policy.is_none() {
             hop.body_for_replay.take()
         } else {
             hop.body_for_replay.clone()
@@ -1414,7 +1413,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         if self.defaults_deferred
             && resp.status().is_redirection()
             && resp.status() != StatusCode::NOT_MODIFIED
-            && !matches!(self.core.redirect_policy, RedirectPolicy::None)
+            && !self.core.redirect_policy.is_none()
         {
             self.materialize_deferred_defaults();
         }
@@ -1774,8 +1773,8 @@ pub(crate) mod fuzz_harness {
             tcp_fast_open: false,
             accept_encoding: AcceptEncoding::default(),
             accept_encoding_header: None,
-            default_headers: Arc::new(HeaderMap::new()),
-            default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+            default_headers: HeaderMap::new(),
+            default_headers_with_accept_encoding: None,
             default_headers_has_framing: false,
             retry: None,
             cookie_jar,

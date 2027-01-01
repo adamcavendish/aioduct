@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 pub(crate) enum EngineRef<'a, E> {
     Borrowed(&'a E),
-    Owned(Box<E>),
+    Owned(Arc<E>),
 }
 
-impl<'a, E: Clone> EngineRef<'a, E> {
+impl<'a, E> EngineRef<'a, E> {
     pub(crate) fn try_clone_for_lifetime(&self) -> EngineRef<'a, E> {
         match self {
             EngineRef::Borrowed(r) => EngineRef::Borrowed(r),
-            EngineRef::Owned(o) => EngineRef::Owned(o.clone()),
+            EngineRef::Owned(o) => EngineRef::Owned(Arc::clone(o)),
         }
     }
 }

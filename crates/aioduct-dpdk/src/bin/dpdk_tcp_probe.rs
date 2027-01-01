@@ -2510,15 +2510,13 @@ async fn execute_ws_upload(
         idx += 1;
     }
     let total_chunks = parts.len();
-    let shard_chunks: Arc<Vec<AtomicU64>> =
-        Arc::new((0..args.workers).map(|_| AtomicU64::new(0)).collect());
-    let shard_bytes: Arc<Vec<AtomicU64>> =
-        Arc::new((0..args.workers).map(|_| AtomicU64::new(0)).collect());
+    let shard_stats: Arc<[(AtomicU64, AtomicU64)]> = (0..args.workers)
+        .map(|_| (AtomicU64::new(0), AtomicU64::new(0)))
+        .collect();
 
     let wall_start = Instant::now();
     let pat = pattern_chunk.clone();
-    let sc = Arc::clone(&shard_chunks);
-    let sb = Arc::clone(&shard_bytes);
+    let stats_ref = Arc::clone(&shard_stats);
     let concurrency = args.workers.saturating_mul(args.streams_per_worker);
     let completed = dpdk_client
         .work_stealing(parts)
@@ -2533,16 +2531,13 @@ async fn execute_ws_upload(
                 let target_port = base_port + shard_idx as u16;
                 let url = format!("{scheme}://{peer_ip}:{target_port}/upload");
                 let pat = pat.clone();
-                let sc = Arc::clone(&sc);
-                let sb = Arc::clone(&sb);
+                let stats_ref = Arc::clone(&stats_ref);
                 async move {
                     let label = format!("ws-c{chunk_idx}-s{shard_idx}");
                     let sent =
                         send_upload_stream(shard.engine(), &url, &pat, len, 1, &label).await?;
-                    if let Some(c) = sc.get(shard_idx) {
+                    if let Some((c, b)) = stats_ref.get(shard_idx) {
                         c.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if let Some(b) = sb.get(shard_idx) {
                         b.fetch_add(sent, Ordering::Relaxed);
                     }
                     Ok::<u64, String>(sent)
@@ -2560,12 +2555,9 @@ async fn execute_ws_upload(
     }
     let st = dpdk_client.stats();
     for s in &st.shards {
-        let c = shard_chunks
-            .get(s.shard_index)
-            .map_or(0, |a| a.load(Ordering::Relaxed));
-        let b = shard_bytes
-            .get(s.shard_index)
-            .map_or(0, |a| a.load(Ordering::Relaxed));
+        let (c, b) = shard_stats.get(s.shard_index).map_or((0, 0), |(c, b)| {
+            (c.load(Ordering::Relaxed), b.load(Ordering::Relaxed))
+        });
         eprintln!(
             "SHARD_{} chunks={} bytes={} dpdk_connects={} kernel_connects={} in_flight={}",
             s.shard_index, c, b, s.dpdk_connects, s.kernel_connects, s.in_flight
@@ -2788,7 +2780,7 @@ fn run_work_stealing_client(env: WorkStealingClientEnv<'_>) -> Result<(), String
         workers.push(worker);
     }
 
-    let shard_cursor = Arc::new(AtomicU64::new(0));
+    let shard_cursor = AtomicU64::new(0);
     let worker_count = args.workers;
     let base_port = args.base_port;
     let object_host = args.object_host.clone();
@@ -2822,7 +2814,7 @@ fn run_work_stealing_client(env: WorkStealingClientEnv<'_>) -> Result<(), String
         .map_err(|e| format!("build DpdkClient: {e}"))?;
 
     let app_cores = args.worker_cores.clone();
-    let app_thread_idx = Arc::new(AtomicU64::new(0));
+    let app_thread_idx = AtomicU64::new(0);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(args.workers.max(2))
         .on_thread_start(move || {

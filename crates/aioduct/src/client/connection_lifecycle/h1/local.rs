@@ -1,7 +1,6 @@
 use std::cell::OnceCell;
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::rc::Rc;
 
 use futures_channel::mpsc;
 use futures_core::Stream;
@@ -17,8 +16,8 @@ use super::H1Return;
 /// runtime: a single lazy worker task per engine drains exchanges whose upload
 /// or Hyper driver still needs polling after the response body ends, while
 /// already-ready and EOF-ready exchanges return synchronously without spawning.
-#[derive(Clone, Default)]
-pub struct LocalH1Returns(Rc<OnceCell<mpsc::UnboundedSender<H1Return<BoxBodyLocal>>>>);
+#[derive(Default)]
+pub struct LocalH1Returns(OnceCell<mpsc::UnboundedSender<H1Return<BoxBodyLocal>>>);
 
 impl LocalH1Returns {
     pub(super) fn sender<R: RuntimeLocal>(&self) -> mpsc::UnboundedSender<H1Return<BoxBodyLocal>> {

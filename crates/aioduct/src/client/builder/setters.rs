@@ -48,7 +48,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
                 "base_url must include a host".into(),
             ));
         }
-        self.inner.base_url = Some(Arc::new(parsed));
+        self.inner.base_url = Some(parsed);
         Ok(self)
     }
 
@@ -1279,7 +1279,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// discarding the custom connector. [`tls_sni`](Self::tls_sni) updates
     /// `enable_sni` in place on the custom connector.
     pub fn tls(mut self, connector: crate::tls::RustlsConnector) -> Self {
-        self.inner.tls = Some(Arc::new(connector));
+        self.inner.tls = Some(connector);
         self
     }
 
@@ -1459,8 +1459,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// HTTP/3 is enabled fails [`build`](Self::build) with
     /// [`crate::error::AioductError::Unsupported`] because custom factories
     /// cannot enforce `SO_BINDTODEVICE`.
-    pub fn h3_udp_socket_factory(mut self, factory: Arc<dyn crate::H3UdpSocketFactory>) -> Self {
-        self.inner.h3_udp_socket_factory = Some(factory);
+    pub fn h3_udp_socket_factory(mut self, factory: impl crate::H3UdpSocketFactory) -> Self {
+        self.inner.h3_udp_socket_factory = Some(Arc::new(factory));
         self
     }
 }

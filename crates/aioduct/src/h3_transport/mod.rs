@@ -259,7 +259,7 @@ mod transport_impl {
                     activated
                         .driver
                         .finalize_terminal(lifecycle::established_driver_cause(
-                            driver_err,
+                            &driver_err,
                             close_reason,
                         ))
                 });
@@ -423,7 +423,7 @@ mod transport_impl {
         .await;
         let (driver, send_request) = result
             .unwrap_or_else(|outcome| {
-                Err(lifecycle::setup_driver_cause(outcome, quic.close_reason()))
+                Err(lifecycle::setup_driver_cause(&outcome, quic.close_reason()))
             })
             .map_err(|e| {
                 let e = lifecycle::prefer_driver_cause(e, &lifecycle.core.driver);
@@ -449,13 +449,11 @@ mod transport_impl {
         })
     }
 
-    #[derive(Clone)]
     pub enum Endpoints {
-        Shared(Arc<SharedEndpoints>),
+        Shared(Box<SharedEndpoints>),
         Exclusive(ExclusiveConfig),
     }
 
-    #[derive(Clone)]
     pub struct ExclusiveConfig {
         pub(super) runtime: Arc<dyn crate::quic::QuicRuntime>,
         pub(super) client: quinn_proto::ClientConfig,
@@ -467,13 +465,11 @@ mod transport_impl {
         pub(super) sni_enabled: bool,
     }
 
-    #[derive(Clone)]
     pub enum LocalEndpoints {
-        Shared(Rc<LocalSharedEndpoints>),
+        Shared(Box<LocalSharedEndpoints>),
         Exclusive(LocalExclusiveConfig),
     }
 
-    #[derive(Clone)]
     pub struct LocalExclusiveConfig {
         pub(super) runtime: Rc<dyn crate::quic::LocalQuicRuntime>,
         pub(super) client: quinn_proto::ClientConfig,
@@ -487,7 +483,7 @@ mod transport_impl {
 
     fn validate_udp_bind_options(
         bind: &UdpBindOptions<'_>,
-        socket_factory: Option<&Arc<dyn H3UdpSocketFactory>>,
+        has_socket_factory: bool,
     ) -> Result<(), AioductError> {
         #[cfg(target_os = "linux")]
         if let Some(iface) = bind.interface {
@@ -499,7 +495,7 @@ mod transport_impl {
                             .to_owned(),
                 });
             }
-            if socket_factory.is_some() {
+            if has_socket_factory {
                 return Err(AioductError::Unsupported(
                     "HTTP/3 custom UDP socket factory cannot enforce Linux interface binding (SO_BINDTODEVICE)"
                         .to_owned(),
@@ -507,7 +503,7 @@ mod transport_impl {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = (bind, socket_factory);
+        let _ = (bind, has_socket_factory);
         Ok(())
     }
 
@@ -582,7 +578,7 @@ mod transport_impl {
             h3_config: Option<&crate::http3::Http3Config>,
             socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
         ) -> Result<Self, AioductError> {
-            validate_udp_bind_options(&bind, socket_factory.as_ref())?;
+            validate_udp_bind_options(&bind, socket_factory.is_some())?;
             let max_field_section_size = h3_config.map_or(
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
                 crate::http3::Http3Config::resolved_max_field_section_size,
@@ -607,11 +603,11 @@ mod transport_impl {
                 // Eagerly bind and validate OS / factory UDP sockets without
                 // requiring an active Tokio runtime context; reactor wrapping
                 // and `EndpointDriver` spawning happen lazily on the first dial.
-                Ok(Self::Shared(Arc::new(SharedEndpoints::bind_with_factory(
+                Ok(Self::Shared(Box::new(SharedEndpoints::bind_with_factory(
                     runtime,
                     &client,
                     bind,
-                    socket_factory.as_ref(),
+                    socket_factory.as_deref(),
                     max_field_section_size,
                     sni_enabled,
                 )?)))
@@ -680,7 +676,7 @@ mod transport_impl {
             h3_config: Option<&crate::http3::Http3Config>,
             socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
         ) -> Result<Self, AioductError> {
-            validate_udp_bind_options(&bind, socket_factory.as_ref())?;
+            validate_udp_bind_options(&bind, socket_factory.is_some())?;
             let max_field_section_size = h3_config.map_or(
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
                 crate::http3::Http3Config::resolved_max_field_section_size,
@@ -705,12 +701,12 @@ mod transport_impl {
                 // Eagerly bind and validate OS / factory UDP sockets without
                 // requiring an active `compio` runtime context; socket wrap
                 // and `spawn_local` happen lazily on the first QUIC dial.
-                Ok(Self::Shared(Rc::new(
+                Ok(Self::Shared(Box::new(
                     LocalSharedEndpoints::bind_with_factory(
                         runtime,
                         &client,
                         bind,
-                        socket_factory.as_ref(),
+                        socket_factory.as_deref(),
                         max_field_section_size,
                         sni_enabled,
                     )?,
@@ -1444,16 +1440,12 @@ mod transport_impl {
         #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn shared_endpoints_bind_at_build_and_clones_share_both_sockets() {
-            let tls = make_rustls_config(&[b"h2"]);
-            let endpoints =
-                Endpoints::new::<crate::runtime::TokioRuntime>(tls, None, false).unwrap();
-            let Endpoints::Shared(cloned) = endpoints.clone() else {
+            let client = crate::TokioClient::builder().http3(true).build().unwrap();
+            let cloned = client.clone();
+            assert!(Arc::ptr_eq(&cloned.inner, &client.inner));
+            let Some(Endpoints::Shared(endpoints)) = client.inner.h3_endpoint.as_ref() else {
                 unreachable!()
             };
-            let Endpoints::Shared(endpoints) = endpoints else {
-                unreachable!()
-            };
-            assert!(Arc::ptr_eq(&cloned, &endpoints));
             for ip in [
                 IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
                 IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),

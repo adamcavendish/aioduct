@@ -234,7 +234,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         };
 
         #[cfg(feature = "rustls")]
-        let sb_alias_tls = self.core.tls.as_deref().filter(|tls| {
+        let sb_alias_tls = self.core.tls.as_ref().filter(|tls| {
             can_use_pooled_connection
                 && self.core.connection_coalescing
                 && direct_https
@@ -1229,7 +1229,7 @@ struct AdmitConnectionContext<'a> {
     #[cfg(feature = "rustls")]
     wait_h3: bool,
     #[cfg(feature = "rustls")]
-    alias_tls: Option<&'a std::sync::Arc<crate::tls::RustlsConnector>>,
+    alias_tls: Option<&'a crate::tls::RustlsConnector>,
     #[cfg(feature = "rustls")]
     excluded: Option<&'a std::sync::Arc<crate::pool::RejectedAlias>>,
 }

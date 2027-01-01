@@ -1,10 +1,10 @@
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
+
+use super::continuation::OriginalDataTarget;
 
 pin_project_lite::pin_project! {
     /// Counts original DATA before decoding, without clocks or callbacks.
@@ -12,16 +12,16 @@ pin_project_lite::pin_project! {
         #[pin]
         inner: B,
         total: u64,
-        snapshot: Arc<AtomicU64>,
+        target: OriginalDataTarget,
     }
 }
 
 impl<B> OriginalDataBody<B> {
-    pub(super) fn new(inner: B, snapshot: Arc<AtomicU64>) -> Self {
+    pub(super) fn new(inner: B, target: OriginalDataTarget) -> Self {
         Self {
             inner,
             total: 0,
-            snapshot,
+            target,
         }
     }
 }
@@ -41,17 +41,9 @@ impl<B: Body<Data = Bytes>> Body for OriginalDataBody<B> {
         {
             *this.total = this.total.saturating_add(data.len() as u64);
             // Single-writer invariant: Each OriginalDataBody instance exclusively owns
-            // write access to its snapshot Arc<AtomicU64>. The snapshot is read exactly
-            // once after body completion in RequestObservation::emit_finish().
-            //
-            // Relaxed ordering is sufficient because:
-            // 1. No concurrent writes exist (single body instance per request)
-            // 2. The read happens after poll_frame returns Poll::Ready(None), establishing
-            //    a happens-before relationship through task scheduling
-            // 3. We only need eventual visibility, not synchronization with other atomics
-            //
-            // Using Relaxed avoids unnecessary memory barriers in the hot path.
-            this.snapshot.store(*this.total, Ordering::Relaxed);
+            // write access to its observation's original_data_bytes counter. The counter
+            // is read after body completion in ObservationInner::emit_finish().
+            this.target.record(*this.total);
         }
         result
     }

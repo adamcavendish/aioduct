@@ -58,6 +58,32 @@ pub trait FlowHook: Send + Sync + 'static {
     }
 }
 
+impl<T: FlowHook + ?Sized> FlowHook for Arc<T> {
+    fn on_bind_udp(&self, port: u16) -> Result<(), AioductDpdkError> {
+        (**self).on_bind_udp(port)
+    }
+
+    fn on_release_udp(&self, port: u16) {
+        (**self).on_release_udp(port);
+    }
+
+    fn on_bind_tcp_listener(&self, port: u16) -> Result<(), AioductDpdkError> {
+        (**self).on_bind_tcp_listener(port)
+    }
+
+    fn on_release_tcp_listener(&self, port: u16) {
+        (**self).on_release_tcp_listener(port);
+    }
+
+    fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
+        (**self).on_bind_tcp_conn(tuple)
+    }
+
+    fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
+        (**self).on_release_tcp_conn(tuple)
+    }
+}
+
 /// No-op [`FlowHook`] for simulated or single-queue dedicated devices.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopFlowHook;
@@ -132,6 +158,20 @@ impl AsyncConnectState {
     }
 }
 
+struct AsyncConnectShared {
+    claimed: AtomicBool,
+    state: Mutex<AsyncConnectState>,
+}
+
+impl AsyncConnectShared {
+    fn new() -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+            state: Mutex::new(AsyncConnectState::new()),
+        }
+    }
+}
+
 /// Non-blocking reply future resolving to an initiated DPDK TCP connection and its [`TcpConnId`].
 ///
 /// The caller retains ownership of its [`TransportLifetime`] while polling this future so it can
@@ -141,8 +181,7 @@ impl AsyncConnectState {
 /// asynchronous teardown if the worker already claimed the command.
 pub(crate) struct ConnectTcpReply {
     worker: WorkerHandle,
-    claimed: Arc<AtomicBool>,
-    state: Arc<Mutex<AsyncConnectState>>,
+    shared: Arc<AsyncConnectShared>,
     settled: bool,
 }
 
@@ -157,7 +196,7 @@ impl ConnectTcpReply {
     }
 
     fn cancel_inner(&self, lifetime: Option<TransportLifetime>) {
-        let was_claimed = self.claimed.swap(true, Ordering::AcqRel);
+        let was_claimed = self.shared.claimed.swap(true, Ordering::AcqRel);
         if !was_claimed {
             if let Some(lifetime) = lifetime {
                 lifetime.finish(Ok(()));
@@ -165,7 +204,7 @@ impl ConnectTcpReply {
             return;
         }
         let completed = {
-            let mut guard = self.state.lock();
+            let mut guard = self.shared.state.lock();
             if let Some(res) = guard.result.take() {
                 Some(res)
             } else {
@@ -198,7 +237,7 @@ impl Future for ConnectTcpReply {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let ready = {
-            let mut guard = self.state.lock();
+            let mut guard = self.shared.state.lock();
             if let Some(res) = guard.result.take() {
                 Some(res)
             } else {
@@ -249,8 +288,7 @@ enum WorkerCommand {
     ConnectTcpAsync {
         remote: SocketAddrV4,
         local_port: Option<u16>,
-        claimed: Arc<AtomicBool>,
-        state: Arc<Mutex<AsyncConnectState>>,
+        shared: Arc<AsyncConnectShared>,
     },
     AttachTcpLifetime {
         id: TcpConnId,
@@ -448,8 +486,7 @@ impl WorkerHandle {
         remote: SocketAddrV4,
         local_port: Option<u16>,
     ) -> ConnectTcpReply {
-        let claimed = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(AsyncConnectState::new()));
+        let connect = Arc::new(AsyncConnectShared::new());
         let stopped = {
             let mut guard = self.shared.commands.lock();
             if self.shared.stop.load(Ordering::Acquire)
@@ -460,23 +497,21 @@ impl WorkerHandle {
                 guard.push(WorkerCommand::ConnectTcpAsync {
                     remote,
                     local_port,
-                    claimed: Arc::clone(&claimed),
-                    state: Arc::clone(&state),
+                    shared: Arc::clone(&connect),
                 });
                 self.shared.has_commands.store(true, Ordering::Release);
                 false
             }
         };
         if stopped {
-            claimed.store(true, Ordering::Release);
-            state.lock().result = Some(Err(AioductDpdkError::WorkerStopped));
+            connect.claimed.store(true, Ordering::Release);
+            connect.state.lock().result = Some(Err(AioductDpdkError::WorkerStopped));
         } else {
             self.shared.waker.wake();
         }
         ConnectTcpReply {
             worker: self.clone(),
-            claimed,
-            state,
+            shared: connect,
             settled: false,
         }
     }
@@ -540,7 +575,7 @@ impl DpdkWorker {
         name: String,
         device: D,
         net_config: NetConfig,
-        flow_hook: Arc<dyn FlowHook>,
+        flow_hook: Box<dyn FlowHook>,
         poll_mode: PollMode,
         pin_core: Option<usize>,
     ) -> Result<Self, AioductDpdkError>
@@ -564,13 +599,12 @@ impl DpdkWorker {
             shared: Arc::clone(&shared),
         };
 
-        let shared_bg = Arc::clone(&shared);
         let join = thread::Builder::new().name(name).spawn(move || {
             if let Some(cpu) = pin_core {
                 pin_current_thread(cpu);
             }
             let _dpdk_thread = ThreadRegistrationGuard::register(stack.device());
-            run_worker_loop(stack, flow_hook, poll_mode, &shared_bg);
+            run_worker_loop(stack, flow_hook, poll_mode, &shared);
         })?;
 
         Ok(Self {
@@ -813,9 +847,9 @@ fn clamp_park_timeout<D: PacketDevice>(
 
 fn fail_stopped_command(cmd: WorkerCommand) {
     match cmd {
-        WorkerCommand::ConnectTcpAsync { claimed, state, .. } => {
-            if !claimed.swap(true, Ordering::AcqRel) {
-                let mut guard = state.lock();
+        WorkerCommand::ConnectTcpAsync { shared, .. } => {
+            if !shared.claimed.swap(true, Ordering::AcqRel) {
+                let mut guard = shared.state.lock();
                 if guard.caller_dropped {
                     if let Some(lt) = guard.cancelled_lifetime.take() {
                         drop(guard);
@@ -881,7 +915,7 @@ fn execute_active_tcp_connect<D: PacketDevice>(
 
 fn run_worker_loop<D: PacketDevice>(
     mut stack: NetStack<D>,
-    flow_hook: Arc<dyn FlowHook>,
+    flow_hook: Box<dyn FlowHook>,
     poll_mode: PollMode,
     shared: &WorkerShared,
 ) {
@@ -970,10 +1004,9 @@ fn run_worker_loop<D: PacketDevice>(
                     WorkerCommand::ConnectTcpAsync {
                         remote,
                         local_port,
-                        claimed,
-                        state,
+                        shared: connect,
                     } => {
-                        if claimed.swap(true, Ordering::AcqRel) {
+                        if connect.claimed.swap(true, Ordering::AcqRel) {
                             continue;
                         }
                         let res = execute_active_tcp_connect(
@@ -983,7 +1016,7 @@ fn run_worker_loop<D: PacketDevice>(
                             remote,
                             local_port,
                         );
-                        let mut guard = state.lock();
+                        let mut guard = connect.state.lock();
                         if guard.caller_dropped {
                             let lifetime = guard.cancelled_lifetime.take();
                             drop(guard);
@@ -1206,7 +1239,7 @@ mod tests {
             "test-exclusive-timeout".into(),
             net.attach_port(MacAddr::ZERO, Arc::new(AtomicWaker::new())),
             NetConfig::new(Ipv4Addr::LOCALHOST, 8, Ipv4Addr::LOCALHOST),
-            Arc::new(DelayedHook {
+            Box::new(DelayedHook {
                 started,
                 resume: Mutex::new(wait),
                 released,
@@ -1256,7 +1289,7 @@ mod tests {
             "test-adaptive-wake".to_owned(),
             dev,
             NetConfig::new(Ipv4Addr::new(10, 0, 0, 1), 24, Ipv4Addr::new(10, 0, 0, 1)),
-            Arc::new(NoopFlowHook),
+            Box::new(NoopFlowHook),
             PollMode::Adaptive {
                 idle_spins: 1,
                 idle_sleep: Duration::from_secs(5),
@@ -1291,7 +1324,7 @@ mod tests {
             "test-flow-cleanup".to_owned(),
             dev,
             NetConfig::new(Ipv4Addr::new(10, 0, 0, 2), 24, Ipv4Addr::new(10, 0, 0, 1)),
-            Arc::clone(&hook) as Arc<dyn FlowHook>,
+            Box::new(Arc::clone(&hook)),
             PollMode::default(),
             None,
         )
@@ -1371,7 +1404,7 @@ mod tests {
             "test-active-reject".to_owned(),
             dev_a,
             NetConfig::new(ip_a, 24, ip_a),
-            Arc::clone(&reject_a) as Arc<dyn FlowHook>,
+            Box::new(Arc::clone(&reject_a)),
             PollMode::Adaptive {
                 idle_spins: 16,
                 idle_sleep: Duration::from_millis(1),
@@ -1383,7 +1416,7 @@ mod tests {
             "test-passive-observe".to_owned(),
             dev_b,
             NetConfig::new(ip_b, 24, ip_b),
-            Arc::clone(&observe_b) as Arc<dyn FlowHook>,
+            Box::new(Arc::clone(&observe_b)),
             PollMode::Adaptive {
                 idle_spins: 16,
                 idle_sleep: Duration::from_millis(1),
@@ -1498,7 +1531,7 @@ mod tests {
             "test-semantic-err-and-revoke".to_owned(),
             dev,
             NetConfig::new(Ipv4Addr::new(10, 30, 0, 1), 24, Ipv4Addr::new(10, 30, 0, 1)),
-            Arc::clone(&hook) as Arc<dyn FlowHook>,
+            Box::new(Arc::clone(&hook)),
             PollMode::default(),
             None,
         )
@@ -1550,5 +1583,25 @@ mod tests {
             Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::BrokenPipe),
             other => panic!("expected Ready(Err(BrokenPipe)), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn arc_dyn_flow_hook_delegates_through_blanket_impl() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        struct DynHook(Arc<Mutex<Vec<(bool, u16)>>>);
+        impl FlowHook for DynHook {
+            fn on_bind_udp(&self, port: u16) -> Result<(), AioductDpdkError> {
+                self.0.lock().push((true, port));
+                Ok(())
+            }
+            fn on_release_udp(&self, port: u16) {
+                self.0.lock().push((false, port));
+            }
+        }
+        let dyn_hook: Arc<dyn FlowHook> = Arc::new(DynHook(Arc::clone(&recorded)));
+        let boxed: Box<dyn FlowHook> = Box::new(Arc::clone(&dyn_hook));
+        boxed.on_bind_udp(4433).unwrap();
+        boxed.on_release_udp(4433);
+        assert_eq!(*recorded.lock(), vec![(true, 4433), (false, 4433)]);
     }
 }

@@ -6,7 +6,7 @@ use crate::observer::{
 
 #[derive(Clone)]
 struct Recorder {
-    inner: Weak<Mutex<PoolInner<BoxBodySend>>>,
+    inner: Weak<super::PoolShared<BoxBodySend>>,
     facts: Arc<Mutex<Vec<(bool, u64)>>>,
 }
 
@@ -105,7 +105,7 @@ async fn capacity_checkout_expiry_and_reaper_release_user_objects_outside_lock()
                 pool.inner.lock().unwrap().idle_timeout = Duration::ZERO;
                 let mut retired = Vec::new();
                 let mut inner = pool.inner.lock().unwrap();
-                ConnectionPool::prune_expired(&mut inner, &pool.counters, &mut retired);
+                ConnectionPool::prune_expired(&mut inner, &pool.inner.counters, &mut retired);
                 drop(inner);
                 for entry in retired {
                     entry.dispose();

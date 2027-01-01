@@ -199,3 +199,17 @@ pub trait H3UdpSocketFactory: Send + Sync + 'static {
     fn bind_exclusive(&self, local: IpAddr, remote: SocketAddr)
     -> io::Result<Box<dyn H3UdpSocket>>;
 }
+
+impl<F: H3UdpSocketFactory + ?Sized> H3UdpSocketFactory for Arc<F> {
+    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
+        (**self).bind_shared(local)
+    }
+
+    fn bind_exclusive(
+        &self,
+        local: IpAddr,
+        remote: SocketAddr,
+    ) -> io::Result<Box<dyn H3UdpSocket>> {
+        (**self).bind_exclusive(local, remote)
+    }
+}

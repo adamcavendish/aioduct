@@ -3253,7 +3253,7 @@ fn verify_driver_result_bytes(scenario: &FuzzDriverScenario, actual: &[u8]) {
 
 fn verify_driver_mode<R, C, M, P>(
     scenario: &FuzzDriverScenario,
-    server: &Arc<Mutex<DriverServerState>>,
+    server: &Mutex<DriverServerState>,
     engine: &HttpEngine<R, C, NoopObserver, M>,
     make_provider: impl Fn(bool) -> P,
     active_leases: impl Fn() -> usize,

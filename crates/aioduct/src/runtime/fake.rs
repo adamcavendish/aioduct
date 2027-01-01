@@ -570,7 +570,7 @@ impl Wake for TaskWaker {
     }
 }
 
-struct RootWaker(Arc<AtomicBool>);
+struct RootWaker(AtomicBool);
 
 impl Wake for RootWaker {
     fn wake(self: Arc<Self>) {
@@ -831,12 +831,12 @@ impl FakeHandle {
     /// Panics if `future` self-wakes more than [`MAX_BLOCK_ON_STEPS`] times
     /// without completing or stalling.
     pub(crate) fn poll_until_stalled<F: Future>(&self, mut future: Pin<&mut F>) -> Poll<F::Output> {
-        let root_ready = Arc::new(AtomicBool::new(true));
-        let root_waker = Waker::from(Arc::new(RootWaker(Arc::clone(&root_ready))));
+        let root_ready = Arc::new(RootWaker(AtomicBool::new(true)));
+        let root_waker = Waker::from(Arc::clone(&root_ready));
         let mut cx = Context::from_waker(&root_waker);
 
         for _ in 0..MAX_BLOCK_ON_STEPS {
-            if root_ready.swap(false, Ordering::AcqRel)
+            if root_ready.0.swap(false, Ordering::AcqRel)
                 && let Poll::Ready(output) = future.as_mut().poll(&mut cx)
             {
                 return Poll::Ready(output);
@@ -844,7 +844,7 @@ impl FakeHandle {
 
             self.ctx.run_until_stalled();
 
-            if !root_ready.load(Ordering::Acquire) {
+            if !root_ready.0.load(Ordering::Acquire) {
                 return Poll::Pending;
             }
         }
@@ -867,12 +867,12 @@ impl FakeHandle {
     /// reachable pending timers, or if the loop exceeds [`MAX_BLOCK_ON_STEPS`].
     pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
         let mut future = std::pin::pin!(future);
-        let root_ready = Arc::new(AtomicBool::new(true));
-        let root_waker = Waker::from(Arc::new(RootWaker(Arc::clone(&root_ready))));
+        let root_ready = Arc::new(RootWaker(AtomicBool::new(true)));
+        let root_waker = Waker::from(Arc::clone(&root_ready));
         let mut cx = Context::from_waker(&root_waker);
 
         for _ in 0..MAX_BLOCK_ON_STEPS {
-            if root_ready.swap(false, Ordering::AcqRel)
+            if root_ready.0.swap(false, Ordering::AcqRel)
                 && let Poll::Ready(output) = future.as_mut().poll(&mut cx)
             {
                 return output;
@@ -880,7 +880,7 @@ impl FakeHandle {
 
             self.ctx.run_until_stalled();
 
-            if root_ready.load(Ordering::Acquire) {
+            if root_ready.0.load(Ordering::Acquire) {
                 continue;
             }
 

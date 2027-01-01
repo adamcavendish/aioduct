@@ -4,8 +4,8 @@ use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::ops::RangeInclusive;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use aioduct::{
@@ -15,6 +15,7 @@ use atomic_waker::AtomicWaker;
 use parking_lot::{Mutex, RwLock};
 
 use crate::arp::ArpTable;
+use crate::device::MacAddr;
 use crate::error::AioductDpdkNetError;
 
 /// Inbound UDP datagram delivered from the packet engine to a [`DpdkUdpSocket`].
@@ -298,11 +299,24 @@ impl<T> BoundedRing<T> {
         self.queue.lock().items.len()
     }
 
+    /// Remove a previously registered writer waiter slot.
+    pub(crate) fn remove_writer(&self, writer_id: usize) {
+        let removed = self.queue.lock().writers.remove(&writer_id);
+        drop(removed);
+    }
+
     /// Return `true` when no items are queued.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+pub(crate) struct UdpTableShared {
+    pub(crate) driver_waker: Arc<AtomicWaker>,
+    pub(crate) any_closed: AtomicBool,
+    pub(crate) max_payload_len: AtomicUsize,
+    static_routes: OnceLock<RwLock<ArpTable>>,
 }
 
 pub(crate) struct UdpSlotShared {
@@ -311,14 +325,11 @@ pub(crate) struct UdpSlotShared {
     pub(crate) tx_ring: BoundedRing<UdpTxDatagram>,
     pub(crate) rx_recycle: BoundedRing<Vec<u8>>,
     pub(crate) tx_recycle: BoundedRing<Vec<u8>>,
-    pub(crate) driver_waker: Arc<AtomicWaker>,
-    pub(crate) any_closed: Arc<AtomicBool>,
-    pub(crate) max_payload_len: Arc<AtomicUsize>,
+    pub(crate) table: Arc<UdpTableShared>,
     pub(crate) max_transmit_segments: usize,
     pub(crate) max_receive_segments: usize,
     pub(crate) closed: AtomicBool,
     next_poller: AtomicUsize,
-    static_routes: Option<Arc<RwLock<ArpTable>>>,
 }
 
 impl UdpSlotShared {
@@ -350,7 +361,7 @@ impl fmt::Debug for DpdkUdpSocket {
             .field("local_addr", &self.shared.local_addr)
             .field(
                 "max_payload_len",
-                &self.shared.max_payload_len.load(Ordering::Relaxed),
+                &self.shared.table.max_payload_len.load(Ordering::Relaxed),
             )
             .field("max_transmit_segments", &self.shared.max_transmit_segments)
             .finish()
@@ -372,39 +383,26 @@ impl DpdkUdpSocket {
 impl Drop for DpdkUdpSocket {
     fn drop(&mut self) {
         self.shared.close();
-        self.shared.any_closed.store(true, Ordering::Release);
-        self.shared.driver_waker.wake();
-    }
-}
-
-struct WriterSlotGuard {
-    id: usize,
-    shared: Arc<UdpSlotShared>,
-}
-
-impl WriterSlotGuard {
-    fn new(shared: Arc<UdpSlotShared>) -> Self {
-        let id = shared.next_poller.fetch_add(1, Ordering::Relaxed);
-        Self { id, shared }
-    }
-}
-
-impl Drop for WriterSlotGuard {
-    fn drop(&mut self) {
-        let removed = self.shared.tx_ring.queue.lock().writers.remove(&self.id);
-        drop(removed);
+        self.shared.table.any_closed.store(true, Ordering::Release);
+        self.shared.table.driver_waker.wake();
     }
 }
 
 struct DpdkUdpSender {
-    slot: WriterSlotGuard,
+    writer_id: usize,
     socket: Arc<DpdkUdpSocket>,
+}
+
+impl Drop for DpdkUdpSender {
+    fn drop(&mut self) {
+        self.socket.shared.tx_ring.remove_writer(self.writer_id);
+    }
 }
 
 impl fmt::Debug for DpdkUdpSender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DpdkUdpSender")
-            .field("local_addr", &self.slot.shared.local_addr)
+            .field("local_addr", &self.socket.shared.local_addr)
             .finish()
     }
 }
@@ -426,18 +424,18 @@ impl H3UdpSender for DpdkUdpSender {
             match self.socket.try_send(transmit) {
                 Ok(()) => return Poll::Ready(Ok(())),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if needed > self.slot.shared.tx_ring.capacity {
+                    if needed > self.socket.shared.tx_ring.capacity {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             "UDP transmit batch exceeds DPDK TX ring capacity",
                         )));
                     }
                     let ready = self
-                        .slot
+                        .socket
                         .shared
                         .tx_ring
-                        .poll_writer(cx, needed, self.slot.id);
-                    self.slot.shared.check_open()?;
+                        .poll_writer(cx, needed, self.writer_id);
+                    self.socket.shared.check_open()?;
                     if ready.is_pending() {
                         return Poll::Pending;
                     }
@@ -470,7 +468,7 @@ impl DpdkUdpSocket {
             }
         };
 
-        if let Some(routes) = &self.shared.static_routes {
+        if let Some(routes) = self.shared.table.static_routes.get() {
             let routes = routes.read();
             let next_hop = routes.next_hop(*dst.ip());
             if !routes.has_entry(next_hop) {
@@ -480,7 +478,7 @@ impl DpdkUdpSocket {
                 ));
             }
         }
-        let max_payload_len = self.shared.max_payload_len.load(Ordering::Relaxed);
+        let max_payload_len = self.shared.table.max_payload_len.load(Ordering::Relaxed);
         let seg_size = transmit
             .segment_size
             .filter(|&s| s > 0)
@@ -508,7 +506,7 @@ impl DpdkUdpSocket {
             if self.shared.tx_ring.try_push(datagram).is_err() {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            self.shared.driver_waker.wake();
+            self.shared.table.driver_waker.wake();
             return Ok(());
         }
 
@@ -565,7 +563,7 @@ impl DpdkUdpSocket {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
         }
-        self.shared.driver_waker.wake();
+        self.shared.table.driver_waker.wake();
         Ok(())
     }
     /// Queue UDP datagrams for transmission, treating oversized single-datagram
@@ -595,8 +593,11 @@ impl DpdkUdpSocket {
 
 impl H3UdpSocket for DpdkUdpSocket {
     fn create_sender(self: Arc<Self>) -> Pin<Box<dyn H3UdpSender>> {
-        let slot = WriterSlotGuard::new(Arc::clone(&self.shared));
-        Box::pin(DpdkUdpSender { slot, socket: self })
+        let writer_id = self.shared.next_poller.fetch_add(1, Ordering::Relaxed);
+        Box::pin(DpdkUdpSender {
+            writer_id,
+            socket: self,
+        })
     }
 
     fn poll_recv(
@@ -743,15 +744,12 @@ pub struct UdpPortTable {
     next_ephemeral: u16,
     rx_ring_capacity: usize,
     tx_ring_capacity: usize,
-    max_payload_len: Arc<AtomicUsize>,
     max_transmit_segments: usize,
     max_receive_segments: usize,
-    driver_waker: Arc<AtomicWaker>,
-    any_closed: Arc<AtomicBool>,
+    shared: Arc<UdpTableShared>,
     single_slot: Option<(u16, Arc<UdpSlotShared>)>,
     slots: HashMap<u16, Arc<UdpSlotShared>>,
     events: VecDeque<UdpPortEvent>,
-    pub(crate) static_routes: Option<Arc<RwLock<ArpTable>>>,
 }
 
 impl Drop for UdpPortTable {
@@ -814,29 +812,42 @@ impl UdpPortTable {
             next_ephemeral: start,
             rx_ring_capacity: config.rx_ring_capacity.max(16),
             tx_ring_capacity,
-            max_payload_len: Arc::new(AtomicUsize::new(config.max_payload_len)),
             max_transmit_segments,
             max_receive_segments,
-            driver_waker,
-            any_closed: Arc::new(AtomicBool::new(false)),
+            shared: Arc::new(UdpTableShared {
+                driver_waker,
+                any_closed: AtomicBool::new(false),
+                max_payload_len: AtomicUsize::new(config.max_payload_len),
+                static_routes: OnceLock::new(),
+            }),
             single_slot: None,
             slots: HashMap::new(),
             events: VecDeque::new(),
-            static_routes: None,
+        }
+    }
+
+    pub(crate) fn set_static_routes(&self, routes: ArpTable) {
+        let _ = self.shared.static_routes.set(RwLock::new(routes));
+    }
+
+    pub(crate) fn insert_static_route(&self, ip: Ipv4Addr, mac: MacAddr) {
+        if let Some(routes) = self.shared.static_routes.get() {
+            routes.write().insert_static(ip, mac);
         }
     }
 
     /// Update the maximum UDP payload length enforced by all sockets in this table.
     pub fn set_max_payload_len(&self, max_payload_len: usize) {
-        self.max_payload_len
+        self.shared
+            .max_payload_len
             .store(max_payload_len, Ordering::Relaxed);
     }
 
-    fn slot_for(&self, port: u16) -> Option<&Arc<UdpSlotShared>> {
+    fn slot_for(&self, port: u16) -> Option<&UdpSlotShared> {
         if let Some((single_port, ref slot)) = self.single_slot {
-            return (single_port == port).then_some(slot);
+            return (single_port == port).then_some(slot.as_ref());
         }
-        self.slots.get(&port)
+        self.slots.get(&port).map(Arc::as_ref)
     }
 
     fn refresh_single_slot(&mut self) {
@@ -870,14 +881,11 @@ impl UdpPortTable {
             tx_ring: BoundedRing::new(self.tx_ring_capacity),
             rx_recycle: BoundedRing::new(self.rx_ring_capacity),
             tx_recycle: BoundedRing::new(self.tx_ring_capacity),
-            driver_waker: Arc::clone(&self.driver_waker),
-            any_closed: Arc::clone(&self.any_closed),
-            max_payload_len: Arc::clone(&self.max_payload_len),
+            table: Arc::clone(&self.shared),
             max_transmit_segments: self.max_transmit_segments,
             max_receive_segments: self.max_receive_segments,
             closed: AtomicBool::new(false),
             next_poller: AtomicUsize::new(1),
-            static_routes: self.static_routes.clone(),
         });
         self.slots.insert(port, Arc::clone(&shared));
         self.refresh_single_slot();
@@ -887,7 +895,7 @@ impl UdpPortTable {
 
     /// Reclaim any sockets dropped by their owners and emit [`UdpPortEvent::Released`].
     pub fn reap_closed(&mut self) -> usize {
-        if !self.any_closed.swap(false, Ordering::AcqRel) {
+        if !self.shared.any_closed.swap(false, Ordering::AcqRel) {
             return 0;
         }
         let closed_ports: Vec<u16> = self

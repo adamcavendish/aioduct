@@ -18,8 +18,8 @@ use std::io;
 use std::mem;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -218,30 +218,39 @@ pub(crate) struct MdnsInterfaceCache {
     notify: Event,
 }
 
-struct MdnsRefreshGuard {
-    cache: Arc<MdnsInterfaceCache>,
+impl AsRef<Self> for MdnsInterfaceCache {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+struct MdnsRefreshGuard<O: AsRef<MdnsInterfaceCache>> {
+    owner: Weak<O>,
     started_at: MonoTime,
     completed: bool,
 }
 
-impl Drop for MdnsRefreshGuard {
+impl<O: AsRef<MdnsInterfaceCache>> Drop for MdnsRefreshGuard<O> {
     fn drop(&mut self) {
-        if !self.completed {
+        if !self.completed
+            && let Some(owner) = self.owner.upgrade()
+        {
+            let cache: &MdnsInterfaceCache = (*owner).as_ref();
             {
-                let mut state = self.cache.inner.lock();
+                let mut state = cache.inner.lock();
                 state.in_flight = false;
             }
-            self.cache.notify.notify(usize::MAX);
+            cache.notify.notify(usize::MAX);
         }
     }
 }
 
-struct PendingMdnsRefresh {
-    inner: Option<(MdnsRefreshGuard, Arc<MdnsInterfaceSnapshot>)>,
+struct PendingMdnsRefresh<O: AsRef<MdnsInterfaceCache>> {
+    inner: Option<(MdnsRefreshGuard<O>, Arc<MdnsInterfaceSnapshot>)>,
 }
 
-impl PendingMdnsRefresh {
-    fn new(guard: MdnsRefreshGuard, snapshot: Arc<MdnsInterfaceSnapshot>) -> Self {
+impl<O: AsRef<MdnsInterfaceCache>> PendingMdnsRefresh<O> {
+    fn new(guard: MdnsRefreshGuard<O>, snapshot: Arc<MdnsInterfaceSnapshot>) -> Self {
         Self {
             inner: Some((guard, snapshot)),
         }
@@ -252,18 +261,22 @@ impl PendingMdnsRefresh {
             return Arc::new(MdnsInterfaceSnapshot::default());
         };
         guard.completed = true;
-        guard
-            .cache
-            .finish_refresh(completed_at, Arc::clone(&snapshot));
+        if let Some(owner) = guard.owner.upgrade() {
+            (*owner)
+                .as_ref()
+                .finish_refresh(completed_at, Arc::clone(&snapshot));
+        }
         snapshot
     }
 }
 
-impl Drop for PendingMdnsRefresh {
+impl<O: AsRef<MdnsInterfaceCache>> Drop for PendingMdnsRefresh<O> {
     fn drop(&mut self) {
         if let Some((mut guard, snapshot)) = self.inner.take() {
             guard.completed = true;
-            guard.cache.finish_refresh(guard.started_at, snapshot);
+            if let Some(owner) = guard.owner.upgrade() {
+                (*owner).as_ref().finish_refresh(guard.started_at, snapshot);
+            }
         }
     }
 }
@@ -294,31 +307,33 @@ impl MdnsInterfaceCache {
             .unwrap_or_else(|| Arc::new(MdnsInterfaceSnapshot::default()))
     }
 
-    async fn get_or_refresh<T: DnsTransport>(
-        self: &Arc<Self>,
+    async fn get_or_refresh<T: DnsTransport, O: AsRef<Self> + Send + Sync + 'static>(
+        owner: &Arc<O>,
         deadline: MonoDeadline,
         store_clock: StoreClock,
     ) -> Option<Arc<MdnsInterfaceSnapshot>> {
-        self.get_or_refresh_with::<T>(deadline, store_clock, enumerate_mdns_interfaces)
+        Self::get_or_refresh_with::<T, O>(owner, deadline, store_clock, enumerate_mdns_interfaces)
             .await
     }
 
-    async fn get_or_refresh_with<T: DnsTransport>(
-        self: &Arc<Self>,
+    async fn get_or_refresh_with<T: DnsTransport, O: AsRef<Self> + Send + Sync + 'static>(
+        owner: &Arc<O>,
         deadline: MonoDeadline,
         store_clock: StoreClock,
         loader: impl Fn() -> MdnsInterfaceSnapshot + Send + Sync + Clone + 'static,
     ) -> Option<Arc<MdnsInterfaceSnapshot>> {
-        enum CacheAction {
+        enum CacheAction<O: AsRef<MdnsInterfaceCache>> {
             Ready(Arc<MdnsInterfaceSnapshot>),
             Wait(EventListener),
-            Refresh(MdnsRefreshGuard),
+            Refresh(MdnsRefreshGuard<O>),
         }
+
+        let cache: &MdnsInterfaceCache = (**owner).as_ref();
 
         for _ in 0..MAX_MDNS_INTERFACE_REFRESH_ATTEMPTS {
             let action = {
-                let mut state = self.inner.lock();
-                // Sample while holding `self.inner` so a concurrent
+                let mut state = cache.inner.lock();
+                // Sample while holding `cache.inner` so a concurrent
                 // `finish_refresh` establishes strict happens-before ordering
                 // for `checked_duration_since`.
                 let started_at = store_clock.now::<T>();
@@ -332,15 +347,15 @@ impl MdnsInterfaceCache {
                     if let Some(snap) = &state.snapshot {
                         CacheAction::Ready(Arc::clone(snap))
                     } else {
-                        // Register the listener while holding `self.inner` so a
+                        // Register the listener while holding `cache.inner` so a
                         // concurrent `finish_refresh` or `MdnsRefreshGuard::drop`
                         // notification can never be missed.
-                        CacheAction::Wait(self.notify.listen())
+                        CacheAction::Wait(cache.notify.listen())
                     }
                 } else {
                     state.in_flight = true;
                     CacheAction::Refresh(MdnsRefreshGuard {
-                        cache: Arc::clone(self),
+                        owner: Arc::downgrade(owner),
                         started_at,
                         completed: false,
                     })
@@ -375,11 +390,11 @@ impl MdnsInterfaceCache {
                                 let _ = tx.send(PendingMdnsRefresh::new(guard, snap));
                             });
                         if spawn.is_err() {
-                            return Some(self.fallback_snapshot());
+                            return Some(cache.fallback_snapshot());
                         }
                         match deadline.race::<T, _>(rx).await? {
                             Ok(pending) => pending,
-                            Err(_) => return Some(self.fallback_snapshot()),
+                            Err(_) => return Some(cache.fallback_snapshot()),
                         }
                     };
 
@@ -389,7 +404,7 @@ impl MdnsInterfaceCache {
             }
         }
 
-        Some(self.fallback_snapshot())
+        Some(cache.fallback_snapshot())
     }
 }
 
@@ -762,10 +777,6 @@ enum ExchangeStep<T: DnsTransport> {
         packet: Vec<u8>,
         deadline: MonoDeadline,
         store_clock: StoreClock,
-        pool: Arc<DnsConnPool>,
-        mdns_interfaces: Arc<MdnsInterfaceCache>,
-        #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
-        tls: Arc<DnsTlsConfig>,
     },
     /// Continue receiving on the same connected ephemeral UDP socket and owned
     /// buffer after [`LookupMachine`] silently ignored a spoofed or malformed
@@ -896,7 +907,10 @@ async fn run_route_probe<T: DnsTransport>(
     RouteProbeOutcome::Completed { id, sources }
 }
 
-async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeStepOutcome<T> {
+async fn run_exchange_step<T: DnsTransport>(
+    state: &Arc<DnsResolverState>,
+    step: ExchangeStep<T>,
+) -> ExchangeStepOutcome<T> {
     match step {
         ExchangeStep::Start {
             id,
@@ -905,14 +919,10 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
             packet,
             deadline,
             store_clock,
-            pool,
-            mdns_interfaces,
-            #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
-            tls,
         } => match transport {
             QueryTransport::Udp => run_udp_start::<T>(id, server.addr, packet, deadline).await,
             QueryTransport::Tcp => {
-                run_tcp_exchange::<T>(id, server.addr, packet, deadline, pool).await
+                run_tcp_exchange::<T>(id, server.addr, packet, deadline, &state.pool).await
             }
             #[cfg(feature = "dot")]
             QueryTransport::DoT { tls_server_name } => {
@@ -922,8 +932,8 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
                     tls_server_name,
                     packet,
                     deadline,
-                    tls,
-                    pool,
+                    &state.tls,
+                    &state.pool,
                 )
                 .await
             }
@@ -936,7 +946,16 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
             },
             #[cfg(feature = "doh")]
             QueryTransport::DoH { endpoint } => {
-                run_doh_exchange::<T>(id, server.addr, endpoint, packet, deadline, tls, pool).await
+                run_doh_exchange::<T>(
+                    id,
+                    server.addr,
+                    endpoint,
+                    packet,
+                    deadline,
+                    &state.tls,
+                    &state.pool,
+                )
+                .await
             }
             #[cfg(not(feature = "doh"))]
             QueryTransport::DoH { .. } => ExchangeStepOutcome::TransportError {
@@ -947,7 +966,16 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
             },
             #[cfg(feature = "doh3")]
             QueryTransport::DoH3 { endpoint } => {
-                run_doh3_exchange::<T>(id, server.addr, endpoint, packet, deadline, tls, pool).await
+                run_doh3_exchange::<T>(
+                    id,
+                    server.addr,
+                    endpoint,
+                    packet,
+                    deadline,
+                    &state.tls,
+                    &state.pool,
+                )
+                .await
             }
             #[cfg(not(feature = "doh3"))]
             QueryTransport::DoH3 { .. } => ExchangeStepOutcome::TransportError {
@@ -957,15 +985,7 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
                 error: DnsError::UnsupportedTransport,
             },
             QueryTransport::Mdns => {
-                run_mdns_start::<T>(
-                    id,
-                    server.addr,
-                    packet,
-                    deadline,
-                    store_clock,
-                    mdns_interfaces,
-                )
-                .await
+                run_mdns_start::<T>(id, server.addr, packet, deadline, store_clock, state).await
             }
             #[cfg(feature = "doq")]
             QueryTransport::DoQ { tls_server_name } => {
@@ -975,8 +995,8 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
                     tls_server_name,
                     packet,
                     deadline,
-                    tls,
-                    pool,
+                    &state.tls,
+                    &state.pool,
                 )
                 .await
             }
@@ -1180,15 +1200,18 @@ async fn send_mdns_to_retrying_eintr<T: DnsTransport>(
 /// `[ff02::fb]:5353`), queries are transmitted concurrently on both IPv4 and
 /// IPv6 across active multicast-capable local interfaces (RFC 6762 §§14, 20);
 /// single-stack unavailability on one family never aborts the other.
-async fn resolve_mdns_interfaces<T: DnsTransport>(
-    cache: &Arc<MdnsInterfaceCache>,
+async fn resolve_mdns_interfaces<
+    T: DnsTransport,
+    O: AsRef<MdnsInterfaceCache> + Send + Sync + 'static,
+>(
+    owner: &Arc<O>,
     deadline: MonoDeadline,
     store_clock: StoreClock,
 ) -> Option<Arc<MdnsInterfaceSnapshot>> {
     if let Some(override_snap) = T::mdns_interfaces_override() {
         return Some(Arc::new(override_snap));
     }
-    cache.get_or_refresh::<T>(deadline, store_clock).await
+    MdnsInterfaceCache::get_or_refresh::<T, O>(owner, deadline, store_clock).await
 }
 
 async fn run_mdns_start<T: DnsTransport>(
@@ -1197,7 +1220,7 @@ async fn run_mdns_start<T: DnsTransport>(
     mut packet: Vec<u8>,
     deadline: MonoDeadline,
     store_clock: StoreClock,
-    mdns_interfaces: Arc<MdnsInterfaceCache>,
+    mdns_owner: &Arc<DnsResolverState>,
 ) -> ExchangeStepOutcome<T> {
     if deadline.is_expired::<T>() {
         return ExchangeStepOutcome::Timeout { id };
@@ -1269,7 +1292,7 @@ async fn run_mdns_start<T: DnsTransport>(
             Arc::new(MdnsInterfaceSnapshot::default())
         } else {
             let Some(snap) =
-                resolve_mdns_interfaces::<T>(&mdns_interfaces, deadline, store_clock).await
+                resolve_mdns_interfaces::<T, _>(mdns_owner, deadline, store_clock).await
             else {
                 return ExchangeStepOutcome::Timeout { id };
             };
@@ -1294,8 +1317,7 @@ async fn run_mdns_start<T: DnsTransport>(
     //# and should register its name(s) and perform its lookups both using
     //# IPv4 and IPv6.  This enables it to reach, and be reached by, both
     //# IPv4-only and IPv6-only hosts.
-    let Some(interfaces) =
-        resolve_mdns_interfaces::<T>(&mdns_interfaces, deadline, store_clock).await
+    let Some(interfaces) = resolve_mdns_interfaces::<T, _>(mdns_owner, deadline, store_clock).await
     else {
         return ExchangeStepOutcome::Timeout { id };
     };
@@ -1632,7 +1654,7 @@ async fn run_tcp_exchange<T: DnsTransport>(
     server_addr: SocketAddr,
     packet: Vec<u8>,
     deadline: MonoDeadline,
-    pool: Arc<DnsConnPool>,
+    pool: &DnsConnPool,
 ) -> ExchangeStepOutcome<T> {
     run_stream_exchange::<T, _>(
         id,
@@ -1641,7 +1663,7 @@ async fn run_tcp_exchange<T: DnsTransport>(
         deadline,
         || async move {
             let query = FramedDnsQuery::encode(&packet)?;
-            T::pooled_tcp_exchange(&pool, server_addr, query).await
+            T::pooled_tcp_exchange(pool, server_addr, query).await
         },
     )
     .await
@@ -1654,11 +1676,11 @@ async fn run_dot_exchange<T: DnsTransport>(
     tls_server_name: Arc<ValidatedTlsServerName>,
     packet: Vec<u8>,
     deadline: MonoDeadline,
-    tls: Arc<DnsTlsConfig>,
-    pool: Arc<DnsConnPool>,
+    tls: &DnsTlsConfig,
+    pool: &DnsConnPool,
 ) -> ExchangeStepOutcome<T> {
     run_stream_exchange::<T, _>(id, server_addr, QueryTransportKind::DoT, deadline, || {
-        T::pooled_dot_exchange(&pool, server_addr, &tls_server_name, &packet, &tls)
+        T::pooled_dot_exchange(pool, server_addr, &tls_server_name, &packet, tls)
     })
     .await
 }
@@ -1712,11 +1734,11 @@ async fn run_doh_exchange<T: DnsTransport>(
     endpoint: Arc<ValidatedDohEndpoint>,
     packet: Vec<u8>,
     deadline: MonoDeadline,
-    tls: Arc<DnsTlsConfig>,
-    pool: Arc<DnsConnPool>,
+    tls: &DnsTlsConfig,
+    pool: &DnsConnPool,
 ) -> ExchangeStepOutcome<T> {
     run_doh_family_exchange::<T, _>(id, server_addr, QueryTransportKind::DoH, deadline, || {
-        T::pooled_doh_exchange(&pool, server_addr, &endpoint, &packet, &tls)
+        T::pooled_doh_exchange(pool, server_addr, &endpoint, &packet, tls)
     })
     .await
 }
@@ -1728,11 +1750,11 @@ async fn run_doh3_exchange<T: DnsTransport>(
     endpoint: Arc<ValidatedDohEndpoint>,
     packet: Vec<u8>,
     deadline: MonoDeadline,
-    tls: Arc<DnsTlsConfig>,
-    pool: Arc<DnsConnPool>,
+    tls: &DnsTlsConfig,
+    pool: &DnsConnPool,
 ) -> ExchangeStepOutcome<T> {
     run_doh_family_exchange::<T, _>(id, server_addr, QueryTransportKind::DoH3, deadline, || {
-        T::pooled_doh3_exchange(&pool, server_addr, &endpoint, &packet, &tls)
+        T::pooled_doh3_exchange(pool, server_addr, &endpoint, &packet, tls)
     })
     .await
 }
@@ -1744,11 +1766,11 @@ async fn run_doq_exchange<T: DnsTransport>(
     tls_server_name: Arc<ValidatedTlsServerName>,
     packet: Vec<u8>,
     deadline: MonoDeadline,
-    tls: Arc<DnsTlsConfig>,
-    pool: Arc<DnsConnPool>,
+    tls: &DnsTlsConfig,
+    pool: &DnsConnPool,
 ) -> ExchangeStepOutcome<T> {
     run_stream_exchange::<T, _>(id, server_addr, QueryTransportKind::DoQ, deadline, || {
-        T::pooled_doq_exchange(&pool, server_addr, &tls_server_name, &packet, &tls)
+        T::pooled_doq_exchange(pool, server_addr, &tls_server_name, &packet, tls)
     })
     .await
 }
@@ -1857,7 +1879,9 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     latch_snapshot_protection(&current, &mode, protected_dns.as_deref());
     let dnssec_validating = current.snapshot.config.dnssec_validating();
     let protected_policy = current.snapshot.config.trust_ad() || dnssec_validating;
-    let route_snapshot = Arc::clone(&current.snapshot);
+    let route_snapshot = protected_dns
+        .as_ref()
+        .map(|_| Arc::clone(&current.snapshot));
 
     // Refill OS entropy OUTSIDE `state.with_shared_state` so `getrandom::fill`
     // syscalls never execute while holding the shared `cache` + `tracker` locks.
@@ -1917,13 +1941,15 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                         let route_protected = !is_mdns
                             && !protected_policy
                             && !encrypted
-                            && crate::dns::wire::Name::decode_wire_uncompressed(
-                                &packet,
-                                12,
-                                packet.len(),
-                            )
-                            .is_ok_and(|(qname, _)| {
-                                route_snapshot.config.is_qname_route_protected(&qname)
+                            && route_snapshot.as_ref().is_some_and(|snapshot| {
+                                crate::dns::wire::Name::decode_wire_uncompressed(
+                                    &packet,
+                                    12,
+                                    packet.len(),
+                                )
+                                .is_ok_and(|(qname, _)| {
+                                    snapshot.config.is_qname_route_protected(&qname)
+                                })
                             });
                         if !is_mdns && (protected_policy || encrypted || route_protected) {
                             flag.store(true, Ordering::Release);
@@ -1931,23 +1957,17 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                     }
                     in_flight.push(InFlightExchange {
                         id,
-                        fut: Box::pin(run_exchange_step::<T>(ExchangeStep::Start {
-                            id,
-                            server,
-                            transport,
-                            packet,
-                            deadline: lookup_clock.deadline(deadline),
-                            store_clock: lookup_clock.store,
-                            pool: Arc::clone(&state.pool),
-                            mdns_interfaces: Arc::clone(&state.mdns_interfaces),
-                            #[cfg(any(
-                                feature = "dot",
-                                feature = "doh",
-                                feature = "doq",
-                                feature = "doh3"
-                            ))]
-                            tls: Arc::clone(&state.tls),
-                        })),
+                        fut: Box::pin(run_exchange_step::<T>(
+                            &state,
+                            ExchangeStep::Start {
+                                id,
+                                server,
+                                transport,
+                                packet,
+                                deadline: lookup_clock.deadline(deadline),
+                                store_clock: lookup_clock.store,
+                            },
+                        )),
                     });
                 }
                 LookupAction::CancelExchange { id } => {
@@ -2146,13 +2166,16 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 if machine.is_exchange_active(id) {
                     in_flight.push(InFlightExchange {
                         id,
-                        fut: Box::pin(run_exchange_step::<T>(ExchangeStep::ContinueUdp {
-                            id,
-                            server_addr,
-                            sock,
-                            buf,
-                            deadline,
-                        })),
+                        fut: Box::pin(run_exchange_step::<T>(
+                            &state,
+                            ExchangeStep::ContinueUdp {
+                                id,
+                                server_addr,
+                                sock,
+                                buf,
+                                deadline,
+                            },
+                        )),
                     });
                     consecutive_udp_continues = consecutive_udp_continues.saturating_add(1);
                     if consecutive_udp_continues >= MAX_CONSECUTIVE_UDP_CYCLES {
@@ -2168,19 +2191,21 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 if machine.is_exchange_active(id) {
                     in_flight.push(InFlightExchange {
                         id,
-                        fut: Box::pin(run_exchange_step::<T>(ExchangeStep::ContinueMdns {
-                            id,
-                            slot: v4,
-                            ctx: ctx.clone(),
-                        })),
+                        fut: Box::pin(run_exchange_step::<T>(
+                            &state,
+                            ExchangeStep::ContinueMdns {
+                                id,
+                                slot: v4,
+                                ctx: ctx.clone(),
+                            },
+                        )),
                     });
                     in_flight.push(InFlightExchange {
                         id,
-                        fut: Box::pin(run_exchange_step::<T>(ExchangeStep::ContinueMdns {
-                            id,
-                            slot: v6,
-                            ctx,
-                        })),
+                        fut: Box::pin(run_exchange_step::<T>(
+                            &state,
+                            ExchangeStep::ContinueMdns { id, slot: v6, ctx },
+                        )),
                     });
                 }
                 continue;
@@ -2215,11 +2240,10 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 if machine.is_exchange_active(id) {
                     in_flight.push(InFlightExchange {
                         id,
-                        fut: Box::pin(run_exchange_step::<T>(ExchangeStep::ContinueMdns {
-                            id,
-                            slot,
-                            ctx,
-                        })),
+                        fut: Box::pin(run_exchange_step::<T>(
+                            &state,
+                            ExchangeStep::ContinueMdns { id, slot, ctx },
+                        )),
                     });
                     consecutive_udp_continues = consecutive_udp_continues.saturating_add(1);
                     if consecutive_udp_continues >= MAX_CONSECUTIVE_UDP_CYCLES {
@@ -2994,27 +3018,22 @@ mod tests {
                 ),
             },
         ];
-        let pool = Arc::new(DnsConnPool::new());
+        let state =
+            DnsResolverState::from_snapshot_for_harness(SystemConfigSnapshot::default(), 16);
         smol::block_on(async {
             for transport in transports {
                 let expected_kind = transport.kind();
-                let outcome = run_exchange_step::<TestAsyncIoTransport>(ExchangeStep::Start {
-                    id,
-                    server: server.clone(),
-                    transport,
-                    packet: vec![0u8; 12],
-                    deadline,
-                    store_clock: StoreClock::Transport(timeline),
-                    #[cfg(any(
-                        feature = "dot",
-                        feature = "doh",
-                        feature = "doq",
-                        feature = "doh3"
-                    ))]
-                    tls: Arc::new(DnsTlsConfig::default_lazy()),
-                    pool: Arc::clone(&pool),
-                    mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
-                })
+                let outcome = run_exchange_step::<TestAsyncIoTransport>(
+                    &state,
+                    ExchangeStep::Start {
+                        id,
+                        server: server.clone(),
+                        transport,
+                        packet: vec![0u8; 12],
+                        deadline,
+                        store_clock: StoreClock::Transport(timeline),
+                    },
+                )
                 .await;
                 assert!(
                     matches!(
@@ -3044,8 +3063,8 @@ mod tests {
                 timeline,
                 timeline.at(FakeRuntime::now() - Duration::from_millis(5)),
             );
-            let tls = Arc::new(DnsTlsConfig::default_lazy());
-            let pool = Arc::new(DnsConnPool::new());
+            let tls = DnsTlsConfig::default_lazy();
+            let pool = DnsConnPool::new();
 
             rt.block_on(async {
                 #[cfg(feature = "dot")]
@@ -3059,8 +3078,8 @@ mod tests {
                             Arc::clone(&dot_sni),
                             vec![0u8; 12],
                             past,
-                            Arc::clone(&tls),
-                            Arc::clone(&pool),
+                            &tls,
+                            &pool,
                         )
                         .await,
                         ExchangeStepOutcome::Timeout { .. }
@@ -3075,8 +3094,8 @@ mod tests {
                                 timeline,
                                 timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
                             ),
-                            Arc::clone(&tls),
-                            Arc::clone(&pool),
+                            &tls,
+                            &pool,
                         )
                         .await,
                         ExchangeStepOutcome::TransportError {
@@ -3093,8 +3112,8 @@ mod tests {
                             dot_sni,
                             vec![0u8; 12],
                             MonoDeadline::new(timeline, timeline.at(dot_deadline)),
-                            Arc::clone(&tls),
-                            Arc::clone(&pool),
+                            &tls,
+                            &pool,
                         )
                         .await,
                         ExchangeStepOutcome::Timeout { .. }
@@ -3115,8 +3134,8 @@ mod tests {
                             Arc::clone(&doh_ep),
                             vec![0u8; 12],
                             past,
-                            Arc::clone(&tls),
-                            Arc::clone(&pool),
+                            &tls,
+                            &pool,
                         )
                         .await,
                         ExchangeStepOutcome::Timeout { .. }
@@ -3131,8 +3150,8 @@ mod tests {
                                 timeline,
                                 timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
                             ),
-                            Arc::clone(&tls),
-                            Arc::clone(&pool),
+                            &tls,
+                            &pool,
                         )
                         .await,
                         ExchangeStepOutcome::TransportError {
@@ -3149,8 +3168,8 @@ mod tests {
                             doh_ep,
                             vec![0u8; 12],
                             MonoDeadline::new(timeline, timeline.at(doh_deadline)),
-                            Arc::clone(&tls),
-                            Arc::clone(&pool),
+                            &tls,
+                            &pool,
                         )
                         .await,
                         ExchangeStepOutcome::Timeout { .. }
@@ -3221,8 +3240,8 @@ mod tests {
                                 Arc::clone(&doq_sni),
                                 vec![0u8; 12],
                                 past,
-                                Arc::clone(&tls),
-                                Arc::clone(&pool),
+                                &tls,
+                                &pool,
                             )
                             .await,
                             ExchangeStepOutcome::Timeout { .. }
@@ -3237,8 +3256,8 @@ mod tests {
                                     timeline,
                                     timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
                                 ),
-                                Arc::clone(&tls),
-                                Arc::clone(&pool),
+                                &tls,
+                                &pool,
                             )
                             .await,
                             ExchangeStepOutcome::TransportError {
@@ -3257,8 +3276,8 @@ mod tests {
                                 doq_sni,
                                 vec![0u8; 12],
                                 MonoDeadline::new(timeline, timeline.at(doq_deadline)),
-                                Arc::clone(&tls),
-                                Arc::clone(&pool),
+                                &tls,
+                                &pool,
                             )
                             .await,
                             ExchangeStepOutcome::Timeout { .. }
@@ -3281,8 +3300,8 @@ mod tests {
                                 Arc::clone(&doh3_ep),
                                 vec![0u8; 12],
                                 past,
-                                Arc::clone(&tls),
-                                Arc::clone(&pool),
+                                &tls,
+                                &pool,
                             )
                             .await,
                             ExchangeStepOutcome::Timeout { .. }
@@ -3297,8 +3316,8 @@ mod tests {
                                     timeline,
                                     timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
                                 ),
-                                Arc::clone(&tls),
-                                Arc::clone(&pool),
+                                &tls,
+                                &pool,
                             )
                             .await,
                             ExchangeStepOutcome::TransportError {
@@ -3315,8 +3334,8 @@ mod tests {
                                 doh3_ep,
                                 vec![0u8; 12],
                                 MonoDeadline::new(timeline, timeline.at(doh3_deadline)),
-                                Arc::clone(&tls),
-                                Arc::clone(&pool),
+                                &tls,
+                                &pool,
                             )
                             .await,
                             ExchangeStepOutcome::Timeout { .. }
@@ -3334,7 +3353,7 @@ mod tests {
         let id = sample_exchange_id();
         let addr: SocketAddr = "127.0.0.1:5353".parse().unwrap();
 
-        let pool = Arc::new(DnsConnPool::new());
+        let pool = DnsConnPool::new();
         // 1. Past deadlines short-circuit immediately on real TestAsyncIoTransport too.
         smol::block_on(async {
             let wall_timeline = Timeline::new(Instant::now());
@@ -3352,7 +3371,7 @@ mod tests {
                     addr,
                     vec![1, 2, 3],
                     wall_past,
-                    Arc::clone(&pool),
+                    &pool,
                 )
                 .await,
                 ExchangeStepOutcome::Timeout { .. }
@@ -3535,7 +3554,7 @@ mod tests {
                         timeline,
                         timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
                     ),
-                    Arc::clone(&pool),
+                    &pool,
                 )),
                 ExchangeStepOutcome::TransportError {
                     error: DnsError::Wire(crate::dns::DnsWireKind::MessageTooLarge { .. }),
@@ -3549,7 +3568,7 @@ mod tests {
                     addr,
                     vec![1, 2, 3, 4],
                     MonoDeadline::new(timeline, timeline.at(tcp_deadline)),
-                    Arc::clone(&pool),
+                    &pool,
                 )),
                 ExchangeStepOutcome::Timeout { .. }
             ));
@@ -6242,16 +6261,14 @@ mod tests {
             let barrier = Arc::new(std::sync::Barrier::new(2));
             *gate.lock() = Some(Arc::clone(&barrier));
 
-            let mut f1 = Box::pin(cache.get_or_refresh_with::<FakeAsyncIoTransport>(
-                dl,
-                store_clock,
-                make_loader.clone(),
-            ));
-            let mut f2 = Box::pin(cache.get_or_refresh_with::<FakeAsyncIoTransport>(
-                dl,
-                store_clock,
-                make_loader.clone(),
-            ));
+            let mut f1 = Box::pin(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(&cache, dl, store_clock, make_loader.clone()));
+            let mut f2 = Box::pin(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(&cache, dl, store_clock, make_loader.clone()));
             let waker = CountingWaker::new();
             let raw_waker = Waker::from(waker);
             let mut cx = Context::from_waker(&raw_waker);
@@ -6276,10 +6293,11 @@ mod tests {
 
             // 2. Warm hit within 2s TTL performs zero extra loader calls.
             rt.advance(Duration::from_secs(1));
-            let snap_warm = poll_offloaded(cache.get_or_refresh_with::<FakeAsyncIoTransport>(
-                dl,
-                store_clock,
-                make_loader.clone(),
+            let snap_warm = poll_offloaded(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(
+                &cache, dl, store_clock, make_loader.clone()
             ))
             .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -6287,10 +6305,11 @@ mod tests {
 
             // 3. Past 2s TTL triggers a fresh off-executor load.
             rt.advance(Duration::from_secs(2));
-            let snap_fresh = poll_offloaded(cache.get_or_refresh_with::<FakeAsyncIoTransport>(
-                dl,
-                store_clock,
-                make_loader.clone(),
+            let snap_fresh = poll_offloaded(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(
+                &cache, dl, store_clock, make_loader.clone()
             ))
             .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -6302,10 +6321,11 @@ mod tests {
                 let mut inner = cache.inner.lock();
                 inner.last_refreshed = Some(MonoTime::ZERO.saturating_add(Duration::from_secs(60)));
             }
-            let snap_back = poll_offloaded(cache.get_or_refresh_with::<FakeAsyncIoTransport>(
-                dl,
-                store_clock,
-                make_loader.clone(),
+            let snap_back = poll_offloaded(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(
+                &cache, dl, store_clock, make_loader.clone()
             ))
             .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -6320,16 +6340,15 @@ mod tests {
                 let mut inner = cache2.inner.lock();
                 inner.in_flight = true;
                 MdnsRefreshGuard {
-                    cache: Arc::clone(&cache2),
+                    owner: Arc::downgrade(&cache2),
                     started_at: MonoTime::ZERO,
                     completed: false,
                 }
             };
-            let mut follower = Box::pin(cache2.get_or_refresh_with::<FakeAsyncIoTransport>(
-                dl,
-                store_clock,
-                make_loader,
-            ));
+            let mut follower = Box::pin(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(&cache2, dl, store_clock, make_loader));
             assert!(follower.as_mut().poll(&mut cx).is_pending());
             drop(synthetic_guard);
             let snap_promoted =
@@ -6403,10 +6422,11 @@ mod tests {
             let sys_store_clock = StoreClock::Mono(MonoClock::system());
 
             // 1. Runtime-bound `StoreClock`: expires after +2s virtual advance.
-            let s1 = poll_external_io(rt_cache.get_or_refresh_with::<FakeAsyncIoTransport>(
-                dl(),
-                rt_store_clock,
-                rt_loader.clone(),
+            let s1 = poll_external_io(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(
+                &rt_cache, dl(), rt_store_clock, rt_loader.clone()
             ))
             .unwrap();
             assert_eq!(rt_calls.load(Ordering::SeqCst), 1);
@@ -6414,30 +6434,31 @@ mod tests {
 
             rt.advance(Duration::from_secs(1));
             let s2 = rt
-                .block_on(rt_cache.get_or_refresh_with::<FakeAsyncIoTransport>(
-                    dl(),
-                    rt_store_clock,
-                    rt_loader.clone(),
+                .block_on(MdnsInterfaceCache::get_or_refresh_with::<
+                    FakeAsyncIoTransport,
+                    _,
+                >(
+                    &rt_cache, dl(), rt_store_clock, rt_loader.clone()
                 ))
                 .unwrap();
             assert_eq!(rt_calls.load(Ordering::SeqCst), 1);
             assert_eq!(s2.ipv4[0].addr, Ipv4Addr::new(10, 0, 0, 1));
 
             rt.advance(Duration::from_secs(1));
-            let s3 = poll_external_io(rt_cache.get_or_refresh_with::<FakeAsyncIoTransport>(
-                dl(),
-                rt_store_clock,
-                rt_loader,
-            ))
+            let s3 = poll_external_io(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(&rt_cache, dl(), rt_store_clock, rt_loader))
             .unwrap();
             assert_eq!(rt_calls.load(Ordering::SeqCst), 2);
             assert_eq!(s3.ipv4[0].addr, Ipv4Addr::new(10, 0, 0, 2));
 
             // 2. SystemClock `StoreClock`: stays fresh across +10s virtual jump.
-            let k1 = poll_external_io(sys_cache.get_or_refresh_with::<FakeAsyncIoTransport>(
-                dl(),
-                sys_store_clock,
-                sys_loader.clone(),
+            let k1 = poll_external_io(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(
+                &sys_cache, dl(), sys_store_clock, sys_loader.clone()
             ))
             .unwrap();
             assert_eq!(sys_calls.load(Ordering::SeqCst), 1);
@@ -6445,10 +6466,11 @@ mod tests {
 
             rt.advance(Duration::from_secs(10));
             let k2 = rt
-                .block_on(sys_cache.get_or_refresh_with::<FakeAsyncIoTransport>(
-                    dl(),
-                    sys_store_clock,
-                    sys_loader,
+                .block_on(MdnsInterfaceCache::get_or_refresh_with::<
+                    FakeAsyncIoTransport,
+                    _,
+                >(
+                    &sys_cache, dl(), sys_store_clock, sys_loader
                 ))
                 .unwrap();
             assert_eq!(sys_calls.load(Ordering::SeqCst), 1);

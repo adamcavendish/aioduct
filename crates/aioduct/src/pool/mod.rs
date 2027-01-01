@@ -38,7 +38,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use http::uri::{Authority, Scheme};
@@ -864,13 +864,29 @@ impl<B> RetiredIdle<B> {
     }
 }
 
+pub(crate) struct PoolShared<B> {
+    inner: Mutex<PoolInner<B>>,
+    counters: PoolCounters,
+    reaper_spawned: AtomicBool,
+}
+
+impl<B> PoolShared<B> {
+    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, PoolInner<B>>> {
+        self.inner.lock()
+    }
+
+    #[cfg(all(test, feature = "tokio"))]
+    pub(crate) fn try_lock(&self) -> std::sync::TryLockResult<MutexGuard<'_, PoolInner<B>>> {
+        self.inner.try_lock()
+    }
+}
+
 pub(crate) struct PoolInner<B> {
-    this: Weak<Mutex<Self>>,
+    this: Weak<PoolShared<B>>,
     clock: LazyMonoClock,
     // An early hint can survive checkout. A due sweep recomputes the earliest
     // deadline among surviving cache entries and exclusive H1 handoffs.
     next_expiry: Option<MonoTime>,
-    counters: Arc<PoolCounters>,
     physical: scheduler::Scheduler<PooledConnection<B>>,
     san_index: SanIndex,
     rejected_aliases: coalescing::Rejections,
@@ -925,14 +941,14 @@ impl<B> Drop for PoolInner<B> {
 /// active cap. Dropping it releases the slot unless ownership was transferred
 /// to a [`PooledConnection`].
 pub(crate) struct ActiveReservation<B> {
-    inner: Weak<Mutex<PoolInner<B>>>,
+    inner: Weak<PoolShared<B>>,
     key: Option<PoolKey>,
     negotiation: Option<(PoolKey, PhysicalId, Option<PoolMember>)>,
     recovery: Option<Box<Recovery>>,
 }
 
 impl<B> ActiveReservation<B> {
-    fn new(inner: Weak<Mutex<PoolInner<B>>>, key: PoolKey) -> Self {
+    fn new(inner: Weak<PoolShared<B>>, key: PoolKey) -> Self {
         Self {
             inner,
             key: Some(key),
@@ -1048,13 +1064,9 @@ pub(crate) struct ConnectionPool<B> {
     wait_timeout: Option<Duration>,
     max_waiters: usize,
     exchange_limit_override: Option<NonZeroUsize>,
-    inner: Arc<Mutex<PoolInner<B>>>,
-    reaper_spawned: Arc<AtomicBool>,
+    inner: Arc<PoolShared<B>>,
     reap_idle: bool,
     start_wait_reaper: Option<fn(&Self)>,
-    /// Pool-level diagnostic counters. Atomically updated outside the mutex
-    /// so the hot checkout/checkin path avoids extra contention.
-    counters: Arc<PoolCounters>,
 }
 
 impl<B> Clone for ConnectionPool<B> {
@@ -1066,10 +1078,8 @@ impl<B> Clone for ConnectionPool<B> {
             max_waiters: self.max_waiters,
             exchange_limit_override: self.exchange_limit_override,
             inner: Arc::clone(&self.inner),
-            reaper_spawned: Arc::clone(&self.reaper_spawned),
             reap_idle: self.reap_idle,
             start_wait_reaper: self.start_wait_reaper,
-            counters: Arc::clone(&self.counters),
         }
     }
 }
@@ -1098,19 +1108,17 @@ impl<B: 'static> ConnectionPool<B> {
     }
 
     pub(crate) fn from_lazy_clock(clock: LazyMonoClock) -> Self {
-        let counters = Arc::new(PoolCounters::new());
         Self {
             clock: clock.clone(),
             has_physical_limit: false,
             wait_timeout: None,
             max_waiters: DEFAULT_MAX_WAITERS,
             exchange_limit_override: None,
-            inner: Arc::new_cyclic(|this| {
-                Mutex::new(PoolInner {
+            inner: Arc::new_cyclic(|this| PoolShared {
+                inner: Mutex::new(PoolInner {
                     this: this.clone(),
                     clock: clock.clone(),
                     next_expiry: None,
-                    counters: counters.clone(),
                     physical: scheduler::Scheduler::new(
                         scheduler::Limits {
                             connections: 0,
@@ -1129,12 +1137,12 @@ impl<B: 'static> ConnectionPool<B> {
                     max_lifetime: None,
                     active: HashMap::new(),
                     route_diagnostics: ProxyRouteDiagnostics::new(),
-                })
+                }),
+                counters: PoolCounters::new(),
+                reaper_spawned: AtomicBool::new(false),
             }),
-            reaper_spawned: Arc::new(AtomicBool::new(false)),
             reap_idle: true,
             start_wait_reaper: None,
-            counters,
         }
     }
 
@@ -1332,7 +1340,7 @@ impl<B: 'static> ConnectionPool<B> {
     /// have a full async runtime available.
     #[cfg(any(test, feature = "__bench", feature = "__fuzz"))]
     pub(crate) fn without_reaper(self) -> Self {
-        self.reaper_spawned.store(true, Ordering::Relaxed);
+        self.inner.reaper_spawned.store(true, Ordering::Relaxed);
         self
     }
 
@@ -1398,12 +1406,12 @@ impl<B: 'static> ConnectionPool<B> {
     /// Offer that spare in FIFO order before a new caller takes it or a waiter dials.
     fn offer_cached_h1(
         inner: &mut PoolInner<B>,
+        counters: &PoolCounters,
         key: &PoolKey,
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
-        let mut meta =
-            CacheMetadata::new(inner.cache_policy(), &inner.counters, &mut inner.san_index);
+        let mut meta = CacheMetadata::new(inner.cache_policy(), counters, &mut inner.san_index);
         inner.physical.offer_cached_h1(
             key,
             &inner.this,
@@ -1424,7 +1432,11 @@ impl<B: 'static> ConnectionPool<B> {
     ) -> Option<PooledConnection<B>> {
         let mut ctx = CacheCheckout {
             pool_weak: &inner.this,
-            meta: CacheMetadata::new(inner.cache_policy(), &self.counters, &mut inner.san_index),
+            meta: CacheMetadata::new(
+                inner.cache_policy(),
+                &self.inner.counters,
+                &mut inner.san_index,
+            ),
             active: &mut inner.active,
             next_expiry: &mut inner.next_expiry,
             matches,
@@ -1445,7 +1457,7 @@ impl<B: 'static> ConnectionPool<B> {
     /// A cancelled, unclaimed handoff uses the same checkin path. Preserve
     /// its idle age and offer it to waiters which arrived during the return.
     fn checkin_at(
-        pool: &Arc<Mutex<PoolInner<B>>>,
+        pool: &Arc<PoolShared<B>>,
         key: PoolKey,
         mut connection: PooledConnection<B>,
         previous_idle_since: Option<MonoTime>,
@@ -1469,7 +1481,7 @@ impl<B: 'static> ConnectionPool<B> {
         if expired || (multiplexed && !connection.is_ready()) {
             // Busy multiplexed senders and FIFO handoffs allow reuse at idle limit zero.
             if expired && (max != 0 || multiplexed || connection.physical_id.is_some()) {
-                Expiry::Lifetime.record(&inner.counters);
+                Expiry::Lifetime.record(&pool.counters);
             }
             let retired = RetiredIdle::new(connection, &inner.physical);
             drop(guard);
@@ -1485,7 +1497,7 @@ impl<B: 'static> ConnectionPool<B> {
                 .is_some_and(|end| now >= end);
         let zero_idle = inner.idle_timeout.is_zero() && now >= since;
         if !multiplexed && (zero_idle || expired_handoff) {
-            Expiry::Idle.record(&inner.counters);
+            Expiry::Idle.record(&pool.counters);
             let retired = RetiredIdle::new(connection, &inner.physical);
             drop(guard);
             retired.dispose();
@@ -1493,7 +1505,7 @@ impl<B: 'static> ConnectionPool<B> {
         }
         let mut effects = Effects::default();
         let mut meta =
-            CacheMetadata::new(inner.cache_policy(), &inner.counters, &mut inner.san_index);
+            CacheMetadata::new(inner.cache_policy(), &pool.counters, &mut inner.san_index);
         let outcome = inner.physical.checkin_cached(
             pool,
             key,
@@ -1626,7 +1638,7 @@ impl<B: 'static> ConnectionPool<B> {
                     let inner = &mut *inner;
                     let mut meta = CacheMetadata::new(
                         inner.cache_policy(),
-                        &inner.counters,
+                        &pool.counters,
                         &mut inner.san_index,
                     );
                     let retired = inner.physical.reconcile_multiplex_cache(
@@ -1653,26 +1665,32 @@ impl<B: 'static> ConnectionPool<B> {
 
     /// Record a checkout hit (pool reuse) at the request level.
     pub(crate) fn record_checkout_hit(&self) {
-        self.counters.checkout_hits.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .counters
+            .checkout_hits
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a coalesced checkout hit at the request level.
     pub(crate) fn record_checkout_coalesced_hit(&self) {
-        self.counters
+        self.inner
+            .counters
             .checkout_coalesced_hits
             .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a checkout miss (fresh connection required) at the request level.
     pub(crate) fn record_checkout_miss(&self) {
-        self.counters
+        self.inner
+            .counters
             .checkout_misses
             .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a stale reuse retry at the request level.
     pub(crate) fn record_stale_reuse_retry(&self) {
-        self.counters
+        self.inner
+            .counters
             .stale_reuse_retries
             .fetch_add(1, Ordering::Relaxed);
     }
@@ -1680,7 +1698,7 @@ impl<B: 'static> ConnectionPool<B> {
     /// Take a snapshot of pool statistics.
     pub(crate) fn snapshot(&self) -> PoolStats {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let counters = self.counters.snapshot();
+        let counters = self.inner.counters.snapshot();
         let inventory = inner.physical.inventory(&inner);
         inner
             .route_diagnostics
@@ -1747,7 +1765,7 @@ impl<B: 'static> ConnectionPool<B> {
 
     #[cfg(test)]
     pub(crate) fn is_reaper_spawned(&self) -> bool {
-        self.reaper_spawned.load(Ordering::Acquire)
+        self.inner.reaper_spawned.load(Ordering::Acquire)
     }
 
     pub(crate) fn ensure_reaper<R: RuntimePoll>(&self)
@@ -1755,8 +1773,8 @@ impl<B: 'static> ConnectionPool<B> {
         B: Send,
     {
         self.clock.assert_runtime::<R>();
-        if !self.reaper_spawned.load(Ordering::Relaxed)
-            && !self.reaper_spawned.swap(true, Ordering::AcqRel)
+        if !self.inner.reaper_spawned.load(Ordering::Relaxed)
+            && !self.inner.reaper_spawned.swap(true, Ordering::AcqRel)
         {
             R::spawn_send(self.reaper::<R>());
         }
@@ -1782,7 +1800,6 @@ impl<B: 'static> ConnectionPool<B> {
         let clock = self.clock.clone();
         clock.assert_runtime::<R>();
         let inner = Arc::downgrade(&self.inner);
-        let counters = Arc::clone(&self.counters);
         let reap_idle = self.reap_idle;
         let watch_waiters = self.start_wait_reaper.is_some() && self.max_waiters != 0;
         async move {
@@ -1825,15 +1842,18 @@ impl<B: 'static> ConnectionPool<B> {
                         continue;
                     }
                 }
-                let Some(inner) = inner.upgrade() else { return };
+                let Some(shared) = inner.upgrade() else {
+                    return;
+                };
                 let mut retired = Vec::new();
                 let mut effects = Effects::default();
                 if sweep.is_some_and(|at| at <= now) {
-                    let Ok(mut guard) = inner.lock() else { return };
+                    let Ok(mut guard) = shared.lock() else { return };
                     last_sweep = Some(now);
                     let policy = guard.cache_policy();
                     let inner = &mut *guard;
-                    let mut meta = CacheMetadata::new(policy, &counters, &mut inner.san_index);
+                    let mut meta =
+                        CacheMetadata::new(policy, &shared.counters, &mut inner.san_index);
                     inner.next_expiry = None;
                     inner.physical.reap_expired(
                         now,
@@ -1843,7 +1863,7 @@ impl<B: 'static> ConnectionPool<B> {
                         &mut effects,
                     );
                 } else if watch_waiters {
-                    let physical = inner
+                    let physical = shared
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .physical
@@ -1861,8 +1881,8 @@ impl<B: 'static> ConnectionPool<B> {
     /// Ensure the reaper is running on a local (single-threaded) runtime.
     pub(crate) fn ensure_reaper_local<R: RuntimeLocal>(&self) {
         self.clock.assert_runtime::<R>();
-        if !self.reaper_spawned.load(Ordering::Relaxed)
-            && !self.reaper_spawned.swap(true, Ordering::AcqRel)
+        if !self.inner.reaper_spawned.load(Ordering::Relaxed)
+            && !self.inner.reaper_spawned.swap(true, Ordering::AcqRel)
         {
             R::spawn_local(self.reaper::<R>());
         }

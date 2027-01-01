@@ -132,7 +132,7 @@ impl HandoffMetadata {
 
 /// A started handoff has its own cancellation responsibility, not a channel guard.
 pub(super) struct Handoff {
-    receiver: Arc<dyn BodyObserver>,
+    receiver: Option<Arc<dyn BodyObserver>>,
     metadata: HandoffMetadata,
     waiting: bool,
 }
@@ -144,19 +144,19 @@ impl Handoff {
 
     pub(super) fn start(receiver: Arc<dyn BodyObserver>, metadata: HandoffMetadata) -> Self {
         let mut handoff = Self {
-            receiver,
+            receiver: Some(receiver),
             metadata,
             waiting: false,
         };
-        if handoff
-            .receiver
-            .sse_interest()
-            .contains(Interest::RESPONSE_CHANNEL_HANDOFF)
+        if let Some(receiver) = &handoff.receiver
+            && receiver
+                .sse_interest()
+                .contains(Interest::RESPONSE_CHANNEL_HANDOFF)
         {
-            handoff.receiver.on_response_channel_handoff(
+            receiver.on_response_channel_handoff(
                 &ResponseChannelHandoffEvent::ChannelHandoffStarted {
                     info: handoff.metadata.info(),
-                    at: handoff.receiver.timing_precision().now(),
+                    at: receiver.timing_precision().now(),
                 },
             );
         }
@@ -166,16 +166,16 @@ impl Handoff {
 
     pub(super) fn failed(&mut self, error: &AioductError) {
         self.waiting = false;
-        if self
-            .receiver
-            .sse_interest()
-            .contains(Interest::RESPONSE_CHANNEL_HANDOFF)
+        if let Some(receiver) = &self.receiver
+            && receiver
+                .sse_interest()
+                .contains(Interest::RESPONSE_CHANNEL_HANDOFF)
         {
-            self.receiver.on_response_channel_handoff(
+            receiver.on_response_channel_handoff(
                 &ResponseChannelHandoffEvent::ChannelHandoffFailed {
                     info: self.metadata.info(),
                     error,
-                    at: self.receiver.timing_precision().now(),
+                    at: receiver.timing_precision().now(),
                 },
             );
         }
@@ -183,39 +183,39 @@ impl Handoff {
 
     pub(super) fn succeeded(mut self) -> Option<Box<Channel>> {
         self.waiting = false;
-        if self
-            .receiver
+        let receiver = self.receiver.take()?;
+        if receiver
             .sse_interest()
             .contains(Interest::RESPONSE_CHANNEL_HANDOFF)
             && let Some(connection) = self.metadata.connection
         {
-            self.receiver.on_response_channel_handoff(
+            receiver.on_response_channel_handoff(
                 &ResponseChannelHandoffEvent::ResponseChannelHandoff {
                     info: self.metadata.info(),
                     connection,
-                    at: self.receiver.timing_precision().now(),
+                    at: receiver.timing_precision().now(),
                 },
             );
         }
-        self.receiver
+        receiver
             .sse_interest()
             .contains(Interest::CHANNEL_LIFECYCLE)
-            .then(|| Box::new(Channel::new(&self.receiver)))
+            .then(|| Box::new(Channel::new(receiver)))
     }
 }
 
 impl Drop for Handoff {
     fn drop(&mut self) {
         if std::mem::replace(&mut self.waiting, false)
-            && self
-                .receiver
+            && let Some(receiver) = &self.receiver
+            && receiver
                 .sse_interest()
                 .contains(Interest::RESPONSE_CHANNEL_HANDOFF)
         {
-            self.receiver.on_response_channel_handoff(
+            receiver.on_response_channel_handoff(
                 &ResponseChannelHandoffEvent::ChannelHandoffCancelled {
                     info: self.metadata.info(),
-                    at: self.receiver.timing_precision().now(),
+                    at: receiver.timing_precision().now(),
                 },
             );
         }
@@ -232,13 +232,14 @@ pub(super) struct Channel {
 }
 
 impl Channel {
-    fn new(receiver: &Arc<dyn BodyObserver>) -> Self {
+    fn new(receiver: Arc<dyn BodyObserver>) -> Self {
+        let bytes = receiver
+            .sse_interest()
+            .contains(Interest::CHANNEL_BYTES)
+            .then(|| Box::new((0, 0)));
         Self {
-            receiver: receiver.clone(),
-            bytes: receiver
-                .sse_interest()
-                .contains(Interest::CHANNEL_BYTES)
-                .then(|| Box::new((0, 0))),
+            receiver,
+            bytes,
             read_eof: false,
             write_shutdown: false,
             detached: false,
@@ -247,7 +248,7 @@ impl Channel {
 
     #[cfg(any(test, all(feature = "__fuzz", not(target_arch = "wasm32"))))]
     pub(super) fn new_for_test(receiver: &Arc<dyn BodyObserver>) -> Self {
-        Self::new(receiver)
+        Self::new(Arc::clone(receiver))
     }
 
     #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]

@@ -172,11 +172,7 @@ impl EndpointShared {
 
         match accepted {
             Ok((connecting, conn_shared)) => {
-                spawn_connection_driver(
-                    conn_shared,
-                    Arc::clone(&self.socket),
-                    Arc::clone(&self.runtime),
-                );
+                spawn_connection_driver(conn_shared, Arc::clone(&self.socket));
                 Ok(connecting)
             }
             Err(cause) => {
@@ -275,7 +271,7 @@ impl Endpoint {
             }),
             driver_waker: AtomicWaker::new(),
             socket,
-            runtime: Arc::clone(&runtime),
+            runtime,
         });
 
         let recv_buf = vec![0u8; slot_len.saturating_mul(UDP_BATCH_SIZE)].into_boxed_slice();
@@ -289,7 +285,7 @@ impl Endpoint {
             response_buf: Vec::new(),
             finished: false,
         };
-        runtime.spawn(Box::pin(driver));
+        shared.runtime.spawn(Box::pin(driver));
 
         Ok(Self { shared })
     }
@@ -337,19 +333,19 @@ impl Endpoint {
 
     pub async fn wait_idle(&self) {
         WaitIdle {
-            shared: Arc::clone(&self.shared),
+            shared: &self.shared,
             waiter_id: None,
         }
         .await;
     }
 }
 
-struct WaitIdle {
-    shared: Arc<EndpointShared>,
+struct WaitIdle<'a> {
+    shared: &'a EndpointShared,
     waiter_id: Option<u64>,
 }
 
-impl Future for WaitIdle {
+impl Future for WaitIdle<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
@@ -375,7 +371,7 @@ impl Future for WaitIdle {
     }
 }
 
-impl Drop for WaitIdle {
+impl Drop for WaitIdle<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
             let removed = self.shared.inner.lock().idle_waiters.remove(&id);

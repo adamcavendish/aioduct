@@ -108,9 +108,9 @@ async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     let target = PoolKey::new(http::uri::Scheme::HTTPS, "b.example".parse().unwrap());
     let addr = "127.0.0.1:443".parse().unwrap();
     let cert = aioduct_test_server::tls::generate_self_signed(&["a.example", "b.example"]);
-    let tls = Arc::new(crate::tls::RustlsConnector::with_extra_roots(&[
-        crate::tls::Certificate::from_der(cert.cert_der.to_vec()),
-    ]));
+    let tls = crate::tls::RustlsConnector::with_extra_roots(&[crate::tls::Certificate::from_der(
+        cert.cert_der.to_vec(),
+    )]);
     // A has an H2 connection, but its only stream is busy when B queues.
     let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
     let (candidate, _ticket, _completion) = dials.start::<TokioRuntime>().await.unwrap();
@@ -119,7 +119,7 @@ async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     candidate.attach(&mut conn);
     let owner_id = conn.physical_id.unwrap();
     conn.remote_addr = Some(addr);
-    conn.sans = Arc::from(["b.example".to_owned()]);
+    conn.sans = Box::from(["b.example".to_owned()]);
     conn.peer_chain = Some(Arc::from([cert.cert_der]));
     let _notify = pool.track_exchanges(&owner, &mut conn, true);
     let first = conn.take_active_stream_permit().unwrap();
@@ -896,9 +896,9 @@ async fn unlink_alias_synchronously_refunds_unbalanced_stream_offer_before_resch
     let target = PoolKey::new(http::uri::Scheme::HTTPS, "b.example".parse().unwrap());
     let addr = "127.0.0.1:443".parse().unwrap();
     let cert = aioduct_test_server::tls::generate_self_signed(&["a.example", "b.example"]);
-    let tls = Arc::new(crate::tls::RustlsConnector::with_extra_roots(&[
-        crate::tls::Certificate::from_der(cert.cert_der.to_vec()),
-    ]));
+    let tls = crate::tls::RustlsConnector::with_extra_roots(&[crate::tls::Certificate::from_der(
+        cert.cert_der.to_vec(),
+    )]);
 
     // Install a non-balanced (`member == None`) H2 connection on A with limit 1.
     let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
@@ -909,7 +909,7 @@ async fn unlink_alias_synchronously_refunds_unbalanced_stream_offer_before_resch
     candidate.attach(&mut conn);
     let owner_id = conn.physical_id.unwrap();
     conn.remote_addr = Some(addr);
-    conn.sans = Arc::from(["b.example".to_owned()]);
+    conn.sans = Box::from(["b.example".to_owned()]);
     conn.peer_chain = Some(Arc::from([cert.cert_der]));
     let _notify = pool.track_exchanges(&owner, &mut conn, true);
     let first = conn.take_active_stream_permit().unwrap();

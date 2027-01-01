@@ -114,7 +114,7 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
             .alt_svc_h3(true)
             .timeout(Duration::from_secs(3))
     };
-    let engine = builder().build().unwrap();
+    let mut engine = builder().build().unwrap();
     let url = format!("https://localhost:{}", quic.port());
     let warm = engine
         .get(&url)
@@ -126,12 +126,11 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
     assert_eq!(warm.version(), http::Version::HTTP_3);
     warm.bytes().await.unwrap();
     let baseline = dns.load(Ordering::Relaxed);
-    // Share the real warmed pool, then switch this test client to fixed Unix routing.
-    let mut unix = engine.clone();
+    // Switch this test client (with its real warmed pool) to fixed Unix routing.
     let mut peer = UnixPeer::start(&["/preferred", "/cached", "/redirect", "/local", "/next"]);
-    unix.inner.core.unix_socket = Some(peer.path.clone());
-    unix.inner.core.prefer_h3 = true;
-    let response = unix
+    engine.inner_mut().core.unix_socket = Some(peer.path.clone());
+    engine.inner_mut().core.prefer_h3 = true;
+    let response = engine
         .get(&format!("{url}/preferred"))
         .unwrap()
         .send()
@@ -139,7 +138,7 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
         .unwrap();
     assert_eq!(response.version(), http::Version::HTTP_11);
     assert_eq!(response.text().await.unwrap(), "Unix");
-    unix.inner.core.prefer_h3 = false;
+    engine.inner_mut().core.prefer_h3 = false;
     let mut advertisement = http::HeaderMap::new();
     advertisement.insert(
         http::header::ALT_SVC,
@@ -150,7 +149,7 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
         &advertisement,
         std::time::Duration::ZERO,
     );
-    let cached = unix
+    let cached = engine
         .get(&format!("{url}/cached"))
         .unwrap()
         .send()

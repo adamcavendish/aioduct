@@ -783,7 +783,7 @@ impl Drop for LeaseToken {
 
 struct LeasedBytes {
     bytes: Bytes,
-    _lease: Option<Arc<LeaseToken>>,
+    _lease: Option<LeaseToken>,
 }
 
 impl Buf for LeasedBytes {
@@ -924,7 +924,7 @@ impl CoreFuzzBody {
                 } => {
                     let lease = self
                         .track_lease
-                        .then(|| Arc::new(LeaseToken::acquire(&self.live_leases)));
+                        .then(|| LeaseToken::acquire(&self.live_leases));
                     if set_end_stream_on_last && self.steps.is_empty() {
                         self.ended = true;
                     }

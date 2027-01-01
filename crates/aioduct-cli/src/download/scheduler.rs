@@ -314,7 +314,7 @@ impl GlobalScheduler {
                     created_at: file.created_at.clone(),
                     resume_skipped_pieces: file.resume_skipped_pieces,
                     allocation: "preallocated",
-                    checksum_status: super::checksum::read_status(&file.checksum_status),
+                    checksum_status: file.checksum_status.clone(),
                     last_error: inner.file_last_error.get(fid).cloned().flatten(),
                 }
             })
@@ -378,7 +378,7 @@ mod tests {
 
     fn make_entry(id: FileId, total_size: u64, piece_length: u32) -> FileEntry {
         let storage = PieceStorage::new(total_size, piece_length);
-        let segment_man = Arc::new(SegmentMan::new(storage, 2));
+        let segment_man = SegmentMan::new(storage, 2);
         let disk_writer = Arc::new(DiskWriter::null());
         FileEntry {
             id,
@@ -396,7 +396,7 @@ mod tests {
             last_modified: None,
             created_at: "test".into(),
             resume_skipped_pieces: 0,
-            checksum_status: crate::download::checksum::shared_status(None),
+            checksum_status: crate::download::checksum::initial_status_label(None),
         }
     }
 

@@ -191,7 +191,7 @@ pub(super) enum ResolverOption<R> {
 
 pub(super) struct HttpEngineBuilderInner<R, C, M: ExecutionMode = SendMode> {
     connector: C,
-    base_url: Option<Arc<url::Url>>,
+    base_url: Option<url::Url>,
     address_family: crate::address_family::AddressFamily,
     pool_idle_timeout: Duration,
     pool_max_lifetime: Option<Duration>,
@@ -245,7 +245,7 @@ pub(super) struct HttpEngineBuilderInner<R, C, M: ExecutionMode = SendMode> {
     #[cfg(feature = "tower")]
     tower_connector: Option<M::TowerConnectorSlot>,
     #[cfg(feature = "rustls")]
-    tls: Option<Arc<crate::tls::RustlsConnector>>,
+    tls: Option<crate::tls::RustlsConnector>,
     #[cfg(feature = "rustls")]
     min_tls_version: Option<TlsVersion>,
     #[cfg(feature = "rustls")]
@@ -480,7 +480,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
     }
 
     #[cfg(feature = "rustls")]
-    fn build_tls(&mut self) -> Result<Option<Arc<crate::tls::RustlsConnector>>, AioductError> {
+    fn build_tls(&mut self) -> Result<Option<crate::tls::RustlsConnector>, AioductError> {
         let has_version_constraints =
             self.min_tls_version.is_some() || self.max_tls_version.is_some();
         let has_extra_config = !self.extra_root_certs.is_empty() || self.client_identity.is_some();
@@ -527,34 +527,31 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
                     .map(|c| c.der)
                     .collect();
                 let identity = self.client_identity.take().map(|id| (id.certs, id.key));
-                Some(Arc::new(crate::tls::RustlsConnector::build_configured(
+                Some(crate::tls::RustlsConnector::build_configured(
                     root_store,
                     &versions,
                     crls,
                     self.danger_accept_invalid_hostnames,
                     identity,
-                )?))
+                )?)
             } else if let Some(identity) = self.client_identity.take() {
-                Some(Arc::new(
-                    crate::tls::RustlsConnector::with_identity_versioned(
-                        &self.extra_root_certs,
-                        identity,
-                        &versions,
-                    )?,
-                ))
+                Some(crate::tls::RustlsConnector::with_identity_versioned(
+                    &self.extra_root_certs,
+                    identity,
+                    &versions,
+                )?)
             } else {
-                Some(Arc::new(
-                    crate::tls::RustlsConnector::with_webpki_roots_versioned(&versions),
+                Some(crate::tls::RustlsConnector::with_webpki_roots_versioned(
+                    &versions,
                 ))
             }
         } else {
-            Some(Arc::new(crate::tls::RustlsConnector::with_webpki_roots()))
+            Some(crate::tls::RustlsConnector::with_webpki_roots())
         };
 
         if let Some(enable_sni) = self.tls_sni {
-            let c = connector
-                .get_or_insert_with(|| Arc::new(crate::tls::RustlsConnector::with_webpki_roots()));
-            Arc::make_mut(c).config_mut().enable_sni = enable_sni;
+            let c = connector.get_or_insert_with(crate::tls::RustlsConnector::with_webpki_roots);
+            c.config_mut().enable_sni = enable_sni;
         }
 
         Ok(connector)
@@ -671,7 +668,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if self.alt_svc_h3_enabled
             && !tls
-                .as_deref()
+                .as_ref()
                 .is_some_and(|connector| connector.config().enable_sni)
         {
             //= references/rfc/rfc7838.txt#section-2.3
@@ -689,7 +686,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
         let h3_endpoint = M::build_h3_endpoint(H3BuildInputs {
             clock: clock.clone(),
             enabled: self.h3_enabled,
-            tls: tls.as_deref(),
+            tls: tls.as_ref(),
             local_address: self.local_address,
             #[cfg(target_os = "linux")]
             interface: self.interface.as_deref(),
@@ -704,8 +701,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
 
         let discovery = self
             .client_side_load_balancing
-            .map(|config| Discovery::new(clock.clone(), config, M::drive_endpoint_plan))
-            .map(Arc::new);
+            .map(|config| Discovery::new(clock.clone(), config, M::drive_endpoint_plan));
         let has_discovery = discovery.is_some();
 
         let h2c_probe_cache = self
@@ -824,9 +820,10 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         let connection_observer = (std::any::TypeId::of::<O>()
             != std::any::TypeId::of::<NoopObserver>())
         .then(|| Arc::clone(&observer) as Arc<dyn ConnectionObserverFactory>);
-        let inner = self
-            .inner
-            .build_inner(timing_precision, connection_observer)?;
+        let inner = Arc::new(
+            self.inner
+                .build_inner(timing_precision, connection_observer)?,
+        );
         Ok(HttpEngine { inner, observer })
     }
 }

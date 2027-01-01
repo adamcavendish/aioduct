@@ -718,7 +718,6 @@ impl LocalQuicEndpoint {
             LocalUdpSocket::Compio(sock) => {
                 runtime.spawn_local(Box::pin(run_compio_endpoint(
                     Arc::clone(&core),
-                    core.driver.clone(),
                     sock.clone(),
                     Rc::clone(&runtime),
                     slot_len,
@@ -812,7 +811,6 @@ enum EndpointExit {
 
 struct PollEndpointDriver<N: QuicNow> {
     core: Option<Arc<EndpointCore>>,
-    driver: Driver,
     now: N,
     socket: Option<Arc<dyn H3UdpSocket>>,
     stateless_sender: Option<Pin<Box<dyn H3UdpSender>>>,
@@ -825,12 +823,10 @@ struct PollEndpointDriver<N: QuicNow> {
 
 impl<N: QuicNow> PollEndpointDriver<N> {
     fn new(core: Arc<EndpointCore>, socket: Arc<dyn H3UdpSocket>, now: N, slot_len: usize) -> Self {
-        let driver = core.driver.clone();
         let recv_buf = vec![0u8; slot_len.saturating_mul(UDP_BATCH_SIZE)].into_boxed_slice();
         let recv_meta = vec![UdpRecvMeta::default(); UDP_BATCH_SIZE].into_boxed_slice();
         Self {
             core: Some(core),
-            driver,
             now,
             socket: Some(socket),
             stateless_sender: None,
@@ -848,12 +844,13 @@ impl<N: QuicNow> PollEndpointDriver<N> {
             return;
         };
         core.teardown(exit);
+        let driver = core.driver.clone();
         // Drop sender, socket, and `core` BEFORE marking disposed so exclusive
         // endpoint disposal immediately observes the released socket.
         drop(self.stateless_sender.take());
         drop(self.socket.take());
         drop(core);
-        self.driver.mark_disposed();
+        driver.mark_disposed();
     }
 }
 
@@ -1008,17 +1005,15 @@ async fn yield_once() {
 #[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
 struct CompioEndpointTeardown {
     core: Option<Arc<EndpointCore>>,
-    driver: Driver,
     torn_down: bool,
     disposed: bool,
 }
 
 #[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
 impl CompioEndpointTeardown {
-    fn new(core: Arc<EndpointCore>, driver: Driver) -> Self {
+    fn new(core: Arc<EndpointCore>) -> Self {
         Self {
             core: Some(core),
-            driver,
             torn_down: false,
             disposed: false,
         }
@@ -1034,10 +1029,19 @@ impl CompioEndpointTeardown {
         }
     }
 
+    fn mark_disposed(&mut self) {
+        if !self.disposed {
+            self.disposed = true;
+            if let Some(core) = self.core.take() {
+                let driver = core.driver.clone();
+                drop(core);
+                driver.mark_disposed();
+            }
+        }
+    }
+
     fn finish_disposed(mut self) {
-        drop(self.core.take());
-        self.disposed = true;
-        self.driver.mark_disposed();
+        self.mark_disposed();
     }
 }
 
@@ -1047,11 +1051,7 @@ impl Drop for CompioEndpointTeardown {
         if !self.torn_down {
             self.record_and_teardown(EndpointExit::Stopped);
         }
-        drop(self.core.take());
-        if !self.disposed {
-            self.disposed = true;
-            self.driver.mark_disposed();
-        }
+        self.mark_disposed();
     }
 }
 
@@ -1063,7 +1063,6 @@ impl Drop for CompioEndpointTeardown {
 #[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
 async fn run_compio_endpoint(
     core: Arc<EndpointCore>,
-    driver: Driver,
     socket: CompioUdpSocket,
     runtime: Rc<dyn LocalQuicRuntime>,
     slot_len: usize,
@@ -1071,7 +1070,7 @@ async fn run_compio_endpoint(
     // Declaration order guarantees reverse drop order on cancellation:
     // inner `recv_fut`/`stateless_fut` drop first -> `socket` drops second ->
     // `teardown` drops last (dropping `core` and calling `driver.mark_disposed()`).
-    let mut teardown = CompioEndpointTeardown::new(core, driver);
+    let mut teardown = CompioEndpointTeardown::new(core);
     let socket = socket;
 
     let exit = {

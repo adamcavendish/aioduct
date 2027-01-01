@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aioduct::{RetryConfig, TokioClient};
@@ -8,7 +8,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::checksum::{self, ChecksumSpec, SharedChecksumStatus};
+use super::checksum::{self, ChecksumSpec};
 use super::cli::Cli;
 use super::control_file::ControlFile;
 use super::disk_writer::DiskWriter;
@@ -23,13 +23,12 @@ use super::request_config::ExtraRequestConfig;
 use super::scheduler::GlobalScheduler;
 use super::segment_man::SegmentMan;
 use super::speed_monitor::SpeedMonitor;
-use super::tui_state;
+use super::tui_state::{self, EventLog};
 use super::worker;
 
-#[derive(Clone)]
 pub struct DownloadEngine {
     client: TokioClient,
-    cli: Arc<Cli>,
+    cli: Cli,
     extra: Arc<ExtraRequestConfig>,
     checksum: Option<ChecksumSpec>,
 }
@@ -48,6 +47,10 @@ impl DownloadEngine {
         &self.client
     }
 
+    pub fn cli(&self) -> &Cli {
+        &self.cli
+    }
+
     pub fn has_checksum(&self) -> bool {
         self.checksum.is_some()
     }
@@ -56,11 +59,10 @@ impl DownloadEngine {
         let total_size = std::fs::metadata(output)
             .map(|meta| meta.len())
             .unwrap_or(0);
-        self.verify_output_path(output, total_size, None, None, None)
-            .await
+        Self::verify_output_path_with(self.checksum.as_ref(), output, total_size, None, None).await
     }
 
-    pub fn new(cli: Arc<Cli>, checksum: Option<ChecksumSpec>) -> Self {
+    pub fn new(cli: Cli, checksum: Option<ChecksumSpec>) -> Self {
         let mut builder = TokioClient::builder()
             .timeout(cli.timeout_duration())
             .connect_timeout(cli.connect_timeout_duration());
@@ -170,10 +172,7 @@ impl DownloadEngine {
         };
 
         match result {
-            Ok(size) => {
-                self.verify_completed_download(task, size, None, None, None)
-                    .await
-            }
+            Ok(size) => self.verify_completed_download(task, size, None, None).await,
             Err(e) => DownloadResult {
                 output: task.output.clone(),
                 total_size: 0,
@@ -211,7 +210,6 @@ impl DownloadEngine {
                 let piece_length =
                     compute_piece_length(total_size, split_count as u32, self.cli.piece_size);
                 let control_path = ControlFile::control_path(&task.output);
-                let checksum_status = checksum::shared_status(self.checksum.as_ref());
                 let (storage, created_at, resume_skipped_pieces) = resume_or_new_storage(
                     task,
                     &control_path,
@@ -226,7 +224,6 @@ impl DownloadEngine {
                         .verify_completed_download(
                             task,
                             total_size,
-                            Some(&checksum_status),
                             Some(&events),
                             Some(idx as FileId),
                         )
@@ -264,7 +261,7 @@ impl DownloadEngine {
                 };
 
                 let file_id = idx as FileId;
-                let segment_man = Arc::new(SegmentMan::new(storage, split_count as u32));
+                let segment_man = SegmentMan::new(storage, split_count as u32);
                 let filename = task
                     .output
                     .file_name()
@@ -288,7 +285,7 @@ impl DownloadEngine {
                     last_modified: task.last_modified.clone(),
                     created_at: created_at.clone(),
                     resume_skipped_pieces,
-                    checksum_status,
+                    checksum_status: checksum::initial_status_label(self.checksum.as_ref()),
                 };
 
                 scheduler.add_file(entry);
@@ -296,15 +293,17 @@ impl DownloadEngine {
                 file_created_at.push((file_id, created_at));
             } else {
                 // Non-range files: spawn concurrent download
-                let engine = self.clone();
+                let client = self.client.clone();
+                let extra = Arc::clone(&self.extra);
+                let checksum = self.checksum.clone();
                 let url = task.url.clone();
                 let output = task.output.clone();
                 non_range_handles.push((
                     idx,
                     tokio::spawn(async move {
                         let progress = super::progress::ProgressHandle::hidden();
-                        let req = match engine.client.get(&url) {
-                            Ok(r) => engine.extra.apply_to(r),
+                        let req = match client.get(&url) {
+                            Ok(r) => extra.apply_to(r),
                             Err(e) => {
                                 return DownloadResult {
                                     output,
@@ -367,9 +366,14 @@ impl DownloadEngine {
                                     }
                                 }
                                 let _ = file.flush().await;
-                                engine
-                                    .verify_output_path(&output, downloaded, None, None, None)
-                                    .await
+                                Self::verify_output_path_with(
+                                    checksum.as_ref(),
+                                    &output,
+                                    downloaded,
+                                    None,
+                                    None,
+                                )
+                                .await
                             }
                             Err(e) => DownloadResult {
                                 output,
@@ -535,7 +539,6 @@ impl DownloadEngine {
                         self.verify_completed_download(
                             task,
                             snap.total_size,
-                            None,
                             Some(&events),
                             Some(*file_id),
                         )
@@ -573,20 +576,24 @@ impl DownloadEngine {
         &self,
         task: &DownloadTask,
         total_size: u64,
-        checksum_status: Option<&SharedChecksumStatus>,
-        events: Option<&tui_state::SharedEventLog>,
+        events: Option<&EventLog>,
         file_id: Option<FileId>,
     ) -> DownloadResult {
-        self.verify_output_path(&task.output, total_size, checksum_status, events, file_id)
-            .await
+        Self::verify_output_path_with(
+            self.checksum.as_ref(),
+            &task.output,
+            total_size,
+            events,
+            file_id,
+        )
+        .await
     }
 
-    async fn verify_output_path(
-        &self,
+    async fn verify_output_path_with(
+        checksum: Option<&ChecksumSpec>,
         output: &std::path::Path,
         total_size: u64,
-        checksum_status: Option<&SharedChecksumStatus>,
-        events: Option<&tui_state::SharedEventLog>,
+        events: Option<&EventLog>,
         file_id: Option<FileId>,
     ) -> DownloadResult {
         if let Err(message) = validate_output_metadata(output, total_size) {
@@ -598,7 +605,7 @@ impl DownloadEngine {
             };
         }
 
-        let Some(spec) = self.checksum.as_ref() else {
+        let Some(spec) = checksum else {
             return DownloadResult {
                 output: output.to_path_buf(),
                 total_size,
@@ -612,9 +619,6 @@ impl DownloadEngine {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        if let Some(status) = checksum_status {
-            checksum::set_status(status, format!("{} verifying", spec.algorithm_label()));
-        }
         push_checksum_event(
             events,
             tui_state::EventSeverity::Info,
@@ -626,9 +630,6 @@ impl DownloadEngine {
         match checksum::verify_file(output, spec).await {
             Ok(report) => {
                 let status = report.status_label();
-                if let Some(checksum_status) = checksum_status {
-                    checksum::set_status(checksum_status, status.clone());
-                }
                 push_checksum_event(
                     events,
                     tui_state::EventSeverity::Info,
@@ -646,9 +647,6 @@ impl DownloadEngine {
             Err(checksum::ChecksumError::Mismatch(report)) => {
                 let status = report.status_label();
                 let message = super::tui_state::sanitize_for_display(&report.summary());
-                if let Some(checksum_status) = checksum_status {
-                    checksum::set_status(checksum_status, status.clone());
-                }
                 push_checksum_event(
                     events,
                     tui_state::EventSeverity::Error,
@@ -665,12 +663,6 @@ impl DownloadEngine {
             }
             Err(e) => {
                 let message = super::tui_state::sanitize_for_display(&e.to_string());
-                if let Some(checksum_status) = checksum_status {
-                    checksum::set_status(
-                        checksum_status,
-                        format!("{} failed", spec.algorithm_label()),
-                    );
-                }
                 push_checksum_event(
                     events,
                     tui_state::EventSeverity::Error,
@@ -769,12 +761,10 @@ impl DownloadEngine {
             std::fs::create_dir_all(parent)?;
         }
 
-        let disk_writer = Arc::new(DiskWriter::open_or_create(&task.output, total_size)?);
+        let disk_writer = DiskWriter::open_or_create(&task.output, total_size)?;
 
         let segment_man = Arc::new(SegmentMan::new(storage, split_count as u32));
-        let speed = Arc::new(std::sync::Mutex::new(SpeedMonitor::new(
-            Duration::from_secs(5),
-        )));
+        let speed = Mutex::new(SpeedMonitor::new(Duration::from_secs(5)));
         let cancel = CancellationToken::new();
 
         let num_workers = split_count.min(self.cli.max_connection_per_server.get());
@@ -782,7 +772,6 @@ impl DownloadEngine {
 
         let worker_states = tui_state::new_worker_states(num_workers);
         let events = tui_state::new_event_log();
-        let checksum_status = checksum::shared_status(self.checksum.as_ref());
 
         let piece_grid = if !self.cli.plain {
             let filename = task
@@ -805,7 +794,7 @@ impl DownloadEngine {
                     created_at: created_at.clone(),
                     resume_skipped_pieces: _resume_skipped_pieces,
                     allocation: "preallocated",
-                    checksum_status: Arc::clone(&checksum_status),
+                    checksum_status: checksum::initial_status_label(self.checksum.as_ref()),
                 },
                 num_workers,
                 Arc::clone(&worker_states),
@@ -822,9 +811,9 @@ impl DownloadEngine {
             expected_total_size: total_size,
             if_range,
             extra: Arc::clone(&self.extra),
-            disk_writer: Arc::clone(&disk_writer),
+            disk_writer,
             segment_man: Arc::clone(&segment_man),
-            speed: Arc::clone(&speed),
+            speed,
             worker_states: Arc::clone(&worker_states),
             events: Arc::clone(&events),
             cancel: cancel.clone(),
@@ -897,7 +886,7 @@ impl DownloadEngine {
             return Err(e);
         }
 
-        disk_writer.sync()?;
+        worker_ctx.disk_writer.sync()?;
         let all_done = segment_man.snapshot_storage(|s| s.all_complete());
         if all_done {
             let _ = std::fs::remove_file(&control_path);
@@ -936,7 +925,7 @@ impl DownloadEngine {
 }
 
 fn push_checksum_event(
-    events: Option<&tui_state::SharedEventLog>,
+    events: Option<&EventLog>,
     severity: tui_state::EventSeverity,
     file_id: Option<FileId>,
     file_name: &str,

@@ -466,8 +466,8 @@ where
         driver_waker: None,
     }));
     // Hold only `Arc<H2Control>` (not a cloned `H2Connection`) so dropping all
-    // pooled/caller handles immediately drops `SenderGuard` and triggers
-    // graceful shutdown without waiting for `idle_timeout`.
+    // pooled/caller handles immediately drops the last `H2KeepAlive` and
+    // triggers graceful shutdown without waiting for `idle_timeout`.
     let control = Arc::clone(sender.control());
     let handle = PooledH2Handle {
         id,

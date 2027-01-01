@@ -7,6 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -565,6 +566,14 @@ pub(super) struct ConnectionHandles {
     shared: Arc<ConnectionShared>,
 }
 
+impl Deref for ConnectionHandles {
+    type Target = ConnectionShared;
+
+    fn deref(&self) -> &ConnectionShared {
+        &self.shared
+    }
+}
+
 impl Drop for ConnectionHandles {
     fn drop(&mut self) {
         let should_close = self.shared.state.lock().close_reason.is_none();
@@ -672,10 +681,7 @@ impl Future for Connecting {
                 let Some(handles) = self.handles.take() else {
                     return Poll::Ready(Err(ConnectionError::LocallyClosed));
                 };
-                return Poll::Ready(Ok(Connection {
-                    shared: Arc::clone(&self.shared),
-                    handles,
-                }));
+                return Poll::Ready(Ok(Connection { handles }));
             }
             old_waker = state.handshake_waiter.replace(cx.waker().clone());
         }
@@ -687,36 +693,33 @@ impl Future for Connecting {
 /// Cloneable handle to an established server-side QUIC connection.
 #[derive(Clone, Debug)]
 pub struct Connection {
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
 }
 
 impl Connection {
-    pub(crate) fn runtime(&self) -> &Arc<dyn ServerRuntime> {
-        &self.shared.runtime
+    pub(crate) fn runtime(&self) -> &dyn ServerRuntime {
+        self.handles.runtime.as_ref()
     }
 
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
-        let now = self.shared.runtime.now();
-        self.shared
+        let now = self.handles.runtime.now();
+        self.handles
             .close_local(now, error_code, Bytes::copy_from_slice(reason));
     }
 
     pub fn close_reason(&self) -> Option<ConnectionError> {
-        self.shared.state.lock().close_reason.clone()
+        self.handles.state.lock().close_reason.clone()
     }
 
     pub fn closed(&self) -> Closed {
         Closed {
-            shared: Arc::clone(&self.shared),
-            _handles: Arc::clone(&self.handles),
+            handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
     }
 
     pub fn open_bi(&self) -> OpenBi {
         OpenBi {
-            shared: Arc::clone(&self.shared),
             handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
@@ -724,7 +727,6 @@ impl Connection {
 
     pub fn open_uni(&self) -> OpenUni {
         OpenUni {
-            shared: Arc::clone(&self.shared),
             handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
@@ -732,7 +734,6 @@ impl Connection {
 
     pub fn accept_bi(&self) -> AcceptBi {
         AcceptBi {
-            shared: Arc::clone(&self.shared),
             handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
@@ -740,14 +741,13 @@ impl Connection {
 
     pub fn accept_uni(&self) -> AcceptUni {
         AcceptUni {
-            shared: Arc::clone(&self.shared),
             handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
     }
 
     pub fn handshake_data(&self) -> Option<Box<dyn Any>> {
-        self.shared
+        self.handles
             .state
             .lock()
             .conn
@@ -757,40 +757,39 @@ impl Connection {
 
     pub fn set_max_concurrent_bi_streams(&self, count: VarInt) {
         {
-            let mut state = self.shared.state.lock();
+            let mut state = self.handles.state.lock();
             state.conn.set_max_concurrent_streams(Dir::Bi, count);
             state.needs_drive = true;
         }
-        self.shared.driver_waker.wake();
+        self.handles.driver_waker.wake();
     }
 
     pub fn set_max_concurrent_uni_streams(&self, count: VarInt) {
         {
-            let mut state = self.shared.state.lock();
+            let mut state = self.handles.state.lock();
             state.conn.set_max_concurrent_streams(Dir::Uni, count);
             state.needs_drive = true;
         }
-        self.shared.driver_waker.wake();
+        self.handles.driver_waker.wake();
     }
 
     pub fn remote_address(&self) -> SocketAddr {
-        self.shared.state.lock().conn.remote_address()
+        self.handles.state.lock().conn.remote_address()
     }
 
     pub fn stats(&self) -> ConnectionStats {
-        self.shared.state.lock().conn.stats()
+        self.handles.state.lock().conn.stats()
     }
 
     pub fn stable_id(&self) -> usize {
-        self.shared.stable_id
+        self.handles.stable_id
     }
 }
 
 /// Future returned by [`Connection::closed`].
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Closed {
-    shared: Arc<ConnectionShared>,
-    _handles: Arc<ConnectionHandles>,
+    handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
 
@@ -800,7 +799,7 @@ impl Future for Closed {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let (outcome, old_waker) = {
-            let mut state = this.shared.state.lock();
+            let mut state = this.handles.state.lock();
             if let Some(err) = state.close_reason.clone() {
                 let removed = this
                     .waiter_id
@@ -823,7 +822,7 @@ impl Future for Closed {
 impl Drop for Closed {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            let removed = self.shared.state.lock().closed_waiters.remove(&id);
+            let removed = self.handles.state.lock().closed_waiters.remove(&id);
             drop(removed);
         }
     }
@@ -832,7 +831,6 @@ impl Drop for Closed {
 /// Future returned by [`Connection::open_bi`].
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct OpenBi {
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -842,12 +840,12 @@ impl Future for OpenBi {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.shared
+        this.handles
             .poll_open_id(Dir::Bi, &mut this.waiter_id, cx)
             .map_ok(|id| {
                 (
-                    SendStream::new(id, Arc::clone(&this.shared), Arc::clone(&this.handles)),
-                    RecvStream::new(id, Arc::clone(&this.shared), Arc::clone(&this.handles)),
+                    SendStream::new(id, Arc::clone(&this.handles)),
+                    RecvStream::new(id, Arc::clone(&this.handles)),
                 )
             })
     }
@@ -856,7 +854,7 @@ impl Future for OpenBi {
 impl Drop for OpenBi {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            self.shared.cancel_open_waiter(Dir::Bi, id);
+            self.handles.cancel_open_waiter(Dir::Bi, id);
         }
     }
 }
@@ -864,7 +862,6 @@ impl Drop for OpenBi {
 /// Future returned by [`Connection::open_uni`].
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct OpenUni {
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -874,16 +871,16 @@ impl Future for OpenUni {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.shared
+        this.handles
             .poll_open_id(Dir::Uni, &mut this.waiter_id, cx)
-            .map_ok(|id| SendStream::new(id, Arc::clone(&this.shared), Arc::clone(&this.handles)))
+            .map_ok(|id| SendStream::new(id, Arc::clone(&this.handles)))
     }
 }
 
 impl Drop for OpenUni {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            self.shared.cancel_open_waiter(Dir::Uni, id);
+            self.handles.cancel_open_waiter(Dir::Uni, id);
         }
     }
 }
@@ -891,7 +888,6 @@ impl Drop for OpenUni {
 /// Future returned by [`Connection::accept_bi`].
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct AcceptBi {
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -901,12 +897,12 @@ impl Future for AcceptBi {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.shared
+        this.handles
             .poll_accept_id(Dir::Bi, &mut this.waiter_id, cx)
             .map_ok(|id| {
                 (
-                    SendStream::new(id, Arc::clone(&this.shared), Arc::clone(&this.handles)),
-                    RecvStream::new(id, Arc::clone(&this.shared), Arc::clone(&this.handles)),
+                    SendStream::new(id, Arc::clone(&this.handles)),
+                    RecvStream::new(id, Arc::clone(&this.handles)),
                 )
             })
     }
@@ -915,7 +911,7 @@ impl Future for AcceptBi {
 impl Drop for AcceptBi {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            self.shared.cancel_accept_waiter(Dir::Bi, id);
+            self.handles.cancel_accept_waiter(Dir::Bi, id);
         }
     }
 }
@@ -923,7 +919,6 @@ impl Drop for AcceptBi {
 /// Future returned by [`Connection::accept_uni`].
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct AcceptUni {
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -933,16 +928,16 @@ impl Future for AcceptUni {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.shared
+        this.handles
             .poll_accept_id(Dir::Uni, &mut this.waiter_id, cx)
-            .map_ok(|id| RecvStream::new(id, Arc::clone(&this.shared), Arc::clone(&this.handles)))
+            .map_ok(|id| RecvStream::new(id, Arc::clone(&this.handles)))
     }
 }
 
 impl Drop for AcceptUni {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            self.shared.cancel_accept_waiter(Dir::Uni, id);
+            self.handles.cancel_accept_waiter(Dir::Uni, id);
         }
     }
 }
@@ -950,14 +945,13 @@ impl Drop for AcceptUni {
 pub(super) fn spawn_connection_driver(
     shared: Arc<ConnectionShared>,
     socket: Arc<dyn ServerUdpSocket>,
-    runtime: Arc<dyn ServerRuntime>,
 ) {
+    let runtime = Arc::clone(&shared.runtime);
     let sender = Arc::clone(&socket).create_sender();
     let driver = ConnectionDriver {
         shared,
         socket: Some(socket),
         sender: Some(sender),
-        runtime: Arc::clone(&runtime),
         timer: None,
         timer_deadline: None,
         transmit_buf: Vec::new(),
@@ -973,7 +967,6 @@ struct ConnectionDriver {
     shared: Arc<ConnectionShared>,
     socket: Option<Arc<dyn ServerUdpSocket>>,
     sender: Option<Pin<Box<dyn ServerUdpSender>>>,
-    runtime: Arc<dyn ServerRuntime>,
     timer: Option<BoxUnitFuture>,
     timer_deadline: Option<Instant>,
     transmit_buf: Vec<u8>,
@@ -1136,7 +1129,7 @@ impl ConnectionDriver {
             Some(deadline) => {
                 if self.timer_deadline != Some(deadline) {
                     self.timer_deadline = Some(deadline);
-                    self.timer = Some(self.runtime.sleep_until(deadline));
+                    self.timer = Some(self.shared.runtime.sleep_until(deadline));
                 }
                 if let Some(timer) = self.timer.as_mut()
                     && timer.as_mut().poll(cx).is_ready()
@@ -1176,7 +1169,7 @@ impl Future for ConnectionDriver {
         }
 
         for round in 0..MAX_DRIVE_ROUNDS_PER_POLL {
-            let now = this.runtime.now();
+            let now = this.shared.runtime.now();
             if this.timer_deadline.is_some_and(|d| d <= now) {
                 this.timer_deadline = None;
                 this.timer = None;
@@ -1334,12 +1327,12 @@ impl Future for ConnectionDriver {
                 TransmitStep::Sent {
                     more_possible: true,
                 } => {
-                    let _ = this.arm_or_check_timer(cx, this.runtime.now());
+                    let _ = this.arm_or_check_timer(cx, this.shared.runtime.now());
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
                 TransmitStep::Blocked => {
-                    if this.arm_or_check_timer(cx, this.runtime.now()) {
+                    if this.arm_or_check_timer(cx, this.shared.runtime.now()) {
                         timeout_due = true;
                         should_loop = true;
                     } else {
@@ -1360,7 +1353,7 @@ impl Future for ConnectionDriver {
                     should_loop = true;
                 }
                 drop(state);
-                if this.arm_or_check_timer(cx, this.runtime.now()) {
+                if this.arm_or_check_timer(cx, this.shared.runtime.now()) {
                     timeout_due = true;
                     should_loop = true;
                 }

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use aioduct::EcnCodepoint;
 use atomic_waker::AtomicWaker;
-use parking_lot::RwLock;
 
 use crate::arp::{ArpLookup, ArpTable, PendingUdp};
 use crate::checksum::ipv4_header_checksum;
@@ -312,7 +311,7 @@ impl<D: PacketDevice> NetStack<D> {
             arp.insert_static(ip, mac);
         }
         let driver_waker = Arc::new(AtomicWaker::new());
-        let mut udp = UdpPortTable::new(
+        let udp = UdpPortTable::new(
             UdpPortTableConfig {
                 local_ip: config.local_ip,
                 ephemeral_ports: config.ephemeral_ports.clone(),
@@ -343,7 +342,7 @@ impl<D: PacketDevice> NetStack<D> {
                 }
                 routes.insert_static(ip, mac);
             }
-            udp.static_routes = Some(Arc::new(RwLock::new(routes)));
+            udp.set_static_routes(routes);
         }
         Ok(Self {
             device,
@@ -578,9 +577,7 @@ impl<D: PacketDevice> NetStack<D> {
     pub fn insert_static_neighbor(&mut self, ip: Ipv4Addr, mac: MacAddr) {
         if mac != MacAddr::ZERO && !mac.is_broadcast() {
             self.arp.insert_static(ip, mac);
-            if let Some(routes) = &self.udp.static_routes {
-                routes.write().insert_static(ip, mac);
-            }
+            self.udp.insert_static_route(ip, mac);
             let max_ctrl_tx_queue = self.max_ctrl_tx_queue();
             self.flush_pending_tcp(ip, mac, max_ctrl_tx_queue);
         }

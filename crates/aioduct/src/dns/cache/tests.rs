@@ -1521,7 +1521,7 @@ fn shared_dns_cache_coordinates_operations_and_generation_sync() {
             .with_max_entries(16)
             .with_stale_grace(Duration::from_secs(10)),
     );
-    let clone = shared.clone();
+    let clone = &shared;
     let key = CacheKey::global(name("shared.example.com."), RecordType::Aaaa);
     let soa = soa_record("example.com.", DnsClass::In, 60, 60);
 

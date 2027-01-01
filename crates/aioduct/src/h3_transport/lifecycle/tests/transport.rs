@@ -848,7 +848,7 @@ async fn endpoint_loss_wins_even_after_connection_driver_observes_closed_endpoin
         let closed = within::<TokioRuntime, _>(conn_handle.closed()).await;
         assert_eq!(closed, quinn_proto::ConnectionError::LocallyClosed);
         let outcome = within::<TokioRuntime, _>(driver.terminated()).await;
-        let setup_cause = super::super::setup_driver_cause(outcome, conn_handle.close_reason());
+        let setup_cause = super::super::setup_driver_cause(&outcome, conn_handle.close_reason());
         failure.check_protocol(&setup_cause);
         let preferred =
             super::super::prefer_driver_cause(super::super::transport_cause(closed), &driver);
@@ -909,7 +909,8 @@ async fn single_slot_admits_waiter_after_quic_driver_loss() {
             .pool_connection_wait_timeout(Duration::from_secs(3))
             .build()
             .unwrap();
-        let Some(crate::h3_transport::Endpoints::Exclusive(config)) = &mut client.inner.h3_endpoint
+        let Some(crate::h3_transport::Endpoints::Exclusive(config)) =
+            &mut client.inner_mut().h3_endpoint
         else {
             panic!("a finite physical cap requires an exclusive endpoint");
         };
@@ -996,7 +997,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
             sni_enabled: true,
         })
     } else {
-        Endpoints::Shared(Arc::new(
+        Endpoints::Shared(Box::new(
             SharedEndpoints::bind(client_runtime, &config, Some(remote.ip())).unwrap(),
         ))
     };
@@ -1035,7 +1036,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
         )
         .unwrap();
         let opened = sender
-            .open_request(wire, http::Method::GET, None, None, None, None, None)
+            .open_request(wire, http::Method::GET, None, None, None)
             .await
             .unwrap();
         let stopped = opened.stopped;

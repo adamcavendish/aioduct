@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -14,21 +13,9 @@ pub enum ChecksumError {
     Mismatch(ChecksumReport),
 }
 
-pub type SharedChecksumStatus = Arc<Mutex<String>>;
-
-pub fn shared_status(spec: Option<&ChecksumSpec>) -> SharedChecksumStatus {
-    Arc::new(Mutex::new(
-        spec.map(ChecksumSpec::pending_label)
-            .unwrap_or_else(|| "not configured".to_string()),
-    ))
-}
-
-pub fn read_status(status: &SharedChecksumStatus) -> String {
-    status.lock().unwrap().clone()
-}
-
-pub fn set_status(status: &SharedChecksumStatus, value: impl Into<String>) {
-    *status.lock().unwrap() = value.into();
+pub fn initial_status_label(spec: Option<&ChecksumSpec>) -> String {
+    spec.map(ChecksumSpec::pending_label)
+        .unwrap_or_else(|| "not configured".to_string())
 }
 
 pub async fn verify_file(

@@ -12,13 +12,21 @@ use crate::error::AioductError;
 type RedirectFn = dyn Fn(&Uri, &Uri, StatusCode, &Method) -> RedirectAction + Send + Sync;
 
 /// Controls how the client handles HTTP redirects.
+///
+/// Construct a policy with [`RedirectPolicy::none`],
+/// [`RedirectPolicy::limited`], [`RedirectPolicy::custom`], or
+/// [`RedirectPolicy::custom_with_max`]. [`Default`] follows up to 10 redirects
+/// (`RedirectPolicy::limited(10)`).
 #[derive(Clone)]
-pub enum RedirectPolicy {
-    /// Never follow redirects.
+#[must_use = "a RedirectPolicy does nothing unless passed to HttpEngineBuilder::redirect_policy"]
+pub struct RedirectPolicy {
+    inner: RedirectPolicyInner,
+}
+
+#[derive(Clone)]
+enum RedirectPolicyInner {
     None,
-    /// Follow up to N redirects.
     Limited(usize),
-    /// Use a custom redirect decision function with an optional max.
     Custom(usize, Arc<RedirectFn>),
 }
 
@@ -34,41 +42,47 @@ pub enum RedirectAction {
 
 impl fmt::Debug for RedirectPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::None => write!(f, "RedirectPolicy::None"),
-            Self::Limited(n) => write!(f, "RedirectPolicy::Limited({n})"),
-            Self::Custom(max, _) => write!(f, "RedirectPolicy::Custom(max={max})"),
+        match &self.inner {
+            RedirectPolicyInner::None => write!(f, "RedirectPolicy::None"),
+            RedirectPolicyInner::Limited(n) => write!(f, "RedirectPolicy::Limited({n})"),
+            RedirectPolicyInner::Custom(max, _) => write!(f, "RedirectPolicy::Custom(max={max})"),
         }
     }
 }
 
 impl Default for RedirectPolicy {
     fn default() -> Self {
-        Self::Limited(10)
+        Self::limited(10)
     }
 }
 
 impl RedirectPolicy {
     /// Create a policy that never follows redirects.
     pub fn none() -> Self {
-        Self::None
+        Self {
+            inner: RedirectPolicyInner::None,
+        }
     }
 
     /// Create a policy that follows up to `max` redirects.
     pub fn limited(max: usize) -> Self {
-        Self::Limited(max)
+        Self {
+            inner: RedirectPolicyInner::Limited(max),
+        }
     }
 
     /// Create a policy using a custom decision function.
     ///
     /// The custom function is invoked for each redirect. The maximum number of
-    /// redirects defaults to 10 (same as `Limited`). Use
+    /// redirects defaults to 10 (same as [`limited`](Self::limited)). Use
     /// [`custom_with_max`](Self::custom_with_max) to override.
     pub fn custom<F>(f: F) -> Self
     where
         F: Fn(&Uri, &Uri, StatusCode, &Method) -> RedirectAction + Send + Sync + 'static,
     {
-        Self::Custom(10, Arc::new(f))
+        Self {
+            inner: RedirectPolicyInner::Custom(10, Arc::new(f)),
+        }
     }
 
     /// Create a custom policy with an explicit redirect limit.
@@ -76,14 +90,20 @@ impl RedirectPolicy {
     where
         F: Fn(&Uri, &Uri, StatusCode, &Method) -> RedirectAction + Send + Sync + 'static,
     {
-        Self::Custom(max, Arc::new(f))
+        Self {
+            inner: RedirectPolicyInner::Custom(max, Arc::new(f)),
+        }
+    }
+
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self.inner, RedirectPolicyInner::None)
     }
 
     pub(crate) fn max_redirects(&self) -> usize {
-        match self {
-            Self::None => 0,
-            Self::Limited(n) => *n,
-            Self::Custom(max, _) => *max,
+        match &self.inner {
+            RedirectPolicyInner::None => 0,
+            RedirectPolicyInner::Limited(n) => *n,
+            RedirectPolicyInner::Custom(max, _) => *max,
         }
     }
 
@@ -94,10 +114,10 @@ impl RedirectPolicy {
         status: StatusCode,
         method: &Method,
     ) -> RedirectAction {
-        match self {
-            Self::None => RedirectAction::Stop,
-            Self::Limited(_) => RedirectAction::Follow,
-            Self::Custom(_, f) => f(current, next, status, method),
+        match &self.inner {
+            RedirectPolicyInner::None => RedirectAction::Stop,
+            RedirectPolicyInner::Limited(_) => RedirectAction::Follow,
+            RedirectPolicyInner::Custom(_, f) => f(current, next, status, method),
         }
     }
 }
@@ -432,8 +452,8 @@ mod tests {
 
     #[test]
     fn default_is_limited_10() {
-        match RedirectPolicy::default() {
-            RedirectPolicy::Limited(n) => assert_eq!(n, 10),
+        match RedirectPolicy::default().inner {
+            RedirectPolicyInner::Limited(n) => assert_eq!(n, 10),
             _ => panic!("expected Limited"),
         }
     }
@@ -501,11 +521,11 @@ mod tests {
     #[test]
     fn debug_formatting() {
         assert_eq!(
-            format!("{:?}", RedirectPolicy::None),
+            format!("{:?}", RedirectPolicy::none()),
             "RedirectPolicy::None"
         );
         assert_eq!(
-            format!("{:?}", RedirectPolicy::Limited(3)),
+            format!("{:?}", RedirectPolicy::limited(3)),
             "RedirectPolicy::Limited(3)"
         );
         let custom = RedirectPolicy::custom(|_, _, _, _| RedirectAction::Follow);

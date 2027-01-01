@@ -5,8 +5,6 @@ use std::pin::Pin;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::sync::Arc;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::task::Poll;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::time::Duration;
@@ -40,12 +38,6 @@ use super::connection::{H3RequestSendStream, StoppedWatcher, StreamWriteRejectio
 use super::control_sync::ControlSync;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::error::map_h3_stream_reset;
-
-/// Sentinel stored in `submitted_stream_id` while zero request-header bytes
-/// have been accepted by QUIC (`u64::MAX` is outside the 62-bit QUIC varint
-/// stream-ID range).
-#[cfg(all(feature = "http3", feature = "rustls"))]
-const NO_SUBMITTED_STREAM: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum H3ReplayEvidence {
@@ -460,7 +452,6 @@ where
 async fn await_opening_with_write_timeout<R, B>(
     mut opening: super::ownership::OpeningHandle<B>,
     write_progress: &WriteProgress,
-    headers_write_started: &AtomicBool,
     write_timeout: Option<Duration>,
 ) -> Result<super::ownership::OpeningOpened<B>, AioductError>
 where
@@ -475,7 +466,7 @@ where
         if let Poll::Ready(result) = Pin::new(&mut opening).poll(cx) {
             return Poll::Ready(result);
         }
-        if headers_write_started.load(Ordering::Acquire) {
+        if write_progress.headers_write_started() {
             let current_progress = write_progress.load();
             if sleep.is_none() || current_progress != observed_progress {
                 observed_progress = current_progress;
@@ -545,9 +536,7 @@ where
         clock.assert_runtime::<R>();
         let sender = connection_owner.clone_raw();
         let driver = lifecycle.driver.clone();
-        let submitted_stream_id = Arc::new(AtomicU64::new(NO_SUBMITTED_STREAM));
         let write_progress = WriteProgress::with_clock(clock);
-        let headers_write_started = Arc::new(AtomicBool::new(false));
         // Register before returning a future. A caller that never polls it must
         // not keep the body, opener or raw sender alive after terminal cleanup.
         let opening = connection.lifecycle.openings.open(
@@ -557,18 +546,14 @@ where
                 driver,
                 lease,
                 retry,
-                submitted_stream_id: Arc::clone(&submitted_stream_id),
                 write_progress: write_progress.clone(),
-                headers_write_started: Arc::clone(&headers_write_started),
                 connection_owner,
             },
         );
         (
             opening,
             recovered,
-            submitted_stream_id,
             write_progress,
-            headers_write_started,
             recovery,
             lifecycle,
             admission,
@@ -581,9 +566,7 @@ where
         let (
             opening,
             recovered,
-            submitted_stream_id,
             write_progress,
-            headers_write_started,
             recovery,
             lifecycle,
             admission,
@@ -595,7 +578,6 @@ where
             .before_dispatch(await_opening_with_write_timeout::<R, M::BoxBody>(
                 opening,
                 &write_progress,
-                &headers_write_started,
                 write_timeout,
             ))
             .await
@@ -634,7 +616,7 @@ where
             Err(error) => {
                 return Err(Box::pin(
                     ExchangeFailureContext::for_opening(
-                        &submitted_stream_id,
+                        &write_progress,
                         &admission,
                         &control_sync,
                         &lifecycle,
@@ -677,6 +659,7 @@ where
             &lifecycle,
             connection_owner.clone(),
             lease.clone(),
+            write_progress.clone(),
         );
         enum ExchangeOutcome {
             Response(http::Response<()>),
@@ -827,8 +810,8 @@ where
                 .finish::<M>(response, started, clock)
                 .map_err(H3SendOutcome::Failed),
             ExchangeOutcome::Failure { operation, error } => {
-                let saw_interim = receive_response.saw_interim();
                 drop(receive_response);
+                let saw_interim = write_progress.saw_interim();
                 Err(Box::pin(failure_ctx.finish_send_failure::<M::BoxBody>(
                     operation,
                     error,
@@ -958,14 +941,13 @@ pub(super) struct ExchangeFailureContext<'a> {
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl<'a> ExchangeFailureContext<'a> {
     fn for_opening(
-        submitted_stream_id: &AtomicU64,
+        write_progress: &WriteProgress,
         admission: &'a super::admission::Admission,
         control_sync: &'a ControlSync,
         lifecycle: &'a super::lifecycle::Lifecycle,
     ) -> Self {
-        let raw_id = submitted_stream_id.load(Ordering::Acquire);
         Self {
-            stream_id: (raw_id != NO_SUBMITTED_STREAM).then_some(raw_id),
+            stream_id: write_progress.submitted_stream_id(),
             admission,
             control_sync,
             lifecycle,

@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 
 use quinn_proto::{Chunk, ConnectionError, StreamId, VarInt};
 
-use super::connection::{ConnectionHandles, ConnectionShared};
+use super::connection::ConnectionHandles;
 
 /// The stream was already closed or reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,20 +106,14 @@ impl std::error::Error for ReadToEndError {}
 pub struct SendStream {
     id: StreamId,
     locally_reset: Arc<AtomicBool>,
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
 }
 
 impl SendStream {
-    pub(super) fn new(
-        id: StreamId,
-        shared: Arc<ConnectionShared>,
-        handles: Arc<ConnectionHandles>,
-    ) -> Self {
+    pub(super) fn new(id: StreamId, handles: Arc<ConnectionHandles>) -> Self {
         Self {
             id,
             locally_reset: Arc::new(AtomicBool::new(false)),
-            shared,
             handles,
         }
     }
@@ -133,7 +127,7 @@ impl SendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, WriteError>> {
-        self.shared.poll_send_write(self.id, cx, buf)
+        self.handles.poll_send_write(self.id, cx, buf)
     }
 
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, WriteError> {
@@ -149,11 +143,11 @@ impl SendStream {
     }
 
     pub fn finish(&mut self) -> Result<(), ClosedStream> {
-        self.shared.finish_send_stream(self.id)
+        self.handles.finish_send_stream(self.id)
     }
 
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
-        self.shared
+        self.handles
             .reset_send_stream(self.id, &self.locally_reset, error_code)
     }
 
@@ -161,8 +155,7 @@ impl SendStream {
         Stopped {
             id: self.id,
             locally_reset: Arc::clone(&self.locally_reset),
-            shared: Arc::clone(&self.shared),
-            _handles: Arc::clone(&self.handles),
+            handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
     }
@@ -170,7 +163,7 @@ impl SendStream {
 
 impl Drop for SendStream {
     fn drop(&mut self) {
-        self.shared.drop_send_stream(self.id);
+        self.handles.drop_send_stream(self.id);
     }
 }
 
@@ -180,8 +173,7 @@ impl Drop for SendStream {
 pub struct Stopped {
     id: StreamId,
     locally_reset: Arc<AtomicBool>,
-    shared: Arc<ConnectionShared>,
-    _handles: Arc<ConnectionHandles>,
+    handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
 
@@ -190,7 +182,7 @@ impl Future for Stopped {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.shared
+        this.handles
             .poll_send_stopped(this.id, &this.locally_reset, &mut this.waiter_id, cx)
     }
 }
@@ -198,7 +190,7 @@ impl Future for Stopped {
 impl Drop for Stopped {
     fn drop(&mut self) {
         if let Some(wid) = self.waiter_id.take() {
-            self.shared.cancel_send_stopped(self.id, wid);
+            self.handles.cancel_send_stopped(self.id, wid);
         }
     }
 }
@@ -217,21 +209,15 @@ pub(super) enum RecvState {
 pub struct RecvStream {
     id: StreamId,
     state: RecvState,
-    shared: Arc<ConnectionShared>,
-    _handles: Arc<ConnectionHandles>,
+    handles: Arc<ConnectionHandles>,
 }
 
 impl RecvStream {
-    pub(super) fn new(
-        id: StreamId,
-        shared: Arc<ConnectionShared>,
-        handles: Arc<ConnectionHandles>,
-    ) -> Self {
+    pub(super) fn new(id: StreamId, handles: Arc<ConnectionHandles>) -> Self {
         Self {
             id,
             state: RecvState::Open,
-            shared,
-            _handles: handles,
+            handles,
         }
     }
 
@@ -254,7 +240,7 @@ impl RecvStream {
             }
             RecvState::Stopped => return Poll::Ready(Err(ReadError::ClosedStream)),
         }
-        self.shared
+        self.handles
             .poll_recv_chunk(self.id, &mut self.state, cx, max_length, ordered)
     }
 
@@ -306,13 +292,13 @@ impl RecvStream {
     }
 
     pub fn stop(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
-        self.shared
+        self.handles
             .stop_recv_stream(self.id, &mut self.state, error_code)
     }
 }
 
 impl Drop for RecvStream {
     fn drop(&mut self) {
-        self.shared.drop_recv_stream(self.id, &self.state);
+        self.handles.drop_recv_stream(self.id, &self.state);
     }
 }

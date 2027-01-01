@@ -86,7 +86,7 @@ pub fn pool_key(host: &str) -> BenchKey {
 }
 
 pub fn set_sans(conn: &mut BenchConn, sans: Vec<String>) {
-    conn.0.sans = std::sync::Arc::from(sans);
+    conn.0.sans = sans.into_boxed_slice();
 }
 
 pub fn set_remote_addr(conn: &mut BenchConn, addr: SocketAddr) {

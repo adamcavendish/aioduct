@@ -177,10 +177,12 @@ where
                 Some((clock, _)) => cap_options_for_deadline(options, clock.now())?,
                 None => options,
             };
-            let deadline_tripped = Arc::new(AtomicBool::new(false));
-            let request = match deadline_clock {
-                Some((clock, deadline)) if !request.body().is_end_stream() => {
-                    let tripped = Arc::clone(&deadline_tripped);
+            let deadline_tripped = deadline_clock
+                .filter(|_| !request.body().is_end_stream())
+                .map(|_| Arc::new(AtomicBool::new(false)));
+            let request = match (deadline_clock, &deadline_tripped) {
+                (Some((clock, deadline)), Some(tripped)) => {
+                    let tripped = Arc::clone(tripped);
                     request.map(|body| {
                         crate::body::box_send_body(RequestDeadlineBody::<R>::new(
                             body, clock, deadline, tripped,
@@ -209,16 +211,19 @@ where
                     RaceDeadline::<R, _>::new(clock, deadline, forward.send())
                         .await
                         .ok_or(crate::AioductError::Timeout)?
-                        .map_err(|err| normalize_request_deadline_error(err, &deadline_tripped))?
+                        .map_err(|err| match &deadline_tripped {
+                            Some(tripped) => normalize_request_deadline_error(err, tripped),
+                            None => err,
+                        })?
                 }
                 None => forward.send().await?,
             };
             let (parts, body) = response.into_http_response().into_parts();
-            let body: crate::body::BoxBodySend = if deadline_clock.is_some() {
-                let tripped = Arc::clone(&deadline_tripped);
-                Box::pin(body.map_err(move |err| normalize_request_deadline_error(err, &tripped)))
-            } else {
-                Box::pin(body)
+            let body: crate::body::BoxBodySend = match deadline_tripped {
+                Some(tripped) => Box::pin(
+                    body.map_err(move |err| normalize_request_deadline_error(err, &tripped)),
+                ),
+                None => Box::pin(body),
             };
             Ok(HostResponse::new(http::Response::from_parts(parts, body)))
         })
@@ -345,7 +350,9 @@ impl sealed::Sealed for CompioHostTransport {
                 let (tx, rx) = oneshot::channel();
                 (Some(tx), Some(rx))
             };
-            let deadline_tripped = Arc::new(AtomicBool::new(false));
+            let deadline_tripped = deadline_clock
+                .filter(|_| !body_is_end_stream)
+                .map(|_| Arc::new(AtomicBool::new(false)));
             let body_pump = spawn_send_body_pump(
                 body,
                 body_sender,
@@ -360,16 +367,14 @@ impl sealed::Sealed for CompioHostTransport {
                     body_is_end_stream,
                     deadline_clock,
                     Some(req_cancel_tx),
-                    deadline_clock.map(|_| Arc::clone(&deadline_tripped)),
+                    deadline_tripped.as_ref().map(Arc::clone),
                     None,
                 ),
             );
             let (response_sender, response_receiver) = oneshot::channel();
 
             let mut request_sender = request_sender;
-            let req_tripped_for_worker = deadline_clock
-                .filter(|_| !body_is_end_stream)
-                .map(|_| Arc::clone(&deadline_tripped));
+            let req_tripped_for_worker = deadline_tripped.as_ref().map(Arc::clone);
             let exchange = async move {
                 request_sender
                     .send(LocalForwardRequest {
@@ -402,7 +407,10 @@ impl sealed::Sealed for CompioHostTransport {
                 }
                 Err(error) => {
                     drop(body_pump);
-                    Err(normalize_request_deadline_error(error, &deadline_tripped))
+                    Err(match &deadline_tripped {
+                        Some(tripped) => normalize_request_deadline_error(error, tripped),
+                        None => error,
+                    })
                 }
             }
         })

@@ -116,64 +116,71 @@ impl<B> H2SendOutcome<B> {
     }
 }
 
-struct SenderGuard {
-    control: Arc<H2Control>,
-}
-
-impl Drop for SenderGuard {
-    fn drop(&mut self) {
-        self.control.request_graceful_shutdown();
-    }
-}
-
 /// Opaque keep-alive token cloned from [`H2Connection`] so a connection pool
 /// keeps the driver alive across cache eviction while live exchanges (such as
 /// unread response bodies) still hold leases on the connection.
-#[derive(Clone)]
 pub(crate) struct H2KeepAlive {
-    _guard: Arc<SenderGuard>,
+    control: Arc<H2Control>,
+}
+
+impl H2KeepAlive {
+    fn new(control: Arc<H2Control>) -> Self {
+        control.acquire_sender();
+        Self { control }
+    }
+}
+
+impl Clone for H2KeepAlive {
+    fn clone(&self) -> Self {
+        self.control.acquire_sender();
+        Self {
+            control: Arc::clone(&self.control),
+        }
+    }
+}
+
+impl Drop for H2KeepAlive {
+    fn drop(&mut self) {
+        self.control.release_sender();
+    }
 }
 
 /// Cloneable multiplexed HTTP/2 client connection handle.
 pub(crate) struct H2Connection<B> {
-    control: Arc<H2Control>,
+    keep_alive: H2KeepAlive,
     submit_queue: Arc<H2SubmitQueue<B>>,
-    _sender_guard: Arc<SenderGuard>,
 }
 
 impl<B> Clone for H2Connection<B> {
     fn clone(&self) -> Self {
         Self {
-            control: Arc::clone(&self.control),
+            keep_alive: self.keep_alive.clone(),
             submit_queue: Arc::clone(&self.submit_queue),
-            _sender_guard: Arc::clone(&self._sender_guard),
         }
     }
 }
 
 impl<B> H2Connection<B> {
     pub(crate) fn is_ready(&self) -> bool {
-        self.control.is_accepting()
+        self.keep_alive.control.is_accepting()
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        !self.control.is_accepting()
+        !self.keep_alive.control.is_accepting()
     }
 
     pub(crate) fn control(&self) -> &Arc<H2Control> {
-        &self.control
+        &self.keep_alive.control
     }
 
     pub(crate) fn keep_alive(&self) -> H2KeepAlive {
-        H2KeepAlive {
-            _guard: Arc::clone(&self._sender_guard),
-        }
+        self.keep_alive.clone()
     }
 
     pub(crate) fn wait_connect_protocol(
         &self,
     ) -> impl Future<Output = PeerConnectProtocolState> + use<B> {
-        let control = Arc::clone(&self.control);
+        let control = Arc::clone(&self.keep_alive.control);
         async move { control.wait_connect_protocol().await }
     }
 
@@ -202,8 +209,7 @@ impl<B> H2Connection<B> {
         request: http::Request<B>,
         recover_on_pre_submit: bool,
     ) -> impl Future<Output = Result<H2OpenedResponse, H2SendOutcome<B>>> + use<B> {
-        let control = Arc::clone(&self.control);
-        let submit_queue = Arc::clone(&self.submit_queue);
+        let control = Arc::clone(&self.keep_alive.control);
         let (responder, rx) = response_channel();
 
         let submitted = SubmittedRequest {
@@ -212,7 +218,7 @@ impl<B> H2Connection<B> {
             recover_on_pre_submit,
         };
 
-        let immediate_rejection = match submit_queue.try_submit(submitted, &control) {
+        let immediate_rejection = match self.submit_queue.try_submit(submitted, &control) {
             Ok(()) => None,
             Err(rejected) => {
                 let (submitted, error) = *rejected;
@@ -370,7 +376,7 @@ where
 }
 
 /// Non-generic-over-`(C, S)` core construction for [`handshake_with_clock_instance`]
-/// so `H2Control`, `H2SubmitQueue`, `SenderGuard`, and `H2DriverCore<B>` build
+/// so `H2Control`, `H2SubmitQueue`, `H2KeepAlive`, and `H2DriverCore<B>` build
 /// once per body type `B` without an extra `bind_clock_opt` lock acquisition.
 fn handshake_core<B>(
     local: LocalSettings,
@@ -399,10 +405,7 @@ where
         Arc::clone(&submit_queue),
     ));
     let conn = H2Connection {
-        _sender_guard: Arc::new(SenderGuard {
-            control: Arc::clone(&control),
-        }),
-        control,
+        keep_alive: H2KeepAlive::new(control),
         submit_queue,
     };
     (conn, core)

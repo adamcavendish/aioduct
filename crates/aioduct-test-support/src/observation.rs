@@ -2,19 +2,32 @@
 
 use std::sync::{Arc, Mutex};
 
+#[derive(Default)]
+struct TestObserverState {
+    events: Vec<String>,
+    conn_events: Vec<String>,
+}
+
 #[derive(Clone, Default)]
 pub struct TestObserver {
-    pub events: Arc<Mutex<Vec<String>>>,
-    pub conn_events: Arc<Mutex<Vec<String>>>,
+    inner: Arc<Mutex<TestObserverState>>,
 }
 
 impl TestObserver {
     pub fn phases(&self) -> Vec<String> {
-        self.events.lock().unwrap().clone()
+        self.inner.lock().unwrap().events.clone()
+    }
+
+    pub fn clear_events(&self) {
+        self.inner.lock().unwrap().events.clear();
+    }
+
+    pub fn conn_events(&self) -> Vec<String> {
+        self.inner.lock().unwrap().conn_events.clone()
     }
 
     fn record(&self, fact: String) {
-        self.events.lock().unwrap().push(fact);
+        self.inner.lock().unwrap().events.push(fact);
     }
 }
 
@@ -98,11 +111,16 @@ impl aioduct::RequestObservation for TestObserver {
 impl aioduct::ConnectionObservation for TestObserver {
     fn on_connection(&self, event: &aioduct::ConnectionObservationEvent<'_>) {
         use aioduct::ConnectionObservationEvent;
-        self.conn_events.lock().unwrap().push(format!("{event:?}"));
+        let mut inner = self.inner.lock().unwrap();
+        inner.conn_events.push(format!("{event:?}"));
         match event {
-            ConnectionObservationEvent::Established { .. } => self.record("Established".into()),
+            ConnectionObservationEvent::Established { .. } => {
+                inner.events.push("Established".into());
+            }
             ConnectionObservationEvent::PhaseCompleted { phase, .. } => {
-                self.record(format!("EstablishmentComplete({phase:?})"))
+                inner
+                    .events
+                    .push(format!("EstablishmentComplete({phase:?})"));
             }
             _ => {}
         }

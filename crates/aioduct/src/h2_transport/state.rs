@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -289,6 +289,7 @@ pub(crate) struct H2Control {
     max_send_buf_size: usize,
     recv_release_batch: AtomicU32,
     conn_window_low: AtomicBool,
+    sender_count: AtomicUsize,
     /// Connection-level consumed receive bytes released by already-ended
     /// streams that have not yet crossed `recv_release_batch`. Reaped
     /// lock-free by `H2Driver` on its next poll or low-window Dekker check,
@@ -350,6 +351,7 @@ impl H2Control {
             max_send_buf_size: max_send_buf_size.max(1),
             recv_release_batch: AtomicU32::new(recv_release_batch.max(1)),
             conn_window_low: AtomicBool::new(false),
+            sender_count: AtomicUsize::new(0),
             deferred_conn_consumed: AtomicU64::new(0),
             state: Mutex::new(ControlState {
                 clock,
@@ -464,6 +466,16 @@ impl H2Control {
 
     pub(crate) fn remote_goaway(&self) -> Option<RemoteGoAwayInfo> {
         self.state.lock().remote_goaway
+    }
+
+    pub(super) fn acquire_sender(&self) {
+        self.sender_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn release_sender(&self) {
+        if self.sender_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.request_graceful_shutdown();
+        }
     }
 
     pub(crate) fn terminal_error(&self) -> Option<AioductError> {
@@ -1520,7 +1532,7 @@ impl StreamChannel {
     }
 
     #[inline]
-    pub(crate) fn control(&self) -> &Arc<H2Control> {
+    pub(crate) fn control(&self) -> &H2Control {
         &self.control
     }
 

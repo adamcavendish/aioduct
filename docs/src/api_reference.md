@@ -97,7 +97,7 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `http2(Http2Config)`    | None   | Configure HTTP/2 parameters (window sizes, keepalive, frame size); validated at `build()` (`InvalidConfig` / `ZeroLimit`) |
 | `http3(bool)`           | false  | Enable HTTP/3 over QUIC (`http3` + `rustls`) |
 | `http3_config(Http3Config)` | None | Configure HTTP/3 and QUIC transport parameters (enables HTTP/3; validated at `build()`) |
-| `h3_udp_socket_factory(Arc<dyn H3UdpSocketFactory>)` | None | Supply custom shared/exclusive UDP sockets for HTTP/3 (`http3` + `rustls`; see [HTTP/3](http3.md)) |
+| `h3_udp_socket_factory(impl H3UdpSocketFactory)` | None | Supply custom shared/exclusive UDP sockets for HTTP/3 (`http3` + `rustls`; see [HTTP/3](http3.md)) |
 | `adaptive_h2c(bool)` | false | [Probe for HTTP/2](request_dispatch.md#adaptive-cleartext-http2) on ordinary cleartext TCP requests, with HTTP/1.1 fallback |
 | `h2c_probe_ttl(Duration)` | 5 min | Cache adaptive h2c results for requests and forwards; does not enable probing |
 | `connection_coalescing(bool)` | true | Reuse direct HTTP/2 and HTTP/3 connections across HTTPS origins sharing a resolved IP and valid SAN certificate |

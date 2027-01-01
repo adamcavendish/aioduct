@@ -113,10 +113,7 @@ async fn tokio_load_balancing_uses_the_current_origin_across_requests_and_clones
         .build()
         .unwrap();
     let cloned = client.clone();
-    assert!(std::sync::Arc::ptr_eq(
-        client.inner.discovery.as_ref().unwrap(),
-        cloned.inner.discovery.as_ref().unwrap()
-    ));
+    assert!(std::sync::Arc::ptr_eq(&client.inner, &cloned.inner));
 
     for url in [
         "two",

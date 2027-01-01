@@ -61,7 +61,7 @@ impl<R: 'static, C: 'static, O: crate::observer::Observer, M: ExecutionMode>
 impl<R, C, O, M> HttpClient for HttpEngine<R, C, O, M>
 where
     R: 'static,
-    C: Clone + 'static,
+    C: 'static,
     O: crate::observer::Observer,
     M: EngineMode<R, C, O>,
 {
@@ -69,7 +69,7 @@ where
 
     fn request(&self, method: Method, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
         let (uri, fragment) =
-            crate::client::resolve_request_url(self.inner.core.base_url.as_deref(), uri)?;
+            crate::client::resolve_request_url(self.inner.core.base_url.as_ref(), uri)?;
         Ok(OwnedRequestBuilder {
             inner: crate::request::RequestBuilder::new_owned(self.clone(), method, uri, fragment),
         })

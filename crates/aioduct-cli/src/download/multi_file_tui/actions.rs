@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn copy_visible_text(app: &AppState, files: &[FileSnapshot], events: &SharedEventLog) {
+pub(super) fn copy_visible_text(app: &AppState, files: &[FileSnapshot], events: &EventLog) {
     let text = match app.active_tab {
         4 => filtered_event_text(app, files, events),
         5 => summary_text(files, events),
@@ -15,11 +15,7 @@ pub(super) fn copy_visible_text(app: &AppState, files: &[FileSnapshot], events: 
     }
 }
 
-pub(super) fn open_selected_output(
-    app: &AppState,
-    files: &[FileSnapshot],
-    events: &SharedEventLog,
-) {
+pub(super) fn open_selected_output(app: &AppState, files: &[FileSnapshot], events: &EventLog) {
     let Some(file) = files.get(app.selected_file) else {
         push_ui_event(
             events,
@@ -55,7 +51,7 @@ fn selected_file_text(file: &FileSnapshot) -> String {
     )
 }
 
-fn filtered_event_text(app: &AppState, files: &[FileSnapshot], events: &SharedEventLog) -> String {
+fn filtered_event_text(app: &AppState, files: &[FileSnapshot], events: &EventLog) -> String {
     let selected_file_id = files.get(app.selected_file).map(|file| file.id);
     let selected_worker_id = Some(app.selected_worker);
     let events_lock = events.lock().unwrap();
@@ -75,7 +71,7 @@ fn filtered_event_text(app: &AppState, files: &[FileSnapshot], events: &SharedEv
     }
 }
 
-fn summary_text(files: &[FileSnapshot], events: &SharedEventLog) -> String {
+fn summary_text(files: &[FileSnapshot], events: &EventLog) -> String {
     let completed = files
         .iter()
         .filter(|file| file.status == FileStatus::Complete)

@@ -1,13 +1,13 @@
 use super::*;
 
-pub(super) fn copy_visible_text(target: &PieceGridTarget, app: &AppState, events: &SharedEventLog) {
+pub(super) fn copy_visible_text(target: &PieceGridTarget, app: &AppState, events: &EventLog) {
     let text = match app.active_tab {
         4 => filtered_event_text(app, events),
         5 => summary_text(target, events),
         _ => format!(
             "{}\nchecksum: {}\noutput: {}\nurl: {}",
             target.filename,
-            crate::download::checksum::read_status(&target.checksum_status),
+            target.checksum_status,
             target.output.display(),
             target.url
         ),
@@ -18,7 +18,7 @@ pub(super) fn copy_visible_text(target: &PieceGridTarget, app: &AppState, events
     }
 }
 
-fn filtered_event_text(app: &AppState, events: &SharedEventLog) -> String {
+fn filtered_event_text(app: &AppState, events: &EventLog) -> String {
     let log = events.lock().unwrap();
     let lines: Vec<String> = log
         .iter()
@@ -36,12 +36,12 @@ fn filtered_event_text(app: &AppState, events: &SharedEventLog) -> String {
     }
 }
 
-fn summary_text(target: &PieceGridTarget, events: &SharedEventLog) -> String {
+fn summary_text(target: &PieceGridTarget, events: &EventLog) -> String {
     let log = events.lock().unwrap();
     let mut lines = vec![format!(
         "download summary: {}\nchecksum: {}\noutput: {}\nurl: {}",
         target.filename,
-        crate::download::checksum::read_status(&target.checksum_status),
+        target.checksum_status,
         target.output.display(),
         target.url
     )];
@@ -51,7 +51,7 @@ fn summary_text(target: &PieceGridTarget, events: &SharedEventLog) -> String {
     lines.join("\n")
 }
 
-pub(super) fn open_output_dir(target: &PieceGridTarget, events: &SharedEventLog) {
+pub(super) fn open_output_dir(target: &PieceGridTarget, events: &EventLog) {
     let path = target
         .output
         .parent()

@@ -95,7 +95,6 @@ fn assert_reaper_lifecycle<B: 'static>(
     drop_before_poll: bool,
 ) {
     let inner = Arc::downgrade(&pool.inner);
-    let counters = Arc::downgrade(&pool.counters);
     start(&pool);
     let mut task = REAPER.with(|slot| slot.borrow_mut().take().unwrap());
     let mut cx = Context::from_waker(Waker::noop());
@@ -117,15 +116,11 @@ fn assert_reaper_lifecycle<B: 'static>(
 
     assert!(
         inner.upgrade().is_none(),
-        "the reaper must not retain the pool"
+        "the reaper must not retain the pool or its counters"
     );
     assert!(
         task.as_mut().poll(&mut cx).is_ready(),
         "the reaper must stop after pool drop"
-    );
-    assert!(
-        counters.upgrade().is_none(),
-        "the stopped reaper must release its counters"
     );
 }
 
@@ -910,7 +905,7 @@ fn near_mono_time_max_deadlines_return_none_without_premature_eviction_or_reaper
             let mut guard = pool.inner.lock().unwrap();
             let policy = guard.cache_policy();
             let inner = &mut *guard;
-            let mut meta = CacheMetadata::new(policy, &pool.counters, &mut inner.san_index);
+            let mut meta = CacheMetadata::new(policy, &pool.inner.counters, &mut inner.san_index);
             inner.next_expiry = None;
             inner.physical.reap_expired(
                 MonoTime::MAX,
@@ -1018,7 +1013,8 @@ fn near_mono_time_max_deadlines_return_none_without_premature_eviction_or_reaper
             let policy = guard.cache_policy();
             let inner = &mut *guard;
             let now = inner.now();
-            let mut meta = CacheMetadata::new(policy, &zero_pool.counters, &mut inner.san_index);
+            let mut meta =
+                CacheMetadata::new(policy, &zero_pool.inner.counters, &mut inner.san_index);
             inner.next_expiry = None;
             inner.physical.reap_expired(
                 now,

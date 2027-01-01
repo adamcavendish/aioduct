@@ -480,8 +480,8 @@ async fn unpolled_driver_loss_is_persistent_and_explicitly_closes_quic() {
 
 #[test]
 fn established_driver_cause_preserves_peer_protocol_close_over_concurrent_driver_fault() {
-    let endpoint_lost_io = Arc::new(DriverTermination::EndpointLost(Arc::new(
-        DriverTermination::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+    let endpoint_lost_io = DriverTermination::EndpointLost(Arc::new(DriverTermination::Io(
+        std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
     )));
     let version_fallback =
         quinn_proto::ConnectionError::ApplicationClosed(quinn_proto::ApplicationClose {
@@ -492,7 +492,7 @@ fn established_driver_cause_preserves_peer_protocol_close_over_concurrent_driver
         });
 
     assert!(matches!(
-        super::established_driver_cause(endpoint_lost_io.clone(), Some(version_fallback)),
+        super::established_driver_cause(&endpoint_lost_io, Some(version_fallback)),
         HttpProtocolError::Http3Connection {
             origin: PeerOrigin::Remote,
             code: Some(HttpProtocolError::H3_VERSION_FALLBACK),
@@ -501,7 +501,7 @@ fn established_driver_cause_preserves_peer_protocol_close_over_concurrent_driver
     ));
     assert!(matches!(
         super::established_driver_cause(
-            endpoint_lost_io.clone(),
+            &endpoint_lost_io,
             Some(quinn_proto::ConnectionError::TimedOut),
         ),
         HttpProtocolError::Timeout {
@@ -512,7 +512,7 @@ fn established_driver_cause_preserves_peer_protocol_close_over_concurrent_driver
     // Synthetic LocallyClosed from endpoint loss must still yield to the real driver fault.
     assert!(matches!(
         super::established_driver_cause(
-            endpoint_lost_io,
+            &endpoint_lost_io,
             Some(quinn_proto::ConnectionError::LocallyClosed),
         ),
         HttpProtocolError::QuicDriver {
@@ -591,9 +591,9 @@ async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
         .driver()
         .record_io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
     let resolved =
-        raw_sender.resolve_driver_termination(Arc::new(DriverTermination::EndpointLost(Arc::new(
+        raw_sender.resolve_driver_termination(&DriverTermination::EndpointLost(Arc::new(
             DriverTermination::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
-        ))));
+        )));
     assert!(matches!(
         resolved,
         HttpProtocolError::Http3Connection {

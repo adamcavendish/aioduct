@@ -444,10 +444,7 @@ async fn start_origin(
     }
 }
 
-fn record_origin_request(
-    events: &Arc<Mutex<Vec<WireEvent>>>,
-    request: &Request<hyper::body::Incoming>,
-) {
+fn record_origin_request(events: &Mutex<Vec<WireEvent>>, request: &Request<hyper::body::Incoming>) {
     events.lock().unwrap().push(WireEvent::OriginBytes {
         version: request.version(),
     });
@@ -480,7 +477,7 @@ async fn start_proxy(
                     let Ok(stream) = acceptor.accept(stream).await else {
                         return;
                     };
-                    let _ = serve_proxy(stream, kind, hop, events).await;
+                    let _ = serve_proxy(stream, kind, hop, &events).await;
                 });
             }
         });
@@ -494,7 +491,7 @@ async fn start_proxy(
                 stream.set_nodelay(true).unwrap();
                 let events = Arc::clone(&events);
                 tokio::spawn(async move {
-                    let _ = serve_proxy(stream, kind, hop, events).await;
+                    let _ = serve_proxy(stream, kind, hop, &events).await;
                 });
             }
         });
@@ -509,7 +506,7 @@ async fn serve_proxy<S>(
     mut client: S,
     kind: ProxyKind,
     hop: u8,
-    events: Arc<Mutex<Vec<WireEvent>>>,
+    events: &Mutex<Vec<WireEvent>>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,

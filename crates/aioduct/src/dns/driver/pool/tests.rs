@@ -6048,10 +6048,10 @@ mod doh3_pool_tests {
                 |_, _| VirtualDoh3Action::HoldForCancel,
             ));
 
-            let mut multi_alpn = (*client_tls.doh3_client_config()).clone();
+            let mut multi_alpn = client_tls.doh3_client_config().clone();
             multi_alpn.alpn_protocols = vec![b"h3".to_vec(), b"h2".to_vec()];
             let client_cfg = build_dns_quic_client_config(
-                Arc::new(multi_alpn),
+                &multi_alpn,
                 doh3_transport_config(Duration::from_secs(30)),
                 b"h3",
             )

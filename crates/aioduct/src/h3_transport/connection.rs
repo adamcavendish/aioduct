@@ -1,15 +1,24 @@
 //! Native HTTP/3 client connection, driver, and bidirectional request streams
 //! built directly on pure Sans-IO [`crate::h3_proto`] over [`crate::quic`].
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
 
-/// Tracks per-request wire bytes accepted by QUIC and the monotonic timestamp
-/// of the first accepted `HEADERS` byte (for zero-write recovery, upload
-/// `write_timeout` progress, and `Alt-Svc` response age).
+/// Sentinel stored in `RequestWrites::submitted_stream_id` while zero
+/// request-header bytes have been accepted by QUIC (`u64::MAX` is outside the
+/// 62-bit QUIC varint stream-ID range).
+#[cfg(all(feature = "http3", feature = "rustls"))]
+const NO_SUBMITTED_STREAM: u64 = u64::MAX;
+
+/// Tracks per-request wire bytes accepted by QUIC, the monotonic timestamp of
+/// the first accepted `HEADERS` byte, and per-exchange opening/interim flags
+/// (for zero-write recovery, upload `write_timeout` progress, 1xx interim
+/// observation, and `Alt-Svc` response age).
 #[derive(Clone)]
 pub(super) struct WriteProgress(Arc<RequestWrites>);
 
@@ -17,6 +26,12 @@ struct RequestWrites {
     bytes: AtomicU64,
     clock: MonoClock,
     first_headers: OnceLock<MonoTime>,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    submitted_stream_id: AtomicU64,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    headers_write_started: AtomicBool,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    saw_interim: AtomicBool,
 }
 
 impl WriteProgress {
@@ -25,6 +40,12 @@ impl WriteProgress {
             bytes: AtomicU64::new(0),
             clock,
             first_headers: OnceLock::new(),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            submitted_stream_id: AtomicU64::new(NO_SUBMITTED_STREAM),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            headers_write_started: AtomicBool::new(false),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            saw_interim: AtomicBool::new(false),
         }))
     }
 
@@ -42,6 +63,39 @@ impl WriteProgress {
 
     pub(super) fn load(&self) -> u64 {
         self.0.bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn mark_headers_write_started(&self) {
+        self.0.headers_write_started.store(true, Ordering::Release);
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn headers_write_started(&self) -> bool {
+        self.0.headers_write_started.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn record_submitted_stream_id(&self, stream_id: u64) {
+        self.0
+            .submitted_stream_id
+            .store(stream_id, Ordering::Release);
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn submitted_stream_id(&self) -> Option<u64> {
+        let raw = self.0.submitted_stream_id.load(Ordering::Acquire);
+        (raw != NO_SUBMITTED_STREAM).then_some(raw)
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn mark_saw_interim(&self) {
+        self.0.saw_interim.store(true, Ordering::Release);
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn saw_interim(&self) -> bool {
+        self.0.saw_interim.load(Ordering::Acquire)
     }
 }
 
@@ -139,9 +193,7 @@ pub(super) use native::{
 mod native {
     use std::future::Future;
     use std::pin::Pin;
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll, Waker};
 
@@ -219,16 +271,6 @@ mod native {
         Closed(HttpProtocolError),
     }
 
-    struct SenderKeepAlive {
-        event: Arc<SignalEvent>,
-    }
-
-    impl Drop for SenderKeepAlive {
-        fn drop(&mut self) {
-            self.event.signal();
-        }
-    }
-
     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     struct ActiveStreamGuard(Arc<AtomicUsize>);
 
@@ -251,6 +293,8 @@ mod native {
         connection: QuicConnection,
         admission: Admission,
         control_sync: ControlSync,
+        sender_count: AtomicUsize,
+        sender_drop: SignalEvent,
         peer_settings: parking_lot::Mutex<PeerSettings>,
         local_max_field_section_size: u64,
         goaway_id: AtomicU64,
@@ -378,51 +422,70 @@ mod native {
 
     /// Cloneable HTTP/3 client sender handle backed directly by
     /// [`QuicConnection`] and `h3_proto`.
-    #[derive(Clone)]
     pub(crate) struct H3ClientSender {
         shared: Arc<SharedState>,
-        _keep_alive: Arc<SenderKeepAlive>,
+    }
+
+    impl Clone for H3ClientSender {
+        fn clone(&self) -> Self {
+            self.shared.sender_count.fetch_add(1, Ordering::Relaxed);
+            Self {
+                shared: Arc::clone(&self.shared),
+            }
+        }
+    }
+
+    impl Drop for H3ClientSender {
+        fn drop(&mut self) {
+            if self.shared.sender_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.shared.sender_drop.signal();
+            }
+        }
     }
 
     impl H3ClientSender {
+        fn shared(&self) -> &SharedState {
+            &self.shared
+        }
+
         pub(in crate::h3_transport) fn clock(&self) -> MonoClock {
             self.shared.clock
         }
 
         pub(in crate::h3_transport) fn is_ready(&self) -> bool {
-            self.shared.is_ready()
+            self.shared().is_ready()
         }
 
         pub(in crate::h3_transport) fn admission(&self) -> &Admission {
-            &self.shared.admission
+            &self.shared().admission
         }
 
         pub(in crate::h3_transport) fn control_sync(&self) -> ControlSync {
-            self.shared.control_sync.clone()
+            self.shared().control_sync.clone()
         }
 
         pub(in crate::h3_transport) fn peer_max_field_section_size(&self) -> Option<u64> {
-            self.shared.peer_max_field_section_size()
+            self.shared().peer_max_field_section_size()
         }
 
         pub(in crate::h3_transport) fn resolve_driver_termination(
             &self,
-            outcome: Arc<DriverTermination>,
+            outcome: &DriverTermination,
         ) -> HttpProtocolError {
-            self.shared.prefer_local_close(established_driver_cause(
+            self.shared().prefer_local_close(established_driver_cause(
                 outcome,
-                self.shared.connection.close_reason(),
+                self.shared().connection.close_reason(),
             ))
         }
 
         #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         pub(in crate::h3_transport) fn active_streams_counter(&self) -> Arc<AtomicUsize> {
-            Arc::clone(&self.shared.active_streams)
+            Arc::clone(&self.shared().active_streams)
         }
 
         #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         pub(in crate::h3_transport) fn peer_settings_ready(&self) -> Arc<SignalEvent> {
-            Arc::clone(&self.shared.peer_settings_ready)
+            Arc::clone(&self.shared().peer_settings_ready)
         }
 
         #[cfg(all(test, feature = "tokio"))]
@@ -430,28 +493,23 @@ mod native {
             &self,
             close: H3ConnectionClose,
         ) -> HttpProtocolError {
-            self.shared.close_with(close)
+            self.shared().close_with(close)
         }
 
         /// Open a QUIC bidirectional request stream under `Admission` and write
         /// the complete QPACK-encoded `HEADERS` frame (`wire_frame`), tracking
         /// exact zero-write proof and first-byte timestamps.
-        #[allow(
-            clippy::too_many_arguments,
-            reason = "internal HTTP/3 stream-opening pipeline"
-        )]
         pub(in crate::h3_transport) async fn open_request(
             &self,
             wire_frame: Bytes,
             method: Method,
-            lease: Option<Arc<crate::pool::H3Lease>>,
+            lease: Option<&crate::pool::H3Lease>,
             retry: Option<crate::client::RetryDispatch>,
-            submitted_stream_id: Option<Arc<AtomicU64>>,
             write_progress: Option<WriteProgress>,
-            headers_write_started: Option<Arc<AtomicBool>>,
         ) -> Result<OpenedRequest, OpenRejection> {
-            let mut opening = self.shared.admission.opening();
-            let connection = self.shared.connection.clone();
+            let shared = self.shared();
+            let mut opening = shared.admission.opening();
+            let connection = shared.connection.clone();
             let (send, recv) = {
                 let mut open_bi = std::pin::pin!(connection.open_bi());
                 let opened = std::future::poll_fn(|cx| {
@@ -465,25 +523,23 @@ mod native {
                 let opened = match opened {
                     Ok(res) => res,
                     Err(cause) => {
-                        let resolved = self.shared.promote_goaway_if_excluded(cause, None).await;
+                        let resolved = shared.promote_goaway_if_excluded(cause, None).await;
                         return Err(OpenRejection::Unsent(resolved));
                     }
                 };
                 match opened {
                     Ok(pair) => pair,
                     Err(err) => {
-                        let mapped = self.shared.resolve_connection_error(err);
-                        let resolved = self.shared.promote_goaway_if_excluded(mapped, None).await;
+                        let mapped = shared.resolve_connection_error(err);
+                        let resolved = shared.promote_goaway_if_excluded(mapped, None).await;
                         return Err(OpenRejection::Unsent(resolved));
                     }
                 }
             };
 
-            self.shared
-                .opened_request_streams
-                .fetch_add(1, Ordering::AcqRel);
+            shared.opened_request_streams.fetch_add(1, Ordering::AcqRel);
             let stream_id: u64 = send.id().into();
-            if let Some(lease) = &lease {
+            if let Some(lease) = lease {
                 lease.opened();
             }
 
@@ -494,7 +550,7 @@ mod native {
                     send,
                     recv,
                     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
-                    active: ActiveStreamGuard::acquire(&self.shared.active_streams),
+                    active: ActiveStreamGuard::acquire(&shared.active_streams),
                 }),
             };
 
@@ -503,7 +559,7 @@ mod native {
             // causes (such as `H3_VERSION_FALLBACK` or a local protocol error)
             // ahead of `GOAWAY` without racing `H3ClientDriver::poll_drive`.
             let write_progress =
-                write_progress.unwrap_or_else(|| WriteProgress::with_clock(self.shared.clock));
+                write_progress.unwrap_or_else(|| WriteProgress::with_clock(shared.clock));
             if let Some(parts) = guard.parts.as_mut() {
                 self.write_request_headers_frame(
                     &mut parts.send,
@@ -511,8 +567,6 @@ mod native {
                     stream_id,
                     &write_progress,
                     retry,
-                    submitted_stream_id,
-                    headers_write_started,
                 )
                 .await?;
             }
@@ -547,7 +601,7 @@ mod native {
                 },
                 recv: H3RequestRecvStream {
                     stream: recv,
-                    proto: ResponseStream::new(method, self.shared.local_max_field_section_size),
+                    proto: ResponseStream::new(method, shared.local_max_field_section_size),
                     pending: Bytes::new(),
                     eof: false,
                     closed: false,
@@ -558,10 +612,6 @@ mod native {
             })
         }
 
-        #[allow(
-            clippy::too_many_arguments,
-            reason = "internal HEADERS write state machine"
-        )]
         async fn write_request_headers_frame(
             &self,
             send: &mut QuicSendStream,
@@ -569,8 +619,6 @@ mod native {
             stream_id: u64,
             write_progress: &WriteProgress,
             mut retry: Option<crate::client::RetryDispatch>,
-            submitted_stream_id: Option<Arc<AtomicU64>>,
-            headers_write_started: Option<Arc<AtomicBool>>,
         ) -> Result<(), OpenRejection> {
             enum OpenWriteOutcome {
                 Immediate(OpenRejection),
@@ -580,12 +628,11 @@ mod native {
                 NeedsGoawayCheck(WriteRejection),
             }
 
-            if let Some(started) = headers_write_started {
-                started.store(true, Ordering::Release);
-            }
+            let shared = self.shared();
+            write_progress.mark_headers_write_started();
 
             let mut written_total = 0usize;
-            let mut first_gate = Some(self.shared.admission.opening());
+            let mut first_gate = Some(shared.admission.opening());
 
             while written_total < wire_frame.len() {
                 let chunk = &wire_frame[written_total..];
@@ -636,23 +683,22 @@ mod native {
                     Ok(n) => n,
                     Err(OpenWriteOutcome::Immediate(failure)) => return Err(failure),
                     Err(OpenWriteOutcome::UnsentAdmission(cause)) => {
-                        let resolved = self.shared.promote_goaway_if_excluded(cause, None).await;
+                        let resolved = shared.promote_goaway_if_excluded(cause, None).await;
                         return Err(OpenRejection::Unsent(resolved));
                     }
                     Err(OpenWriteOutcome::UnsentConnectionLost(cause)) => {
-                        let mapped = self.shared.resolve_connection_error(cause);
-                        let resolved = self.shared.promote_goaway_if_excluded(mapped, None).await;
+                        let mapped = shared.resolve_connection_error(cause);
+                        let resolved = shared.promote_goaway_if_excluded(mapped, None).await;
                         return Err(OpenRejection::Unsent(resolved));
                     }
                     Err(OpenWriteOutcome::UnsentWriteRejection(error)) => {
-                        let mapped = self.shared.map_write_rejection(error);
-                        let resolved = self.shared.promote_goaway_if_excluded(mapped, None).await;
+                        let mapped = shared.map_write_rejection(error);
+                        let resolved = shared.promote_goaway_if_excluded(mapped, None).await;
                         return Err(OpenRejection::Unsent(resolved));
                     }
                     Err(OpenWriteOutcome::NeedsGoawayCheck(error)) => {
-                        let mapped = self.shared.map_write_rejection(error);
-                        let resolved = self
-                            .shared
+                        let mapped = shared.map_write_rejection(error);
+                        let resolved = shared
                             .promote_goaway_if_excluded(mapped, Some(stream_id))
                             .await;
                         return Err(OpenRejection::Failed(resolved));
@@ -660,9 +706,7 @@ mod native {
                 };
 
                 if first_gate.take().is_some() {
-                    if let Some(submitted) = &submitted_stream_id {
-                        submitted.store(stream_id, Ordering::Release);
-                    }
+                    write_progress.record_submitted_stream_id(stream_id);
                     write_progress.record_first_headers();
                     if let Some(retry) = retry.take() {
                         retry.submitted();
@@ -990,13 +1034,10 @@ mod native {
         }
     }
 
-    /// Connection-level HTTP/3 supervisor monitoring incoming bidirectional
-    /// streams, peer unidirectional control and QPACK streams, outgoing control
-    /// stream closure, sender keep-alive drop, and QUIC connection closure.
-    ///
-    /// Attached directly onto [`QuicConnection`]'s single background driver task
-    /// in production so each HTTP/3 connection runs one unified async task.
-    pub(in crate::h3_transport) struct H3ClientDriver {
+    /// Mutable QUIC/HTTP/3 I/O state owned exclusively by [`H3ClientDriver`],
+    /// separated from `shared` so `poll_drive` and teardown can borrow
+    /// `&self.shared` and `&mut self.io` simultaneously without cloning `Arc`s.
+    struct H3DriverIo {
         // Held open for the connection lifetime per RFC 9114 §6.2.1.
         _ctrl_send: ControlSendGuard,
         ctrl_send_stopped: QuicStopped,
@@ -1009,6 +1050,16 @@ mod native {
         peer_uni_streams: PeerUniStreams,
         connection_closed: QuicClosed,
         all_senders_dropped: NotifyFuture,
+    }
+
+    /// Connection-level HTTP/3 supervisor monitoring incoming bidirectional
+    /// streams, peer unidirectional control and QPACK streams, outgoing control
+    /// stream closure, sender keep-alive drop, and QUIC connection closure.
+    ///
+    /// Attached directly onto [`QuicConnection`]'s single background driver task
+    /// in production so each HTTP/3 connection runs one unified async task.
+    pub(in crate::h3_transport) struct H3ClientDriver {
+        io: H3DriverIo,
         shared: Arc<SharedState>,
     }
 
@@ -1069,12 +1120,12 @@ mod native {
             }
 
             let ctrl_send_stopped = ctrl_send.stream.stopped();
-            let sender_drop = Arc::new(SignalEvent::new());
-            let wait_drop = Arc::clone(&sender_drop);
             let shared = Arc::new(SharedState {
                 connection: connection.clone(),
                 admission: Admission::default(),
                 control_sync: ControlSync::default(),
+                sender_count: AtomicUsize::new(1),
+                sender_drop: SignalEvent::new(),
                 peer_settings: parking_lot::Mutex::new(PeerSettings::default()),
                 local_max_field_section_size: max_field_section_size,
                 goaway_id: AtomicU64::new(NO_GOAWAY_ID),
@@ -1086,22 +1137,26 @@ mod native {
                 #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 peer_settings_ready: Arc::new(SignalEvent::new()),
             });
+            let wait_shared = Arc::clone(&shared);
             let sender = H3ClientSender {
                 shared: Arc::clone(&shared),
-                _keep_alive: Arc::new(SenderKeepAlive { event: sender_drop }),
             };
             let driver = Self {
-                _ctrl_send: ctrl_send,
-                ctrl_send_stopped,
-                incoming_bidi: connection.accept_bi(),
-                incoming_uni: connection.accept_uni(),
-                pending_uni: Vec::new(),
-                peer_control: None,
-                peer_qpack_encoder: None,
-                peer_qpack_decoder: None,
-                peer_uni_streams: PeerUniStreams::default(),
-                connection_closed: connection.closed(),
-                all_senders_dropped: Box::pin(async move { wait_drop.wait().await }),
+                io: H3DriverIo {
+                    _ctrl_send: ctrl_send,
+                    ctrl_send_stopped,
+                    incoming_bidi: connection.accept_bi(),
+                    incoming_uni: connection.accept_uni(),
+                    pending_uni: Vec::new(),
+                    peer_control: None,
+                    peer_qpack_encoder: None,
+                    peer_qpack_decoder: None,
+                    peer_uni_streams: PeerUniStreams::default(),
+                    connection_closed: connection.closed(),
+                    all_senders_dropped: Box::pin(
+                        async move { wait_shared.sender_drop.wait().await },
+                    ),
+                },
                 shared,
             };
             Ok((driver, sender))
@@ -1119,19 +1174,19 @@ mod native {
             &mut self,
             cx: &mut Context<'_>,
         ) -> Poll<HttpProtocolError> {
-            let shared = Arc::clone(&self.shared);
+            let shared = &self.shared;
+            let io = &mut self.io;
             let guard = ControlSyncPollGuard::new(&shared.control_sync, cx.waker());
-            let admission = self.shared.admission.clone();
             let mut drain_status = DrainStatus::Quiescent;
-            let poll = admission.drive(|| {
-                let poll = match self.poll_inner(cx) {
+            let poll = shared.admission.drive(|| {
+                let poll = match io.poll_inner(shared, cx) {
                     DriverPoll::Pending(status) => {
                         drain_status = status;
                         Poll::Pending
                     }
                     DriverPoll::Closed(cause) => Poll::Ready(cause),
                 };
-                (poll, self.shared.goaway_id())
+                (poll, shared.goaway_id())
             });
             if poll.is_ready() {
                 guard.defer_until_driver_drop();
@@ -1158,25 +1213,22 @@ mod native {
             &mut self,
             fallback: HttpProtocolError,
         ) -> HttpProtocolError {
-            let admission = self.shared.admission.clone();
+            let shared = &self.shared;
+            let io = &mut self.io;
             let mut cx = Context::from_waker(Waker::noop());
-            match admission.drive(|| {
-                let cause = match self.drain_terminal_peer_uni(&mut cx) {
+            match shared.admission.drive(|| {
+                let cause = match io.drain_terminal_peer_uni(shared, &mut cx) {
                     Err(proto_err) => proto_err,
-                    Ok(()) => self.shared.prefer_local_close(fallback),
+                    Ok(()) => shared.prefer_local_close(fallback),
                 };
-                (Poll::Ready(cause), self.shared.goaway_id())
+                (Poll::Ready(cause), shared.goaway_id())
             }) {
                 Poll::Ready(cause) => cause,
-                Poll::Pending => {
-                    self.shared
-                        .prefer_local_close(HttpProtocolError::Http3Connection {
-                            origin: PeerOrigin::Local,
-                            code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
-                            message: "HTTP/3 terminal driver finalization returned pending"
-                                .to_owned(),
-                        })
-                }
+                Poll::Pending => shared.prefer_local_close(HttpProtocolError::Http3Connection {
+                    origin: PeerOrigin::Local,
+                    code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
+                    message: "HTTP/3 terminal driver finalization returned pending".to_owned(),
+                }),
             }
         }
 
@@ -1187,16 +1239,22 @@ mod native {
             &mut self,
             fallback: HttpProtocolError,
         ) -> HttpProtocolError {
-            let admission = self.shared.admission.clone();
-            let cause = self.shared.prefer_local_close(fallback);
-            match admission.drive(|| (Poll::Ready(cause.clone()), self.shared.goaway_id())) {
+            let shared = &self.shared;
+            let cause = shared.prefer_local_close(fallback);
+            match shared
+                .admission
+                .drive(|| (Poll::Ready(cause.clone()), shared.goaway_id()))
+            {
                 Poll::Ready(resolved) => resolved,
                 Poll::Pending => cause,
             }
         }
+    }
 
+    impl H3DriverIo {
         fn drain_peer_uni(
             &mut self,
+            shared: &SharedState,
             cx: &mut Context<'_>,
             connection_lost: &mut Option<ConnectionError>,
             max_steps: usize,
@@ -1213,7 +1271,7 @@ mod native {
             let ctrl_start = ctrl_budget;
             status.combine(poll_critical_uni_stream(
                 cx,
-                &self.shared,
+                shared,
                 &mut self.peer_control,
                 connection_lost,
                 &mut ctrl_budget,
@@ -1226,7 +1284,12 @@ mod native {
             //    sub-budget so Step 3 still gets to accept incoming uni streams.
             let mut pending_budget = budget.min(sub_cap);
             let pending_start = pending_budget;
-            status.combine(self.poll_pending_uni(cx, connection_lost, &mut pending_budget)?);
+            status.combine(self.poll_pending_uni(
+                shared,
+                cx,
+                connection_lost,
+                &mut pending_budget,
+            )?);
             budget = budget.saturating_sub(pending_start - pending_budget);
 
             // 3. Accept newly opened peer uni streams up to a fair sub-budget,
@@ -1244,7 +1307,7 @@ mod native {
                     Poll::Pending => break,
                     Poll::Ready(Ok(recv)) => {
                         if self.pending_uni.len() >= MAX_PENDING_UNI_STREAMS {
-                            return Err(self.shared.close_with(H3ConnectionClose::excessive_load(
+                            return Err(shared.close_with(H3ConnectionClose::excessive_load(
                                 "peer exceeded maximum concurrent unclassified HTTP/3 unidirectional streams",
                             )));
                         }
@@ -1264,24 +1327,24 @@ mod native {
 
             // 4. Classify newly accepted streams and drain any newly attached
             //    control or QPACK critical streams.
-            status.combine(self.poll_pending_uni(cx, connection_lost, &mut budget)?);
+            status.combine(self.poll_pending_uni(shared, cx, connection_lost, &mut budget)?);
             status.combine(poll_critical_uni_stream(
                 cx,
-                &self.shared,
+                shared,
                 &mut self.peer_control,
                 connection_lost,
                 &mut budget,
             )?);
             status.combine(poll_critical_uni_stream(
                 cx,
-                &self.shared,
+                shared,
                 &mut self.peer_qpack_encoder,
                 connection_lost,
                 &mut budget,
             )?);
             status.combine(poll_critical_uni_stream(
                 cx,
-                &self.shared,
+                shared,
                 &mut self.peer_qpack_decoder,
                 connection_lost,
                 &mut budget,
@@ -1291,34 +1354,39 @@ mod native {
 
         fn drain_terminal_peer_uni(
             &mut self,
+            shared: &SharedState,
             cx: &mut Context<'_>,
         ) -> Result<(), HttpProtocolError> {
-            let _ = self.drain_peer_uni(cx, &mut None, MAX_TERMINAL_DRAIN_STEPS)?;
+            let _ = self.drain_peer_uni(shared, cx, &mut None, MAX_TERMINAL_DRAIN_STEPS)?;
             Ok(())
         }
 
-        fn poll_inner(&mut self, cx: &mut Context<'_>) -> DriverPoll {
+        fn poll_inner(&mut self, shared: &SharedState, cx: &mut Context<'_>) -> DriverPoll {
             let mut connection_lost: Option<ConnectionError> = None;
 
             // 1. Accept and drain peer unidirectional streams (control + QPACK)
             //    BEFORE returning on ConnectionLost so a GOAWAY frame coalesced
             //    with or sent right before CONNECTION_CLOSE is always observed
             //    (RFC 9114 §§5.2, 5.3).
-            let uni_status =
-                match self.drain_peer_uni(cx, &mut connection_lost, MAX_DRIVER_STEPS_PER_POLL) {
-                    Ok(status) => status,
-                    Err(err) => return DriverPoll::Closed(err),
-                };
+            let uni_status = match self.drain_peer_uni(
+                shared,
+                cx,
+                &mut connection_lost,
+                MAX_DRIVER_STEPS_PER_POLL,
+            ) {
+                Ok(status) => status,
+                Err(err) => return DriverPoll::Closed(err),
+            };
 
             if let Some(err) = connection_lost {
                 // Connection is already terminal: always run one bounded
                 // terminal uni drain to close any TOCTOU window where a
                 // coalesced GOAWAY + CONNECTION_CLOSE arrived between Step 4's
                 // control-stream poll and QPACK-stream poll.
-                if let Err(proto_err) = self.drain_terminal_peer_uni(cx) {
+                if let Err(proto_err) = self.drain_terminal_peer_uni(shared, cx) {
                     return DriverPoll::Closed(proto_err);
                 }
-                return DriverPoll::Closed(self.shared.resolve_connection_error(err));
+                return DriverPoll::Closed(shared.resolve_connection_error(err));
             }
 
             // 2. Outgoing client control stream must never be stopped by peer (RFC 9114 §6.2.1).
@@ -1329,23 +1397,22 @@ mod native {
             if let Poll::Ready(stopped) = Pin::new(&mut self.ctrl_send_stopped).poll(cx) {
                 // Re-drain peer uni streams (bounded) to close any TOCTOU window
                 // where a coalesced GOAWAY + CONNECTION_CLOSE arrived after step 1.
-                if let Err(err) = self.drain_terminal_peer_uni(cx) {
+                if let Err(err) = self.drain_terminal_peer_uni(shared, cx) {
                     return DriverPoll::Closed(err);
                 }
                 return DriverPoll::Closed(match stopped {
                     Ok(Some(_)) | Ok(None) => {
-                        self.shared
-                            .close_with(H3ConnectionClose::closed_critical_stream(
-                                "peer stopped client HTTP/3 control stream",
-                            ))
+                        shared.close_with(H3ConnectionClose::closed_critical_stream(
+                            "peer stopped client HTTP/3 control stream",
+                        ))
                     }
-                    Err(err) => self.shared.resolve_connection_error(err),
+                    Err(err) => shared.resolve_connection_error(err),
                 });
             }
 
             // 3. Server-initiated bidirectional streams are forbidden for clients (RFC 9114 §6.1).
             if let Poll::Ready(incoming) = self.incoming_bidi.poll_accept(cx) {
-                if let Err(err) = self.drain_terminal_peer_uni(cx) {
+                if let Err(err) = self.drain_terminal_peer_uni(shared, cx) {
                     return DriverPoll::Closed(err);
                 }
                 return DriverPoll::Closed(match incoming {
@@ -1355,20 +1422,20 @@ mod native {
                         //# receipt of a server-initiated bidirectional stream as a connection
                         //# error of type H3_STREAM_CREATION_ERROR unless such an extension has
                         //# been negotiated.
-                        self.shared.close_with(H3ConnectionClose::stream_creation(
+                        shared.close_with(H3ConnectionClose::stream_creation(
                             "peer opened server-initiated bidirectional stream",
                         ))
                     }
-                    Err(err) => self.shared.resolve_connection_error(err),
+                    Err(err) => shared.resolve_connection_error(err),
                 });
             }
 
             // 4. Observe QUIC connection closure (idle timeout, peer close, reset).
             if let Poll::Ready(err) = Pin::new(&mut self.connection_closed).poll(cx) {
-                if let Err(proto_err) = self.drain_terminal_peer_uni(cx) {
+                if let Err(proto_err) = self.drain_terminal_peer_uni(shared, cx) {
                     return DriverPoll::Closed(proto_err);
                 }
-                return DriverPoll::Closed(self.shared.resolve_connection_error(err));
+                return DriverPoll::Closed(shared.resolve_connection_error(err));
             }
 
             // 5. When the pool and every active upload/response drop their
@@ -1377,19 +1444,19 @@ mod native {
             //    QUIC driver is actively flushing a finite outgoing burst so
             //    already-queued FIN/RESET_STREAM/STOP_SENDING frames hit the
             //    wire before closing QUIC.
-            if !self.shared.connection.tx_flush_in_progress()
+            if !shared.connection.tx_flush_in_progress()
                 && self.all_senders_dropped.as_mut().poll(cx).is_ready()
             {
-                if let Err(proto_err) = self.drain_terminal_peer_uni(cx) {
+                if let Err(proto_err) = self.drain_terminal_peer_uni(shared, cx) {
                     return DriverPoll::Closed(proto_err);
                 }
-                if let Some(local) = self.shared.local_close.get() {
+                if let Some(local) = shared.local_close.get() {
                     return DriverPoll::Closed(local.clone());
                 }
-                if let Some(reason) = self.shared.connection.close_reason() {
-                    return DriverPoll::Closed(self.shared.resolve_connection_error(reason));
+                if let Some(reason) = shared.connection.close_reason() {
+                    return DriverPoll::Closed(shared.resolve_connection_error(reason));
                 }
-                return DriverPoll::Closed(self.shared.close_with(H3ConnectionClose::new(
+                return DriverPoll::Closed(shared.close_with(H3ConnectionClose::new(
                     H3ErrorCode::H3_NO_ERROR,
                     "HTTP/3 connection closed cleanly",
                 )));
@@ -1400,6 +1467,7 @@ mod native {
 
         fn poll_pending_uni(
             &mut self,
+            shared: &SharedState,
             cx: &mut Context<'_>,
             connection_lost: &mut Option<ConnectionError>,
             budget: &mut usize,
@@ -1421,7 +1489,7 @@ mod native {
                         self.pending_uni.swap_remove(idx);
                         *budget = budget.saturating_sub(1);
                         if let Err(close) = self.peer_uni_streams.record_aborted_before_type() {
-                            return Err(self.shared.close_with(close));
+                            return Err(shared.close_with(close));
                         }
                     }
                     Poll::Ready(Err(ReadRejection::ConnectionLost(err))) => {
@@ -1442,7 +1510,7 @@ mod native {
                         };
                         let (mut recv, _) = self.pending_uni.swap_remove(idx);
                         match self.peer_uni_streams.accept(kind) {
-                            Err(close) => return Err(self.shared.close_with(close)),
+                            Err(close) => return Err(shared.close_with(close)),
                             Ok(UniStreamDecision::Ignore) => {
                                 let _ = recv.stop(quic_varint(
                                     H3ErrorCode::H3_STREAM_CREATION_ERROR.value(),
@@ -1450,7 +1518,7 @@ mod native {
                             }
                             Ok(UniStreamDecision::Control) => {
                                 attach_critical_uni_stream(
-                                    &self.shared,
+                                    shared,
                                     &mut self.peer_control,
                                     recv,
                                     ControlStreamState::new(),
@@ -1459,7 +1527,7 @@ mod native {
                             }
                             Ok(UniStreamDecision::QpackEncoder) => {
                                 attach_critical_uni_stream(
-                                    &self.shared,
+                                    shared,
                                     &mut self.peer_qpack_encoder,
                                     recv,
                                     EncoderStreamValidator::default(),
@@ -1468,7 +1536,7 @@ mod native {
                             }
                             Ok(UniStreamDecision::QpackDecoder) => {
                                 attach_critical_uni_stream(
-                                    &self.shared,
+                                    shared,
                                     &mut self.peer_qpack_decoder,
                                     recv,
                                     DecoderStreamValidator::default(),

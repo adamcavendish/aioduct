@@ -485,7 +485,7 @@ async fn checkout_coalesced_respects_max_active_streams_per_connection() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
 
@@ -528,7 +528,7 @@ async fn checkout_coalesced_accepts_exact_remote_endpoint() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
 
@@ -554,7 +554,7 @@ async fn checkout_coalesced_san_not_found() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
 
@@ -670,7 +670,7 @@ async fn checkin_populates_san_index() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "alt.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "alt.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
 
@@ -697,7 +697,7 @@ async fn checkout_coalesced_multiple_sans_finds_any() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec![
+    conn.sans = Box::from(vec![
         "origin.example.com".into(),
         "first.example.com".into(),
         "second.example.com".into(),
@@ -745,7 +745,7 @@ async fn expired_h2_sender_cannot_serve_an_alias_and_leaves_the_index_on_checkou
     let key = key_https("origin.example.com:443");
     let addr = "10.0.0.1:443".parse().unwrap();
     let mut conn = make_h2_conn().await;
-    conn.sans = Arc::from(["stale.example.com".to_owned()]);
+    conn.sans = Box::from(["stale.example.com".to_owned()]);
     conn.remote_addr = Some(addr);
     ConnectionPool::checkin_at(
         &pool.inner,
@@ -813,7 +813,7 @@ async fn checkout_coalesced_removes_not_ready_connection() {
     let k = key_https("origin.example.com:443");
 
     let (mut conn, shutdown_tx) = make_h2_conn_with_shutdown().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
 
@@ -845,7 +845,7 @@ async fn exact_checkout_retires_a_closed_alias_sender() {
     let k = key_https("origin.example.com:443");
 
     let (mut conn, shutdown_tx) = make_h2_conn_with_shutdown().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k.clone(), conn);
 
@@ -886,13 +886,13 @@ async fn checkout_coalesced_selects_a_healthy_sender_on_another_key() {
 
     // Add a connection under k1 that shares SANs with k2, then make it not-ready
     let (mut conn1, shutdown1) = make_h2_conn_with_shutdown().await;
-    conn1.sans = std::sync::Arc::from(vec!["origin1.example.com".into(), "cdn.example.com".into()]);
+    conn1.sans = Box::from(vec!["origin1.example.com".into(), "cdn.example.com".into()]);
     conn1.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k1.clone(), conn1);
 
     // Add a healthy connection under k2 that also has the same SAN
     let mut conn2 = make_h2_conn().await;
-    conn2.sans = std::sync::Arc::from(vec!["origin2.example.com".into(), "cdn.example.com".into()]);
+    conn2.sans = Box::from(vec!["origin2.example.com".into(), "cdn.example.com".into()]);
     conn2.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k2.clone(), conn2);
 
@@ -970,7 +970,7 @@ async fn checkout_coalesced_san_index_has_entry_but_conn_sans_dont_match() {
 
     let mut conn = make_h2_conn().await;
     // Connection has SANs: origin.example.com, shared.example.com
-    conn.sans = std::sync::Arc::from(vec![
+    conn.sans = Box::from(vec![
         "origin.example.com".into(),
         "shared.example.com".into(),
     ]);
@@ -1015,7 +1015,7 @@ async fn checkout_coalesced_last_connection_in_queue_triggers_removal() {
 
     // Add a single H1 connection with SANs (won't multiplex)
     let mut conn = make_h1_conn().await;
-    conn.sans = std::sync::Arc::from(vec![
+    conn.sans = Box::from(vec![
         "origin.example.com".into(),
         "coalesced.example.com".into(),
     ]);
@@ -1054,7 +1054,7 @@ async fn ensure_reaper_local_removes_expired() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec![
+    conn.sans = Box::from(vec![
         "origin.example.com".into(),
         "reaper-test.example.com".into(),
     ]);
@@ -1092,7 +1092,7 @@ async fn checkin_populates_san_index_for_all_sans() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec![
+    conn.sans = Box::from(vec![
         "origin.example.com".into(),
         "san1.example.com".into(),
         "san2.example.com".into(),
@@ -1184,7 +1184,7 @@ async fn h1_certificate_names_never_enter_the_coalescing_index() {
     let addr = "10.0.0.1:443".parse().unwrap();
     let mut conn = make_h1_conn().await;
     assert!(std::future::poll_fn(|cx| conn.poll_ready(cx)).await);
-    conn.sans = Arc::from(["alias.example.com".to_owned()]);
+    conn.sans = Box::from(["alias.example.com".to_owned()]);
     conn.remote_addr = Some(addr);
     pool.checkin(key.clone(), conn);
     assert!(pool.inner.lock().unwrap().san_index.is_empty());
@@ -1241,7 +1241,7 @@ async fn reaper_cleans_san_index_keys_not_in_idle() {
     let k = key_https("reaper-san.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec![
+    conn.sans = Box::from(vec![
         "reaper-san.example.com".into(),
         "reaper-alt.example.com".into(),
     ]);

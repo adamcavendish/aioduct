@@ -909,7 +909,7 @@ where
 {
     #[cfg(feature = "rustls")]
     let builder = builder.danger_accept_invalid_certs();
-    builder.build().unwrap().inner
+    builder.build().unwrap().into_inner_for_test()
 }
 
 fn base_execute_input<R: RuntimeCompletion, C, M: ExecutionMode>(

@@ -481,7 +481,10 @@ where
     R: RuntimeCompletion,
     M: EngineMode<R, C, O>,
 {
-    builder.build().expect("test engine should build").inner
+    builder
+        .build()
+        .expect("test engine should build")
+        .into_inner_for_test()
 }
 
 fn engine_timeouts<R, C, M>(engine: &HttpEngineInner<R, C, M>) -> AttemptTimeouts

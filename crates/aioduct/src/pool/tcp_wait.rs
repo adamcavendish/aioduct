@@ -337,7 +337,13 @@ impl<B: 'static> ConnectionPool<B> {
                     && reuse
                     && let Some(h1_key) = key.h1_reuse_key().as_deref()
                 {
-                    Self::offer_cached_h1(&mut inner, h1_key, &mut retired, &mut effects);
+                    Self::offer_cached_h1(
+                        &mut inner,
+                        &self.inner.counters,
+                        h1_key,
+                        &mut retired,
+                        &mut effects,
+                    );
                 }
                 let ControlFlow::Break(result) =
                     acquisition.poll_deferred(&mut waker, &mut effects, auto_h1)

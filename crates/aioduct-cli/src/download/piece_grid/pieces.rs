@@ -191,7 +191,7 @@ pub fn render_overview_bar(
     f: &mut Frame,
     area: Rect,
     params: &HeatMapParams,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
 ) {
     if area.width == 0 || area.height == 0 || params.total_pieces == 0 {
         return;
@@ -294,7 +294,7 @@ pub fn render_heat_map(
     f: &mut Frame,
     area: Rect,
     params: &HeatMapParams,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
 ) {
     if area.width == 0 || area.height == 0 || params.total_pieces == 0 {
         return;
@@ -391,7 +391,7 @@ pub fn render_recovery_queue(
     f: &mut Frame,
     area: Rect,
     params: &HeatMapParams,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     file_id: Option<FileId>,
 ) {
     let block = Block::default()
@@ -417,7 +417,7 @@ pub fn render_recovery_queue(
 pub fn render_piece_workers_panel(
     f: &mut Frame,
     area: Rect,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     file_id: Option<FileId>,
 ) {
     let block = Block::default()
@@ -472,7 +472,7 @@ pub fn render_piece_workers_panel(
 
 fn recovery_queue_lines(
     params: &HeatMapParams,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     file_id: Option<FileId>,
     width: usize,
     height: usize,
@@ -600,7 +600,7 @@ fn worker_matches_file(worker: &WorkerState, file_id: Option<FileId>) -> bool {
 pub(crate) fn effective_selected_piece(
     pieces: &[PieceSnapshot],
     selected_piece: Option<u32>,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     file_id: Option<FileId>,
 ) -> Option<u32> {
     selected_piece
@@ -620,10 +620,7 @@ pub(crate) fn effective_selected_piece(
         })
 }
 
-fn active_piece_for_file(
-    worker_states: &SharedWorkerStates,
-    file_id: Option<FileId>,
-) -> Option<u32> {
+fn active_piece_for_file(worker_states: &WorkerStates, file_id: Option<FileId>) -> Option<u32> {
     let workers = worker_states.lock().unwrap();
     workers
         .iter()

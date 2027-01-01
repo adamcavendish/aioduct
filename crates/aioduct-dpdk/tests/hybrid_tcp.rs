@@ -178,8 +178,8 @@ fn fast_adaptive() -> PollMode {
 
 fn spawn_sim_pair(
     offloads: OffloadCaps,
-    client_hook: Arc<dyn FlowHook>,
-    server_hook: Arc<dyn FlowHook>,
+    client_hook: Box<dyn FlowHook>,
+    server_hook: Box<dyn FlowHook>,
 ) -> (SimNetwork, DpdkWorker, DpdkWorker) {
     let sim = SimNetwork::new(LinkProfile::default().with_offloads(offloads));
     let client_dev = sim.attach_port(CLIENT_MAC, Arc::new(AtomicWaker::new()));
@@ -490,8 +490,8 @@ async fn hybrid_tcp_http1_and_kernel_fallback() {
     let server_hook = Arc::new(TrackingFlowHook::default());
     let (_sim, client_worker, server_worker) = spawn_sim_pair(
         tso_offloads(),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&client_hook)),
+        Box::new(Arc::clone(&server_hook)),
     );
 
     let dpdk_listener = server_worker.handle().listen_tcp(Some(8080)).unwrap();
@@ -567,8 +567,8 @@ async fn dpdk_tcp_https_tls13_and_http2_multiplexed() {
     let server_hook = Arc::new(TrackingFlowHook::default());
     let (_sim, client_worker, server_worker) = spawn_sim_pair(
         tso_offloads(),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&client_hook)),
+        Box::new(Arc::clone(&server_hook)),
     );
 
     let (acceptor, root_cert) = make_self_signed_tls(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
@@ -649,8 +649,8 @@ async fn dpdk_tcp_websocket_upgrade_and_half_close() {
     let server_hook = Arc::new(TrackingFlowHook::default());
     let (_sim, client_worker, server_worker) = spawn_sim_pair(
         OffloadCaps::default(),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&client_hook)),
+        Box::new(Arc::clone(&server_hook)),
     );
 
     let listener = server_worker.handle().listen_tcp(Some(8081)).unwrap();
@@ -736,8 +736,8 @@ async fn dpdk_worker_dual_exit_udp_h3_and_tcp_http1_on_same_queue() {
     let server_hook = Arc::new(TrackingFlowHook::default());
     let (_sim, client_worker, server_worker) = spawn_sim_pair(
         tso_offloads(),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&client_hook)),
+        Box::new(Arc::clone(&server_hook)),
     );
 
     // Bind BOTH UDP (HTTP/3) and TCP (HTTP/1.1) on the SAME server DpdkWorker.
@@ -829,8 +829,8 @@ async fn dpdk_tcp_refused_and_timeout_cancellation_release_flows_without_pool_le
     let server_hook = Arc::new(TrackingFlowHook::default());
     let (_sim, client_worker, server_worker) = spawn_sim_pair(
         OffloadCaps::default(),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&client_hook)),
+        Box::new(Arc::clone(&server_hook)),
     );
 
     let listener = server_worker.handle().listen_tcp(Some(8080)).unwrap();
@@ -908,7 +908,7 @@ async fn dpdk_tcp_connector_rejects_mismatched_local_addr_and_ipv6() {
         "dpdk-tcp-err-client".to_owned(),
         client_dev,
         NetConfig::new(CLIENT_IP, 24, CLIENT_IP),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&client_hook)),
         fast_adaptive(),
         None,
     )
@@ -968,7 +968,7 @@ fn dpdk_tcp_connect_returns_broken_pipe_after_worker_shutdown() {
         "dpdk-tcp-shutdown".to_owned(),
         client_dev,
         NetConfig::new(CLIENT_IP, 24, CLIENT_IP),
-        Arc::new(NoopFlowHook),
+        Box::new(NoopFlowHook),
         fast_adaptive(),
         None,
     )
@@ -990,8 +990,8 @@ async fn hybrid_tcp_connector_works_across_smol_and_compio_local_runtimes() {
     let server_hook = Arc::new(TrackingFlowHook::default());
     let (_sim, client_worker, server_worker) = spawn_sim_pair(
         tso_offloads(),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&client_hook)),
+        Box::new(Arc::clone(&server_hook)),
     );
 
     let listener = server_worker.handle().listen_tcp(Some(8082)).unwrap();
@@ -1167,8 +1167,8 @@ async fn dpdk_tcp_flow_hook_bind_failure_surfaces_error_and_recovers() {
     let server_hook = Arc::new(TrackingFlowHook::default());
     let (_sim, client_worker, server_worker) = spawn_sim_pair(
         OffloadCaps::default(),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&client_hook)),
+        Box::new(Arc::clone(&server_hook)),
     );
 
     let listener = server_worker.handle().listen_tcp(Some(8083)).unwrap();
@@ -1247,8 +1247,8 @@ async fn dpdk_tcp_transport_disposal_waits_for_flow_release() {
     });
     let (_sim, client_worker, server_worker) = spawn_sim_pair(
         OffloadCaps::default(),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
-        Arc::new(NoopFlowHook),
+        Box::new(Arc::clone(&client_hook)),
+        Box::new(NoopFlowHook),
     );
 
     let listener = server_worker.handle().listen_tcp(Some(8084)).unwrap();
@@ -1385,7 +1385,7 @@ async fn dpdk_tcp_isolated_neighbor_unreachable_fails_over_to_healthy_endpoint()
         "dpdk-tcp-isolated-client".to_owned(),
         client_dev,
         NetConfig::new(CLIENT_IP, 24, CLIENT_IP),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&client_hook)),
         fast_adaptive(),
         None,
     )
@@ -1394,7 +1394,7 @@ async fn dpdk_tcp_isolated_neighbor_unreachable_fails_over_to_healthy_endpoint()
         "dpdk-tcp-isolated-server".to_owned(),
         server_dev,
         NetConfig::new(SERVER_IP, 24, CLIENT_IP),
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&server_hook)),
         fast_adaptive(),
         None,
     )
@@ -1462,8 +1462,8 @@ async fn dpdk_tcp_happy_eyeballs_races_blackhole_and_cancels_loser_cleanly() {
     let server_hook = Arc::new(TrackingFlowHook::default());
     let (_sim, client_worker, server_worker) = spawn_sim_pair(
         tso_offloads(),
-        Arc::clone(&client_hook) as Arc<dyn FlowHook>,
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&client_hook)),
+        Box::new(Arc::clone(&server_hook)),
     );
 
     let listener = server_worker.handle().listen_tcp(Some(8086)).unwrap();
@@ -1658,7 +1658,7 @@ fn spawn_spread_client_workers(
                 format!("{name_prefix}-q{idx}"),
                 delayed_dev,
                 cfg,
-                Arc::clone(&hook) as Arc<dyn FlowHook>,
+                Box::new(Arc::clone(&hook)),
                 fast_adaptive(),
                 None,
             )
@@ -1668,7 +1668,7 @@ fn spawn_spread_client_workers(
                 format!("{name_prefix}-q{idx}"),
                 base_dev,
                 cfg,
-                Arc::clone(&hook) as Arc<dyn FlowHook>,
+                Box::new(Arc::clone(&hook)),
                 fast_adaptive(),
                 None,
             )
@@ -1689,7 +1689,7 @@ async fn dpdk_client_multi_shard_balances_requests_spreads_ports_and_falls_back_
         "dpdk-client-srv".to_owned(),
         server_dev,
         NetConfig::new(SERVER_IP, 24, SERVER_IP),
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&server_hook)),
         fast_adaptive(),
         None,
     )
@@ -1841,7 +1841,7 @@ async fn dpdk_client_ecmp_rehash_escapes_slow_shard_and_rotates_source_port_grac
         "dpdk-rehash-srv".to_owned(),
         server_dev,
         NetConfig::new(SERVER_IP, 24, SERVER_IP),
-        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&server_hook)),
         fast_adaptive(),
         None,
     )
@@ -2074,7 +2074,7 @@ async fn dpdk_client_integrates_with_dynamic_discovery_rolling_drain_and_smol_ru
         "dpdk-pod-a".to_owned(),
         sim.attach_port(pod_a_mac, Arc::new(AtomicWaker::new())),
         NetConfig::new(pod_a_ip, 24, pod_a_ip),
-        Arc::clone(&hook_a) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&hook_a)),
         fast_adaptive(),
         None,
     )
@@ -2083,7 +2083,7 @@ async fn dpdk_client_integrates_with_dynamic_discovery_rolling_drain_and_smol_ru
         "dpdk-pod-b".to_owned(),
         sim.attach_port(pod_b_mac, Arc::new(AtomicWaker::new())),
         NetConfig::new(pod_b_ip, 24, pod_b_ip),
-        Arc::clone(&hook_b) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&hook_b)),
         fast_adaptive(),
         None,
     )
@@ -2202,7 +2202,7 @@ async fn dpdk_client_integrates_with_dynamic_discovery_rolling_drain_and_smol_ru
         "dpdk-smol-client".to_owned(),
         sim.attach_port(smol_mac, Arc::new(AtomicWaker::new())),
         NetConfig::new(smol_ip, 24, smol_ip),
-        Arc::clone(&smol_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&smol_hook)),
         fast_adaptive(),
         None,
     )
@@ -2452,7 +2452,7 @@ async fn dpdk_client_chunk_download_work_steals_around_slow_shard_and_recovers_m
         "dpdk-ws-dl-server".to_owned(),
         sim.attach_port(srv_mac, Arc::new(AtomicWaker::new())),
         NetConfig::new(srv_ip, 24, srv_ip),
-        Arc::clone(&srv_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&srv_hook)),
         fast_adaptive(),
         None,
     )
@@ -2473,7 +2473,7 @@ async fn dpdk_client_chunk_download_work_steals_around_slow_shard_and_recovers_m
             format!("dpdk-ws-dl-client-{idx}"),
             sim.attach_port(mac, Arc::new(AtomicWaker::new())),
             NetConfig::new(ip, 24, ip),
-            Arc::clone(&hook) as Arc<dyn FlowHook>,
+            Box::new(Arc::clone(&hook)),
             fast_adaptive(),
             None,
         )
@@ -2671,7 +2671,7 @@ async fn dpdk_client_work_stealing_parallel_upload_with_retry_failover_and_smol_
         "dpdk-ws-up-server".to_owned(),
         sim.attach_port(srv_mac, Arc::new(AtomicWaker::new())),
         NetConfig::new(srv_ip, 24, srv_ip),
-        Arc::clone(&srv_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&srv_hook)),
         fast_adaptive(),
         None,
     )
@@ -2751,7 +2751,7 @@ async fn dpdk_client_work_stealing_parallel_upload_with_retry_failover_and_smol_
             format!("dpdk-ws-up-client-{idx}"),
             sim.attach_port(mac, Arc::new(AtomicWaker::new())),
             NetConfig::new(ip, 24, ip),
-            Arc::clone(&hook) as Arc<dyn FlowHook>,
+            Box::new(Arc::clone(&hook)),
             fast_adaptive(),
             None,
         )
@@ -3079,7 +3079,7 @@ async fn dpdk_client_work_stealing_parallel_upload_with_retry_failover_and_smol_
         "dpdk-ws-smol".to_owned(),
         sim.attach_port(smol_mac, Arc::new(AtomicWaker::new())),
         NetConfig::new(smol_ip, 24, smol_ip),
-        Arc::clone(&smol_hook) as Arc<dyn FlowHook>,
+        Box::new(Arc::clone(&smol_hook)),
         fast_adaptive(),
         None,
     )

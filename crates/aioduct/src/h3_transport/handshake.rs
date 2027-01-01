@@ -3,7 +3,6 @@
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::future::Future;
 use std::io::ErrorKind;
-use std::sync::Arc;
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use futures_util::FutureExt;
@@ -60,10 +59,10 @@ pub(super) async fn finish_connect<C: ModeQuicConnecting>(
 ) -> Result<C::Connection, AioductError> {
     let driver = connecting.driver().clone();
     match lifecycle::until_driver_ends(&driver, &mut connecting).await {
-        Ok(Err(error)) => Err(connect_error(error, driver.outcome())),
+        Ok(Err(error)) => Err(connect_error(error, driver.outcome().as_deref())),
         Ok(Ok(connection)) => match driver.outcome() {
             Some(exit) => Err(AioductError::HttpProtocol(lifecycle::setup_driver_cause(
-                exit,
+                &exit,
                 connection.as_quic().close_reason(),
             ))),
             None => {
@@ -74,9 +73,9 @@ pub(super) async fn finish_connect<C: ModeQuicConnecting>(
         // A driver can exit after QUIC has already delivered a TLS alert.
         // Check once without waiting for work the driver can no longer do.
         Err(exit) => match connecting.now_or_never() {
-            Some(Err(error)) => Err(connect_error(error, Some(exit))),
+            Some(Err(error)) => Err(connect_error(error, Some(&exit))),
             Some(Ok(connection)) => Err(AioductError::HttpProtocol(lifecycle::setup_driver_cause(
-                exit,
+                &exit,
                 connection.as_quic().close_reason(),
             ))),
             None => Err(AioductError::HttpProtocol(from_driver_termination(&exit))),
@@ -125,21 +124,21 @@ fn verify_h3_alpn(connection: &QuicConnection) -> Result<(), AioductError> {
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-fn connect_error(error: ConnectionError, exit: Option<Arc<DriverTermination>>) -> AioductError {
+fn connect_error(error: ConnectionError, exit: Option<&DriverTermination>) -> AioductError {
     connect_error_mapped(MappedConnectionClose::from(error), exit)
 }
 
 pub(super) fn connect_error_mapped(
     error: MappedConnectionClose,
-    exit: Option<Arc<DriverTermination>>,
+    exit: Option<&DriverTermination>,
 ) -> AioductError {
     // Local closure can be a consequence of driver failure. Keep a concrete
     // driver cause in that case, and never downgrade a fatal protocol error.
     if let Some(exit) = exit
-        && !matches!(*exit, DriverTermination::Finished(_))
+        && !matches!(exit, DriverTermination::Finished(_))
         && driver_can_explain_mapped(&error)
     {
-        return AioductError::HttpProtocol(from_driver_termination(&exit));
+        return AioductError::HttpProtocol(from_driver_termination(exit));
     }
     AioductError::HttpProtocol(map_connection_error(error))
 }
@@ -275,6 +274,7 @@ fn quic_error_mapped(error: &MappedConnectionClose) -> bool {
 mod tests {
     use std::error::Error;
     use std::io;
+    use std::sync::Arc;
 
     use bytes::Bytes;
     use quinn_proto::{ApplicationClose, ConnectionClose, TransportErrorCode};
@@ -332,8 +332,8 @@ mod tests {
 
     #[test]
     fn concurrent_driver_failure_preserves_version_mismatch_and_explains_local_close() {
-        let exit = Arc::new(DriverTermination::Io(ErrorKind::ConnectionRefused.into()));
-        let mismatch = connect_error(ConnectionError::VersionMismatch, Some(exit.clone()));
+        let exit = DriverTermination::Io(ErrorKind::ConnectionRefused.into());
+        let mismatch = connect_error(ConnectionError::VersionMismatch, Some(&exit));
         assert!(matches!(
             mismatch.http_protocol(),
             Some(HttpProtocolError::QuicClosed {
@@ -342,7 +342,7 @@ mod tests {
             })
         ));
         assert!(!retryable(&mismatch));
-        let local = connect_error(ConnectionError::LocallyClosed, Some(exit));
+        let local = connect_error(ConnectionError::LocallyClosed, Some(&exit));
         assert!(retryable(&local));
         assert_eq!(
             local.http_protocol().and_then(HttpProtocolError::io_kind),
@@ -352,12 +352,12 @@ mod tests {
 
     #[test]
     fn endpoint_loss_explains_only_local_shutdown_and_preserves_protocol_errors() {
-        let lost = Arc::new(DriverTermination::EndpointLost(Arc::new(
-            DriverTermination::Io(io::Error::from(ErrorKind::PermissionDenied)),
+        let lost = DriverTermination::EndpointLost(Arc::new(DriverTermination::Io(
+            io::Error::from(ErrorKind::PermissionDenied),
         )));
         let local = ConnectionError::LocallyClosed;
 
-        let setup = lifecycle::setup_driver_cause(lost.clone(), Some(local.clone()));
+        let setup = lifecycle::setup_driver_cause(&lost, Some(local.clone()));
         assert!(matches!(
             setup,
             HttpProtocolError::QuicDriver {
@@ -369,7 +369,7 @@ mod tests {
                 ..
             }
         ));
-        let connecting = connect_error(local, Some(lost.clone()));
+        let connecting = connect_error(local, Some(&lost));
         assert_eq!(
             connecting
                 .http_protocol()
@@ -384,18 +384,15 @@ mod tests {
             frame_type: None,
             reason: Bytes::from_static(b"peer internal error"),
         });
-        for (reason, exit) in [
-            (peer, lost.clone()),
-            (ConnectionError::TransportError(code.into()), lost.clone()),
-            (
-                ConnectionError::TransportError(TransportErrorCode::crypto(42).into()),
-                lost,
-            ),
+        for reason in [
+            peer,
+            ConnectionError::TransportError(code.into()),
+            ConnectionError::TransportError(TransportErrorCode::crypto(42).into()),
         ] {
             let expected = from_quic_connection_error(reason.clone());
-            let setup = lifecycle::setup_driver_cause(exit.clone(), Some(reason.clone()));
+            let setup = lifecycle::setup_driver_cause(&lost, Some(reason.clone()));
             assert_eq!(setup, expected);
-            let connecting = connect_error(reason, Some(exit));
+            let connecting = connect_error(reason, Some(&lost));
             assert_eq!(connecting.http_protocol(), Some(&expected));
         }
     }
@@ -439,8 +436,8 @@ mod tests {
             let io = io::Error::from(kind);
             assert_eq!(retryable(&AioductError::from(io)), allowed);
             let exit = DriverTermination::Io(kind.into());
-            let lost = Arc::new(DriverTermination::EndpointLost(Arc::new(exit)));
-            let setup = lifecycle::connection_error(lifecycle::driver_cause(lost.clone()));
+            let lost = DriverTermination::EndpointLost(Arc::new(exit));
+            let setup = lifecycle::connection_error(lifecycle::driver_cause(&lost));
             assert_eq!(retryable(&setup), allowed, "{setup}");
             let dial = AioductError::HttpProtocol(from_driver_termination(&lost));
             assert_eq!(retryable(&dial), allowed);
@@ -685,7 +682,7 @@ mod tests {
         let exit = driver.outcome().unwrap();
         let crypto = ConnectionError::TransportError(TransportErrorCode::crypto(42).into());
         for cause in [
-            lifecycle::setup_driver_cause(exit.clone(), Some(crypto.clone())),
+            lifecycle::setup_driver_cause(&exit, Some(crypto.clone())),
             lifecycle::prefer_driver_cause(lifecycle::transport_cause(crypto), &driver),
         ] {
             let error = lifecycle::connection_error(cause);
@@ -699,7 +696,7 @@ mod tests {
                 }) if *error_code == u64::from(TransportErrorCode::crypto(42))
             ));
         }
-        let local = lifecycle::setup_driver_cause(exit, Some(ConnectionError::LocallyClosed));
+        let local = lifecycle::setup_driver_cause(&exit, Some(ConnectionError::LocallyClosed));
         assert!(super::super::permits_tcp_fallback(
             &lifecycle::connection_error(local)
         ));

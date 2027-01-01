@@ -13,7 +13,7 @@ async fn checkout_coalesced_skips_candidate_at_host_cap_without_deadlocking() {
     let remote_addr = std::net::SocketAddr::from(([10, 0, 0, 1], 443));
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(remote_addr);
     pool.checkin(key.clone(), conn);
     tokio::task::yield_now().await;
@@ -50,7 +50,7 @@ async fn checkout_coalesced_finds_by_san() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec![
+    conn.sans = Box::from(vec![
         "origin.example.com".into(),
         "cdn.example.com".into(),
         "api.example.com".into(),
@@ -78,7 +78,7 @@ async fn checkout_coalesced_rejects_h1() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h1_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
 
@@ -102,7 +102,7 @@ async fn checkout_coalesced_rejects_different_ip() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
 
@@ -127,7 +127,7 @@ async fn checkout_coalesced_rejects_different_port() {
     let remote_addr = std::net::SocketAddr::from(([10, 0, 0, 1], 443));
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(remote_addr);
     pool.checkin(key, conn);
 
@@ -155,7 +155,7 @@ async fn checkout_coalesced_rejects_forced_pool_entries() {
     key.forced_addr = Some(remote_addr);
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(remote_addr);
     pool.checkin(key, conn);
 
@@ -179,7 +179,7 @@ async fn h2_coalescing_rejects_h3_endpoint_pool_entries() {
     key.h3_endpoint = Some(("alt.example.com".to_owned(), 443));
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(remote_addr);
     pool.checkin(key, conn);
 
@@ -198,7 +198,7 @@ async fn checkout_coalesced_skips_expired() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
 
@@ -241,7 +241,7 @@ async fn coalesced_checkout_skips_past_max_lifetime() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await.with_created_at(pool.now());
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
 

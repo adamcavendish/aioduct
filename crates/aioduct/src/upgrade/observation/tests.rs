@@ -78,7 +78,7 @@ fn recorder(interest: Interest) -> (Arc<Mutex<Vec<Fact>>>, Arc<dyn BodyObserver>
 #[test]
 fn directional_state_and_bytes_are_independent_and_low_frequency() {
     let (facts, recorder) = recorder(Interest::CHANNEL_LIFECYCLE | Interest::CHANNEL_BYTES);
-    let mut channel = Channel::new(&recorder);
+    let mut channel = Channel::new(recorder);
     channel.read(0, 0); // Zero capacity is not EOF.
     channel.read(9, 3);
     channel.written(2); // A partial write only accepts two bytes.
@@ -108,7 +108,7 @@ impl std::error::Error for Marker {}
 #[test]
 fn original_io_error_is_borrowed_and_recoverable_without_direction_termination() {
     let (facts, recorder) = recorder(Interest::CHANNEL_LIFECYCLE | Interest::CHANNEL_BYTES);
-    let mut channel = Some(Box::new(Channel::new(&recorder)));
+    let mut channel = Some(Box::new(Channel::new(recorder)));
     let error = std::io::Error::other(Marker(7));
     let pointer = std::ptr::from_ref(error.get_ref().unwrap()) as *const () as usize;
     let returned = io_error::<()>(&channel, ChannelIoOperation::Read, error).unwrap_err();
@@ -158,7 +158,7 @@ fn wrapped_rustls_channel_io_error_observes_tls_and_preserves_original_allocatio
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let receiver: Arc<dyn BodyObserver> = Arc::new(TlsRecorder(seen.clone()));
-    let channel = Some(Box::new(Channel::new(&receiver)));
+    let channel = Some(Box::new(Channel::new(receiver)));
     let error = std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate),
@@ -183,7 +183,7 @@ fn wrapped_rustls_channel_io_error_observes_tls_and_preserves_original_allocatio
 #[test]
 fn lifecycle_only_is_uncollected_and_drop_is_not_resource_close() {
     let (facts, recorder) = recorder(Interest::CHANNEL_LIFECYCLE);
-    let mut channel = Channel::new(&recorder);
+    let mut channel = Channel::new(recorder);
     channel.read(3, 2);
     channel.written(1);
     channel.read(3, 0);
@@ -200,7 +200,7 @@ fn lifecycle_only_is_uncollected_and_drop_is_not_resource_close() {
 #[test]
 fn counters_saturate_without_affecting_direction_state() {
     let (facts, recorder) = recorder(Interest::CHANNEL_BYTES);
-    let mut channel = Channel::new(&recorder);
+    let mut channel = Channel::new(recorder);
     channel.bytes = Some(Box::new((u64::MAX - 1, u64::MAX - 1)));
     channel.read(4, 4);
     channel.written(4);
@@ -293,7 +293,7 @@ fn terminal_callback_panic_does_not_generate_a_second_detach() {
     }
     let calls = Arc::new(Mutex::new(0));
     let receiver: Arc<dyn BodyObserver> = Arc::new(Panicking(calls.clone()));
-    let mut channel = Channel::new(&receiver);
+    let mut channel = Channel::new(receiver);
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         channel.detach(ChannelDetachReason::IntoInner)
     }));

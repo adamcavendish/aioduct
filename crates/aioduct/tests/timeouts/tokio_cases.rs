@@ -581,7 +581,7 @@ async fn read_timeout_evicts_pooled_connection() {
     .unwrap();
 
     // Clear events — we only want request 2's phases.
-    obs.events.lock().unwrap().clear();
+    obs.clear_events();
 
     // Second request: should use pooled connection, read_timeout fires on stalled body.
     let resp2 = client
@@ -625,7 +625,7 @@ async fn read_timeout_evicts_pooled_connection() {
     .unwrap();
 
     // Clear events so we only see the third request's lifecycle.
-    obs.events.lock().unwrap().clear();
+    obs.clear_events();
 
     // Third request must succeed on a fresh connection.
     let resp3 = client

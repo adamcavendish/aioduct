@@ -198,7 +198,7 @@ mod contract {
                             let uri = uri();
                             let origin = registered(
                                 &client.inner.core,
-                                client.inner.discovery.as_deref().unwrap(),
+                                client.inner.discovery.as_ref().unwrap(),
                                 &uri,
                             );
                             let publication = {
@@ -261,7 +261,7 @@ mod contract {
                             let uri = uri();
                             let origin = registered(
                                 &client.inner.core,
-                                client.inner.discovery.as_deref().unwrap(),
+                                client.inner.discovery.as_ref().unwrap(),
                                 &uri,
                             );
                             let publication = {
@@ -335,7 +335,7 @@ mod contract {
                             let warm = client.inner.discover(&uri, DispatchDeadline::default()).now_or_never().unwrap().unwrap().unwrap();
                             assert_eq!(addresses(&warm), [address(1)]);
                             assert_eq!(
-                                origin(client.inner.discovery.as_deref().unwrap())
+                                origin(client.inner.discovery.as_ref().unwrap())
                                     .state
                                     .lock()
                                     .active,
@@ -432,7 +432,7 @@ mod contract {
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
                             drop(lookup);
                             let _active = cold.await.unwrap().unwrap();
-                            let origin = origin(client.inner.discovery.as_deref().unwrap());
+                            let origin = origin(client.inner.discovery.as_ref().unwrap());
                             while origin.state.lock().lookup.is_some() {
                                 $runtime::sleep(Duration::from_millis(1)).await;
                             }
@@ -462,7 +462,7 @@ mod contract {
                             let uri = uri();
                             let origin = registered(
                                 &client.inner.core,
-                                client.inner.discovery.as_deref().unwrap(),
+                                client.inner.discovery.as_ref().unwrap(),
                                 &uri,
                             );
                             let clock = origin.clock.clock_for_runtime::<$runtime>();
@@ -480,7 +480,7 @@ mod contract {
                             // Hold back the new driver until the old stream closes.
                             let driver = Mutex::new(None);
                             let mut first = Box::pin(client.inner.core.discover::<$runtime, _>(
-                                client.inner.discovery.as_deref(),
+                                client.inner.discovery.as_ref(),
                                 &uri,
                                 Default::default(),
                                 |d| *driver.lock() = Some(d),
@@ -521,7 +521,7 @@ mod contract {
                             let uri = uri();
                             let driver = Mutex::new(None);
                             let mut first = Box::pin(client.inner.core.discover::<$runtime, _>(
-                                client.inner.discovery.as_deref(),
+                                client.inner.discovery.as_ref(),
                                 &uri,
                                 Default::default(),
                                 |d| *driver.lock() = Some(d),
@@ -538,7 +538,7 @@ mod contract {
                             assert!(task.as_mut().now_or_never().is_none());
                             assert_eq!(addresses(&first.await.unwrap().unwrap()), [address(1)]);
                             expire(
-                                &origin(client.inner.discovery.as_deref().unwrap()),
+                                &origin(client.inner.discovery.as_ref().unwrap()),
                                 EndpointFamilies::Both,
                             );
                             // A new caller leads the refresh before the parked one resumes.
@@ -631,7 +631,7 @@ mod contract {
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
                             drop(lookup);
                             drop(cold.await.unwrap());
-                            let origin = origin(client.inner.discovery.as_deref().unwrap());
+                            let origin = origin(client.inner.discovery.as_ref().unwrap());
                             paused::<$runtime, _, _>(&origin).await;
                             expire(&origin, EndpointFamilies::Ipv4);
                             assert!(calls.is_empty());
@@ -690,7 +690,7 @@ mod contract {
                         let uri = uri();
                         let origin = registered(
                             &client.inner().inner.core,
-                            client.inner().inner.discovery.as_deref().unwrap(),
+                            client.inner().inner.discovery.as_ref().unwrap(),
                             &uri,
                         );
                         let past = origin.clock.now().minus(Duration::from_secs(10));
@@ -718,7 +718,7 @@ mod contract {
                         let client = $blocking::new($client::builder().resolver(resolver)
                             .client_side_load_balancing(config).$build().unwrap()).unwrap();
                         let uri = uri();
-                        let discovery = client.inner().inner.discovery.as_deref().unwrap();
+                        let discovery = client.inner().inner.discovery.as_ref().unwrap();
                         client.drive_for_test(async {
                             let mut cold = Box::pin(client.inner().inner.discover(&uri, DispatchDeadline::default()));
                             assert!(cold.as_mut().now_or_never().is_none());
@@ -788,7 +788,7 @@ async fn tokio_logical_timeout_drops_a_resolver_that_ignores_its_deadline() {
     ));
     assert!(lookup.answers.is_closed());
     assert!(
-        origin(client.inner.discovery.as_deref().unwrap())
+        origin(client.inner.discovery.as_ref().unwrap())
             .state
             .lock()
             .table
@@ -846,7 +846,7 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
             reason: NoEndpointsReason::ConfirmedEmpty
         })
     ));
-    let origin = origin(client.inner.discovery.as_deref().unwrap());
+    let origin = origin(client.inner.discovery.as_ref().unwrap());
     paused::<TokioRuntime, _, _>(&origin).await;
     origin.state.lock().schedule.last_start = None;
     let mut refresh = Box::pin(client.inner.discover(&uri, DispatchDeadline::default()));
@@ -899,7 +899,7 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
     let uri = uri();
     let driver = Mutex::new(None);
     let mut first = Box::pin(client.inner.core.discover::<TokioRuntime, _>(
-        client.inner.discovery.as_deref(),
+        client.inner.discovery.as_ref(),
         &uri,
         DispatchDeadline::default(),
         |task| *driver.lock() = Some(task),
@@ -1011,11 +1011,7 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
                     .client_side_load_balancing(config.clone())
                     .build_inner()
                     .expect("build discovery engine");
-            let discovery = engine
-                .inner
-                .discovery
-                .as_deref()
-                .expect("discovery enabled");
+            let discovery = engine.inner.discovery.as_ref().expect("discovery enabled");
 
             let primary_uri: Uri = "https://deterministic.test/".parse().unwrap();
             let primary = registered(&engine.inner.core, discovery, &primary_uri);
@@ -1174,7 +1170,7 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             let uri: Uri = "https://long-sleep.test/".parse().unwrap();
             let driver = Mutex::new(None);
             let mut cold = pin!(engine.inner.core.discover::<R, _>(
-                engine.inner.discovery.as_deref(),
+                engine.inner.discovery.as_ref(),
                 &uri,
                 DispatchDeadline::default(),
                 |task| *driver.lock() = Some(task),
@@ -1233,7 +1229,7 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             let uri: Uri = "https://timeout-lookup.test/".parse().unwrap();
             let driver = Mutex::new(None);
             let mut cold = pin!(engine.inner.core.discover::<R, _>(
-                engine.inner.discovery.as_deref(),
+                engine.inner.discovery.as_ref(),
                 &uri,
                 DispatchDeadline::default(),
                 |task| *driver.lock() = Some(task),
@@ -1289,7 +1285,7 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             let uri: Uri = "https://overflow-lookup.test/".parse().unwrap();
             let driver = Mutex::new(None);
             let mut cold = pin!(engine.inner.core.discover::<R, _>(
-                engine.inner.discovery.as_deref(),
+                engine.inner.discovery.as_ref(),
                 &uri,
                 DispatchDeadline::default(),
                 |task| *driver.lock() = Some(task),
@@ -1336,7 +1332,7 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             let uri: Uri = "https://zero-ttl-stale.test/".parse().unwrap();
             let driver = Mutex::new(None);
             let mut cold = pin!(engine.inner.core.discover::<R, _>(
-                engine.inner.discovery.as_deref(),
+                engine.inner.discovery.as_ref(),
                 &uri,
                 DispatchDeadline::default(),
                 |task| *driver.lock() = Some(task),
@@ -1409,7 +1405,7 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             let uri: Uri = "https://post-expiry-guard.test/".parse().unwrap();
             let driver = Mutex::new(None);
             let mut cold = pin!(engine.inner.core.discover::<R, _>(
-                engine.inner.discovery.as_deref(),
+                engine.inner.discovery.as_ref(),
                 &uri,
                 DispatchDeadline::default(),
                 |task| *driver.lock() = Some(task),

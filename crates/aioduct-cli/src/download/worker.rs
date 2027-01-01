@@ -1,5 +1,5 @@
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aioduct::TokioClient;
@@ -14,8 +14,8 @@ use super::scheduler::GlobalScheduler;
 use super::segment_man::SegmentMan;
 use super::speed_monitor::SpeedMonitor;
 use super::tui_state::{
-    DownloadEvent, EventCategory, EventSeverity, SharedEventLog, SharedWorkerStates, WorkerStatus,
-    push_typed_event,
+    DownloadEvent, EventCategory, EventSeverity, SharedEventLog, SharedWorkerStates, WorkerStates,
+    WorkerStatus, push_typed_event,
 };
 
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,9 +28,9 @@ pub struct WorkerContext {
     pub expected_total_size: u64,
     pub if_range: Option<HeaderValue>,
     pub extra: Arc<ExtraRequestConfig>,
-    pub disk_writer: Arc<DiskWriter>,
+    pub disk_writer: DiskWriter,
     pub segment_man: Arc<SegmentMan>,
-    pub speed: Arc<std::sync::Mutex<SpeedMonitor>>,
+    pub speed: Mutex<SpeedMonitor>,
     pub worker_states: SharedWorkerStates,
     pub events: SharedEventLog,
     pub cancel: CancellationToken,
@@ -248,11 +248,7 @@ async fn worker_loop(
     Ok(())
 }
 
-fn update_worker_status(
-    worker_states: &SharedWorkerStates,
-    worker_id: usize,
-    status: WorkerStatus,
-) {
+fn update_worker_status(worker_states: &WorkerStates, worker_id: usize, status: WorkerStatus) {
     let mut states = worker_states.lock().unwrap();
     if let Some(ws) = states.get_mut(worker_id) {
         ws.status = status;
@@ -271,7 +267,7 @@ struct PieceDownloadRequest<'a> {
     if_range: Option<&'a HeaderValue>,
     extra: &'a ExtraRequestConfig,
     cancel: &'a CancellationToken,
-    progress_counter: &'a Arc<std::sync::atomic::AtomicU64>,
+    progress_counter: &'a AtomicU64,
 }
 
 async fn download_piece(req: PieceDownloadRequest<'_>) -> Result<Vec<u8>, super::DownloadError> {

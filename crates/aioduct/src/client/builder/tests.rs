@@ -975,17 +975,13 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                 .expect("configured engine build");
 
             assert_eq!(
-                engine.inner.core.base_url.as_deref().map(url::Url::as_str),
+                engine.inner.core.base_url.as_ref().map(url::Url::as_str),
                 Some("https://api.example.test/v1/")
             );
             assert_eq!(engine.inner.core.address_family, AddressFamily::Ipv4Only);
-            assert!(
-                matches!(
-                    engine.inner.core.redirect_policy,
-                    RedirectPolicy::Limited(3)
-                ),
-                "unexpected redirect_policy: {:?}",
-                engine.inner.core.redirect_policy
+            assert_eq!(
+                format!("{:?}", engine.inner.core.redirect_policy),
+                "RedirectPolicy::Limited(3)"
             );
             assert_eq!(engine.inner.core.timeout, Some(Duration::from_secs(15)));
             assert_eq!(
@@ -1029,7 +1025,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                 engine
                     .inner
                     .core
-                    .default_headers_with_accept_encoding
+                    .default_headers_for(false)
                     .get(CONTENT_LENGTH),
                 Some(&HeaderValue::from_static("12"))
             );
@@ -1037,7 +1033,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                 engine
                     .inner
                     .core
-                    .default_headers_with_accept_encoding
+                    .default_headers_for(false)
                     .get(ACCEPT_ENCODING)
                     .is_none()
             );
@@ -2240,6 +2236,46 @@ fn https_service_binding_defaults_enabled_and_preserves_toggle_across_observer_a
     assert!(!disabled_local.clone().inner.core.https_service_binding);
 }
 
+#[test]
+fn http_engine_clones_and_builds_requests_without_cloning_connector() {
+    fn assert_no_connector_clone_bound<R, C, O, M>(engine: &HttpEngine<R, C, O, M>)
+    where
+        O: crate::observer::Observer,
+        O::Context: Clone,
+        M: crate::mode::ExecutionMode,
+    {
+        let cloned = engine.clone();
+        assert!(Arc::ptr_eq(&engine.inner, &cloned.inner));
+        assert!(Arc::ptr_eq(&engine.observer, &cloned.observer));
+        assert!(
+            engine
+                .get("http://example.test/")
+                .unwrap()
+                .try_clone()
+                .is_some()
+        );
+        let _ = engine.chunk_download("http://example.test/");
+    }
+
+    let send_engine =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .build()
+        .unwrap();
+    assert_no_connector_clone_bound(&send_engine);
+
+    let local_engine =
+        HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+            LocalNoopConnector {
+                tag: Rc::new(Cell::new(0)),
+            },
+        )
+        .build()
+        .unwrap();
+    assert_no_connector_clone_bound(&local_engine);
+}
+
 #[cfg(feature = "rustls")]
 #[test]
 fn build_tls_rejects_combining_custom_tls_with_builder_modifiers() {
@@ -2383,12 +2419,11 @@ fn linux_h3_interface_propagates_and_rejects_invalid_or_factory_configs() {
             );
         }
 
-        let factory = Arc::new(FailingH3SocketFactory::new());
         let err = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
             NoopSendConnector,
         )
         .interface("lo")
-        .h3_udp_socket_factory(factory)
+        .h3_udp_socket_factory(FailingH3SocketFactory::new())
         .pool_max_connections_per_key(1)
         .http3(true)
         .build()

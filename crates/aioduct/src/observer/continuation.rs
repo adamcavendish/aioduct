@@ -25,31 +25,21 @@ pub(crate) struct RequestObservationHandle {
     owner: Option<ObservationHandle>,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct RequestAttemptCounter {
-    total: Arc<AtomicU64>,
-    interest: Interest,
-}
+#[derive(Clone)]
+pub(crate) struct RequestAttemptCounter(Arc<ObservationInner>);
 
 impl RequestAttemptCounter {
-    fn new(interest: Interest) -> Self {
-        Self {
-            total: Arc::new(AtomicU64::new(0)),
-            interest,
-        }
-    }
-
     pub(crate) fn interest(&self) -> Interest {
-        self.interest
+        self.0.interest
     }
 
     pub(crate) fn started(&self) -> u64 {
-        let mut current = self.total.load(Ordering::Relaxed);
+        let mut current = self.0.attempt_count.load(Ordering::Relaxed);
         loop {
             if current == u64::MAX {
                 return current;
             }
-            match self.total.compare_exchange_weak(
+            match self.0.attempt_count.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::Relaxed,
@@ -61,12 +51,17 @@ impl RequestAttemptCounter {
         }
     }
 
-    fn value(&self) -> u64 {
-        self.total.load(Ordering::Relaxed)
-    }
-
     pub(crate) fn current(&self) -> u64 {
-        self.value()
+        self.0.attempt_count.load(Ordering::Relaxed)
+    }
+}
+
+pub(super) struct OriginalDataTarget(Arc<ObservationInner>);
+
+impl OriginalDataTarget {
+    #[inline]
+    pub(super) fn record(&self, total: u64) {
+        self.0.original_data_bytes.store(total, Ordering::Relaxed);
     }
 }
 
@@ -75,8 +70,9 @@ struct ObservationInner {
     interest: Interest,
     precision: TimingPrecision,
     response: Mutex<Option<ResponseInfo>>,
-    attempt_count: Option<RequestAttemptCounter>,
-    original_data: Mutex<Option<Arc<AtomicU64>>>,
+    attempt_count: AtomicU64,
+    original_data_counted: AtomicBool,
+    original_data_bytes: AtomicU64,
     finished: AtomicBool,
     failed_attempt: AtomicU64,
 }
@@ -485,10 +481,7 @@ impl AttemptObserver {
     }
 
     pub(crate) fn current_attempt(&self) -> u64 {
-        self.0
-            .attempt_count
-            .as_ref()
-            .map_or(0, RequestAttemptCounter::current)
+        self.0.attempt_count.load(Ordering::Relaxed)
     }
 
     pub(crate) fn observe_headers(&self, response: ResponseInfo) {
@@ -603,18 +596,13 @@ impl ObservationInner {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let original_data_bytes = self
-            .original_data
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .map(|bytes| bytes.load(Ordering::Relaxed));
+            .original_data_counted
+            .load(Ordering::Acquire)
+            .then(|| self.original_data_bytes.load(Ordering::Relaxed));
         self.observation.on_request_finish(&RequestFinish {
             reason,
             response,
-            attempt_count: self
-                .attempt_count
-                .as_ref()
-                .map_or(0, RequestAttemptCounter::value),
+            attempt_count: self.attempt_count.load(Ordering::Relaxed),
             original_data_bytes,
             at: self.now(),
         });
@@ -740,17 +728,9 @@ impl RequestObservationHandle {
             interest,
             precision,
             response: Mutex::new(None),
-            attempt_count: interest
-                .intersects(
-                    Interest::REQUEST_FINISH
-                        | Interest::ATTEMPT
-                        | Interest::CONNECTION_ACQUISITION
-                        | Interest::REQUEST_BODY
-                        | Interest::RESPONSE_CHANNEL_HANDOFF
-                        | Interest::CHANNEL_LIFECYCLE,
-                )
-                .then(|| RequestAttemptCounter::new(interest)),
-            original_data: Mutex::new(None),
+            attempt_count: AtomicU64::new(0),
+            original_data_counted: AtomicBool::new(false),
+            original_data_bytes: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             failed_attempt: AtomicU64::new(0),
         });
@@ -774,7 +754,17 @@ impl RequestObservationHandle {
     }
 
     pub(crate) fn attempt_counter(&self) -> Option<RequestAttemptCounter> {
-        self.inner.attempt_count.clone()
+        self.inner
+            .interest
+            .intersects(
+                Interest::REQUEST_FINISH
+                    | Interest::ATTEMPT
+                    | Interest::CONNECTION_ACQUISITION
+                    | Interest::REQUEST_BODY
+                    | Interest::RESPONSE_CHANNEL_HANDOFF
+                    | Interest::CHANNEL_LIFECYCLE,
+            )
+            .then(|| RequestAttemptCounter(Arc::clone(&self.inner)))
     }
 
     pub(crate) fn attempt_observer(&self) -> Option<AttemptObserver> {
@@ -801,16 +791,15 @@ impl RequestObservationHandle {
         if !self.inner.interest.contains(Interest::RESPONSE_BODY_BYTES) {
             return response;
         }
-        let snapshot = Arc::new(AtomicU64::new(0));
-        *self
-            .inner
-            .original_data
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(snapshot.clone());
+        self.inner.original_data_bytes.store(0, Ordering::Relaxed);
+        self.inner
+            .original_data_counted
+            .store(true, Ordering::Release);
+        let target = OriginalDataTarget(Arc::clone(&self.inner));
         response.map_body(|body| {
             let (body, owner) = body.into_parts();
             ResponseBody::<M>::with_owner(
-                M::box_original_data(original_data::OriginalDataBody::new(body, snapshot)),
+                M::box_original_data(original_data::OriginalDataBody::new(body, target)),
                 owner,
             )
         })

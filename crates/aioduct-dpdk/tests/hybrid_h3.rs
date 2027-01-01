@@ -112,7 +112,7 @@ async fn run_hybrid_dual_path_test(exclusive_mode: bool) {
         "dpdk-sim-client".to_owned(),
         client_dev,
         NetConfig::new(Ipv4Addr::new(10, 77, 0, 1), 24, Ipv4Addr::new(10, 77, 0, 1)),
-        Arc::new(NoopFlowHook),
+        Box::new(NoopFlowHook),
         PollMode::Adaptive {
             idle_spins: 32,
             idle_sleep: Duration::from_micros(100),
@@ -124,7 +124,7 @@ async fn run_hybrid_dual_path_test(exclusive_mode: bool) {
         "dpdk-sim-server".to_owned(),
         server_dev,
         NetConfig::new(Ipv4Addr::new(10, 77, 0, 2), 24, Ipv4Addr::new(10, 77, 0, 1)),
-        Arc::new(NoopFlowHook),
+        Box::new(NoopFlowHook),
         PollMode::Adaptive {
             idle_spins: 32,
             idle_sleep: Duration::from_micros(100),
