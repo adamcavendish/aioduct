@@ -10,6 +10,7 @@
 
 use std::net::SocketAddr;
 
+use super::{ConnReuse, QUIC_TRANSPORT_NO_ERROR, RetryDisposition, is_retryable_reused_io_kind};
 use crate::dns::config::DEFAULT_DNS_PORT;
 use crate::dns::wire::{
     HEADER_LEN, MAX_DNS_MESSAGE_LEN, RecordType, TCP_LENGTH_PREFIX_LEN, WireMode, decode_header,
@@ -29,8 +30,50 @@ pub(crate) const DOQ_ALPN: &[u8] = b"doq";
 
 /// RFC 9250 §4.3: Reserved alternative error code for testing unknown error
 /// code handling.
-#[cfg(all(test, feature = "doq"))]
-pub(crate) const DOQ_ERROR_RESERVED: u64 = 0xd098_ea5e;
+#[cfg(test)]
+const DOQ_ERROR_RESERVED: u64 = 0xd098_ea5e;
+
+/// Classify whether a DoQ connection failure on an in-flight stream permits
+/// one transparent retry on a fresh QUIC connection.
+pub(crate) fn classify_doq_connection_retry(
+    error: &DnsError,
+    reuse: ConnReuse,
+) -> RetryDisposition {
+    if reuse != ConnReuse::Reused {
+        return RetryDisposition::Terminal;
+    }
+    match error {
+        DnsError::UnexpectedEof => RetryDisposition::Retryable,
+        DnsError::Io { kind, .. } if is_retryable_reused_io_kind(*kind) => {
+            RetryDisposition::Retryable
+        }
+        DnsError::Quic { kind, .. } => match kind {
+            DnsQuicKind::TimedOut
+            | DnsQuicKind::StatelessReset
+            | DnsQuicKind::Closed
+            | DnsQuicKind::Transport {
+                code: QUIC_TRANSPORT_NO_ERROR,
+            } => RetryDisposition::Retryable,
+            // RFC 9250 §4.4: a graceful server idle close (`DOQ_NO_ERROR`, or
+            // QUIC transport `NO_ERROR` `0x0` above) racing a query sent on a
+            // reused connection is safe to retry once on a fresh connection.
+            // All other application error codes — including `DOQ_EXCESSIVE_LOAD`,
+            // `DOQ_PROTOCOL_ERROR`, and unknown/unexpected codes treated as
+            // `DOQ_UNSPECIFIED_ERROR` per RFC 9250 §4.3.4 — plus single-stream
+            // `RESET_STREAM` (RFC 9250 §4.3.2) stay terminal.
+            DnsQuicKind::ApplicationClose {
+                code: DnsQuicKind::DOQ_NO_ERROR,
+            } => RetryDisposition::Retryable,
+            DnsQuicKind::Protocol
+            | DnsQuicKind::VersionMismatch
+            | DnsQuicKind::StreamReset { .. }
+            | DnsQuicKind::StreamStopped { .. }
+            | DnsQuicKind::ApplicationClose { .. }
+            | DnsQuicKind::Transport { .. } => RetryDisposition::Terminal,
+        },
+        _ => RetryDisposition::Terminal,
+    }
+}
 
 /// Reject plaintext DNS port 53 for DNS-over-QUIC per RFC 9250 §4.1.1.
 pub(crate) fn validate_doq_port(server_addr: SocketAddr) -> Result<(), DnsError> {
@@ -991,5 +1034,81 @@ mod tests {
             encode_doq_query_frame(&ka_wire).unwrap_err().quic_kind(),
             Some(DnsQuicKind::Protocol)
         );
+    }
+
+    #[test]
+    fn classify_doq_connection_retry_respects_rfc9250_abandonment_and_idle_close() {
+        let idle_close = DnsError::Quic {
+            kind: DnsQuicKind::ApplicationClose {
+                code: DnsQuicKind::DOQ_NO_ERROR,
+            },
+            message: "idle close".to_owned(),
+        };
+        assert_eq!(
+            classify_doq_connection_retry(&idle_close, ConnReuse::Reused),
+            RetryDisposition::Retryable
+        );
+        assert_eq!(
+            classify_doq_connection_retry(&idle_close, ConnReuse::Fresh),
+            RetryDisposition::Terminal
+        );
+
+        let transport_no_error = DnsError::Quic {
+            kind: DnsQuicKind::Transport { code: 0 },
+            message: "QUIC transport NO_ERROR".to_owned(),
+        };
+        assert_eq!(
+            classify_doq_connection_retry(&transport_no_error, ConnReuse::Reused),
+            RetryDisposition::Retryable
+        );
+        assert_eq!(
+            classify_doq_connection_retry(&transport_no_error, ConnReuse::Fresh),
+            RetryDisposition::Terminal
+        );
+
+        let stateless_reset = DnsError::Quic {
+            kind: DnsQuicKind::StatelessReset,
+            message: "stateless reset".to_owned(),
+        };
+        assert_eq!(
+            classify_doq_connection_retry(&stateless_reset, ConnReuse::Reused),
+            RetryDisposition::Retryable
+        );
+
+        // RFC 9250 §4.3.2: single-stream RESET_STREAM must abandon the
+        // transaction instead of evicting the pooled connection for a retry.
+        for code in [
+            DnsQuicKind::DOQ_INTERNAL_ERROR,
+            DnsQuicKind::DOQ_PROTOCOL_ERROR,
+            DnsQuicKind::DOQ_UNSPECIFIED_ERROR,
+            DOQ_ERROR_RESERVED,
+        ] {
+            let reset = DnsError::Quic {
+                kind: DnsQuicKind::StreamReset { code },
+                message: "reset".to_owned(),
+            };
+            assert_eq!(
+                classify_doq_connection_retry(&reset, ConnReuse::Reused),
+                RetryDisposition::Terminal,
+                "StreamReset code 0x{code:x} must not trigger pooled reconnect retry"
+            );
+        }
+
+        // Excessive load / protocol error / internal error connection closes stay terminal
+        // so ExchangeMachine fails over cleanly instead of hammering the same peer.
+        for code in [
+            DnsQuicKind::DOQ_EXCESSIVE_LOAD,
+            DnsQuicKind::DOQ_PROTOCOL_ERROR,
+            DnsQuicKind::DOQ_INTERNAL_ERROR,
+        ] {
+            let app_close = DnsError::Quic {
+                kind: DnsQuicKind::ApplicationClose { code },
+                message: "app close".to_owned(),
+            };
+            assert_eq!(
+                classify_doq_connection_retry(&app_close, ConnReuse::Reused),
+                RetryDisposition::Terminal
+            );
+        }
     }
 }

@@ -204,7 +204,7 @@ pub mod dnssec_lookup {
 }
 
 pub mod doh_response {
-    pub use crate::dns::doh_response::fuzz_harness::{
+    pub use crate::dns::proto::doh::fuzz_harness::{
         DOH_MEDIA_TYPE, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk, finalize_doh_reply,
         is_dns_message_content_type, parse_http_age_secs, validate_doh_content_encoding,
         validate_doh_content_length, validate_doh_response_head,
@@ -212,11 +212,11 @@ pub mod doh_response {
 }
 
 pub mod doh3_proto {
-    pub use crate::dns::doh3_proto::fuzz_harness::check_doh3_proto;
+    pub use crate::dns::proto::doh3::fuzz_harness::check_doh3_proto;
 }
 
 pub mod doq_proto {
-    pub use crate::dns::doq_proto::fuzz_harness::check_doq_proto;
+    pub use crate::dns::proto::doq::fuzz_harness::check_doq_proto;
 }
 
 #[cfg(not(target_arch = "wasm32"))]

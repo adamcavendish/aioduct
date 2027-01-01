@@ -50,7 +50,7 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   rule strings and structure-aware domain, wildcard, and IPv4/IPv6 CIDR
   generators verifying strict port/CIDR validation, bracketed IPv6 CIDRs,
   label-boundary and IP-suffix isolation, and ASCII case-insensitivity.
-- `parse_dns_wire`: fuzzes internal `aioduct::dns::wire`, `aioduct::dns::doq_proto`, and `aioduct::dns::doh3_proto` (RFC 1035/1982/2181/2308/3596/3597/4034/4035/4343/5011/5155/5452/6672/6762/6840/6891/7766/7828/7830/8467/8484/9114/9204/9250/9460/9461/9848)
+- `parse_dns_wire`: fuzzes internal `aioduct::dns::wire`, `aioduct::dns::proto::doq`, and `aioduct::dns::proto::doh3` (RFC 1035/1982/2181/2308/3596/3597/4034/4035/4343/5011/5155/5452/6672/6762/6840/6891/7766/7828/7830/8467/8484/9114/9204/9250/9460/9461/9848)
   with raw wire packets (strict and resilient decode modes), raw `SVCB`/`HTTPS`
   RDATA (`check_svcb_rdata`), raw DNSSEC RDATA (`check_dnssec_rdata`: `DNSKEY`,
   `DS`, `RRSIG`, unicast `NSEC`, `NSEC3`, `NSEC3PARAM`), TCP 2-byte framed
@@ -210,7 +210,7 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   hostname/IPv4/IPv6/URL generators verifying canonicalization idempotence,
   `https://`-only enforcement, userinfo/fragment/port-0/CTL rejection, and
   HTTP/1.1 vs. HTTP/2 URI derivation.
-- `parse_doh_response`: fuzzes internal `aioduct::dns::doh_response`
+- `parse_doh_response`: fuzzes internal `aioduct::dns::proto::doh`
   (RFC 8484 / RFC 9110 §8.3.1 / RFC 9111 §5.1) with raw headers/chunks and
   structure-aware generators verifying strict `200 OK`, `application/dns-message`
   media-type and parameter parsing, HTTP OWS-only `Content-Encoding` /

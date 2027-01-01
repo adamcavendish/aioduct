@@ -3989,7 +3989,7 @@ mod tests {
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn test_quic_client_tls_and_alpn(
         dns_tls: &DnsTlsConfig,
-    ) -> (Arc<rustls::ClientConfig>, &'static [u8], &'static str) {
+    ) -> (&rustls::ClientConfig, &'static [u8], &'static str) {
         #[cfg(feature = "doq")]
         {
             (dns_tls.doq_client_config(), b"doq", "virtual.doq.test")

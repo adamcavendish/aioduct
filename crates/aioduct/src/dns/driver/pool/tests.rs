@@ -3027,114 +3027,14 @@ fn async_io_tcp_multi_idle_stale_retry_and_txid_mismatch_eviction() {
 #[cfg(feature = "doh")]
 #[test]
 fn reused_doh_error_policy_restricts_stream_reset_and_io_kinds() {
-    use super::doh::{
-        DohRequestPhase, H2ConnState, classify_h2_error, handshake_pooled_h2,
-        is_retryable_doh_error, send_doh_h2_request,
-    };
+    use super::doh::{handshake_pooled_h2, send_doh_h2_request};
     use crate::dns::config::parse_doh_endpoint_url;
-    use crate::dns::{DnsError, DnsHttpKind, DnsTlsKind};
+    use crate::dns::proto::doh::{DohRequestPhase, H2ConnState, classify_h2_error};
 
-    // 1. Direct `is_retryable_doh_error` policy:
-    //    - Remote GOAWAY and REFUSED_STREAM retry on both Fresh and Reused (RFC 9113 §§6.8, 8.7).
-    for reuse in [ConnReuse::Fresh, ConnReuse::Reused] {
-        assert!(is_retryable_doh_error(
-            &DnsError::Http {
-                kind: DnsHttpKind::StreamReset {
-                    reason: Some(u64::from(u32::from(h2::Reason::REFUSED_STREAM))),
-                },
-                message: "refused".to_owned(),
-            },
-            reuse,
-        ));
-        assert!(is_retryable_doh_error(
-            &DnsError::Http {
-                kind: DnsHttpKind::GoAway { reason: Some(0) },
-                message: "goaway".to_owned(),
-            },
-            reuse,
-        ));
-    }
-    // Non-REFUSED_STREAM resets and Protocol errors never retry.
-    for reuse in [ConnReuse::Fresh, ConnReuse::Reused] {
-        assert!(!is_retryable_doh_error(
-            &DnsError::Http {
-                kind: DnsHttpKind::StreamReset {
-                    reason: Some(u64::from(u32::from(h2::Reason::INTERNAL_ERROR))),
-                },
-                message: "internal".to_owned(),
-            },
-            reuse,
-        ));
-        assert!(!is_retryable_doh_error(
-            &DnsError::Http {
-                kind: DnsHttpKind::StreamReset { reason: None },
-                message: "unknown".to_owned(),
-            },
-            reuse,
-        ));
-        assert!(!is_retryable_doh_error(
-            &DnsError::Http {
-                kind: DnsHttpKind::Protocol,
-                message: "protocol violation".to_owned(),
-            },
-            reuse,
-        ));
-    }
-    // Stale-connection EOF / disruption I/O / Canceled / Transport retry only on Reused.
-    assert!(is_retryable_doh_error(
-        &DnsError::UnexpectedEof,
-        ConnReuse::Reused
-    ));
-    assert!(!is_retryable_doh_error(
-        &DnsError::UnexpectedEof,
-        ConnReuse::Fresh
-    ));
-    assert!(is_retryable_doh_error(
-        &DnsError::Io {
-            kind: io::ErrorKind::ConnectionReset,
-            os_code: None,
-            message: "reset".to_owned(),
-        },
-        ConnReuse::Reused,
-    ));
-    assert!(!is_retryable_doh_error(
-        &DnsError::Io {
-            kind: io::ErrorKind::ConnectionReset,
-            os_code: None,
-            message: "reset".to_owned(),
-        },
-        ConnReuse::Fresh,
-    ));
-    for non_retryable_kind in [
-        io::ErrorKind::InvalidData,
-        io::ErrorKind::PermissionDenied,
-        io::ErrorKind::InvalidInput,
-        io::ErrorKind::TimedOut,
-    ] {
-        assert!(
-            !is_retryable_doh_error(
-                &DnsError::Io {
-                    kind: non_retryable_kind,
-                    os_code: None,
-                    message: "non-retryable".to_owned(),
-                },
-                ConnReuse::Reused,
-            ),
-            "reused DoH must not retry {non_retryable_kind:?}"
-        );
-    }
-    assert!(!is_retryable_doh_error(
-        &DnsError::Tls {
-            kind: DnsTlsKind::PeerAlert(40),
-            message: "alert".to_owned(),
-        },
-        ConnReuse::Reused,
-    ));
-
-    // 2. Live H2 error classification through `send_doh_h2_request` and `classify_h2_error`:
-    //    a) Post-header body error with zero body bytes received must be Terminal (not Retryable).
-    //    b) Socket ConnectionReset under H2ConnState::Open must Evict and Retry (Reused) before headers.
-    //    c) Socket InvalidData / TimedOut under H2ConnState::Open must Evict and NOT Retry (Terminal).
+    // Live H2 error classification through `send_doh_h2_request` and `classify_h2_error`:
+    //   a) Post-header body error with zero body bytes received must be Terminal (not Retryable).
+    //   b) Socket ConnectionReset under H2ConnState::Open must Evict and Retry (Reused) before headers.
+    //   c) Socket InvalidData / TimedOut under H2ConnState::Open must Evict and NOT Retry (Terminal).
     FakeRuntime::enter(|rt| {
         let endpoint = parse_doh_endpoint_url("https://dns.test/dns-query").unwrap();
 
@@ -3378,11 +3278,11 @@ fn reused_inline_h2_probes_idle_goaway_before_opening_stream() {
 #[test]
 fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flight_cap() {
     use super::doh::{
-        DohRequestPhase, DohServerKey, H2ConnState, classify_h2_error,
-        execute_doh_inline_h2_reusable, handshake_inline_h2, handshake_pooled_h2,
+        DohServerKey, execute_doh_inline_h2_reusable, handshake_inline_h2, handshake_pooled_h2,
         send_doh_h2_request,
     };
     use crate::dns::config::parse_doh_endpoint_url;
+    use crate::dns::proto::doh::{DohRequestPhase, H2ConnState, classify_h2_error};
     use crate::error::{AioductError, HttpProtocolError};
 
     FakeRuntime::enter(|rt| {
@@ -4019,13 +3919,13 @@ mod doq_pool_tests {
     use super::MemoryDuplex;
     use crate::core::time::Timeline;
     use crate::dns::config::{NameServer, NameServerProtocol, ValidatedTlsServerName};
-    use crate::dns::doq_proto::encode_doq_query_frame;
     use crate::dns::driver::doq::exchange_doq_framed;
     use crate::dns::driver::quic::EstablishedDnsQuic;
     use crate::dns::driver::quic::virtual_quic_test::{
         VirtualDoqAction, VirtualServerStats, VirtualUdpFabric, VirtualUdpTransport,
         build_virtual_quic_tls, install_virtual_fabric, run_virtual_doq_server,
     };
+    use crate::dns::proto::doq::encode_doq_query_frame;
     use crate::dns::{DnsError, DnsQuicKind};
     use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
     use crate::runtime::time::MAX_SLEEP_SEGMENT;

@@ -34,11 +34,11 @@ use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(test)]
 use crate::dns::config::parse_doh_endpoint_url;
 #[cfg(test)]
-use crate::dns::doh_response::{
+use crate::dns::proto::doh::{
     DOH_MEDIA_TYPE, append_bounded_dns_chunk, finalize_doh_reply, is_dns_message_content_type,
     parse_http_age_secs, validate_doh_response_head,
 };
-pub(super) use crate::dns::doh_response::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
+pub(super) use crate::dns::proto::doh::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
 use crate::dns::{DnsError, DnsWireKind};
 
 /// Execute one RFC 8484 DNS-over-HTTPS exchange over transport `T` using a

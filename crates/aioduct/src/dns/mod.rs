@@ -22,25 +22,6 @@ pub(crate) mod config;
 ))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod dnssec;
-#[cfg(any(
-    feature = "doh3",
-    feature = "__fuzz",
-    all(test, not(target_arch = "wasm32"))
-))]
-pub(crate) mod doh3_proto;
-#[cfg(any(
-    feature = "doh",
-    feature = "doh3",
-    feature = "__fuzz",
-    all(test, not(target_arch = "wasm32"))
-))]
-pub(crate) mod doh_response;
-#[cfg(any(
-    feature = "doq",
-    feature = "__fuzz",
-    all(test, not(target_arch = "wasm32"))
-))]
-pub(crate) mod doq_proto;
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub(crate) mod driver;
 pub(crate) mod error;

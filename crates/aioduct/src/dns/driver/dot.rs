@@ -10,22 +10,9 @@ use std::net::SocketAddr;
 
 use super::tls::{DnsTlsConfig, connect_dns_tls, verify_dot_alpn};
 use super::transport::{DnsTransport, FramedDnsQuery, framed_dns_exchange};
-use crate::dns::config::{DEFAULT_DNS_PORT, ValidatedTlsServerName};
-use crate::dns::{DnsEncryptedProtocol, DnsError};
-
-/// Reject cleartext DNS port 53 for DNS-over-TLS per RFC 7858 §3.1.
-pub(super) fn validate_dot_port(server_addr: SocketAddr) -> Result<(), DnsError> {
-    //= references/rfc/rfc7858.txt#section-3.1
-    //# Such another port MUST NOT be
-    //# port 53 but MAY be from the "first-come, first-served" port range.
-    if server_addr.port() == DEFAULT_DNS_PORT {
-        return Err(DnsError::ForbiddenPlaintextPort {
-            protocol: DnsEncryptedProtocol::DoT,
-            port: DEFAULT_DNS_PORT,
-        });
-    }
-    Ok(())
-}
+use crate::dns::DnsError;
+use crate::dns::config::ValidatedTlsServerName;
+use crate::dns::proto::framed::validate_dot_port;
 
 /// Execute one RFC 7858 DNS-over-TLS exchange over transport `T` using a
 /// pre-validated [`ValidatedTlsServerName`].
@@ -66,6 +53,7 @@ pub(super) async fn exchange_dot<T: DnsTransport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns::DnsEncryptedProtocol;
     use crate::dns::config::parse_tls_server_name;
     use crate::dns::driver::transport::TestAsyncIoTransport;
 

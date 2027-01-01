@@ -35,10 +35,9 @@ use parking_lot::Mutex;
 use quinn_proto::{Dir, StreamEvent, StreamId};
 
 use super::sync::{ReplySender, ShutdownSignal, ShutdownSubscription, next_pool_id, reply_channel};
-use super::{ConnReuse, RetryDisposition, is_retryable_reused_io_kind};
+use super::{ConnReuse, RetryDisposition};
 use crate::core::time::{MonoTime, Timeline};
 use crate::dns::config::ValidatedTlsServerName;
-use crate::dns::doq_proto::{DOQ_ALPN, DoqStreamDecoder, validate_doq_port};
 use crate::dns::driver::doq::{
     REASON_UNEXPECTED_SERVER_STREAM, REASON_UNEXPECTED_STOP_SENDING, RecvProgress, doq_code_varint,
     doq_transport_config, drive_doq_stream_recv, forbidden_server_stream_error, stream_reset_error,
@@ -53,6 +52,9 @@ use crate::dns::driver::quic::{
 };
 use crate::dns::driver::tls::DnsTlsConfig;
 use crate::dns::driver::transport::DnsTransport;
+use crate::dns::proto::doq::{
+    DOQ_ALPN, DoqStreamDecoder, classify_doq_connection_retry, validate_doq_port,
+};
 use crate::dns::{DnsError, DnsQuicKind};
 
 /// Maximum consecutive unsolicited `RESET_STREAM` frames accepted on a pooled
@@ -103,51 +105,6 @@ pub(super) enum DoqSendOutcome {
         error: DnsError,
         retry: RetryDisposition,
     },
-}
-
-/// RFC 9000 §20.1 QUIC transport `NO_ERROR` close code (`0x00`).
-const QUIC_TRANSPORT_NO_ERROR: u64 = 0x0;
-
-/// Classify whether a DoQ connection failure on an in-flight stream permits
-/// one transparent retry on a fresh QUIC connection.
-pub(super) fn is_retryable_doq_connection_error(
-    error: &DnsError,
-    reuse: ConnReuse,
-) -> RetryDisposition {
-    if reuse != ConnReuse::Reused {
-        return RetryDisposition::Terminal;
-    }
-    match error {
-        DnsError::UnexpectedEof => RetryDisposition::Retryable,
-        DnsError::Io { kind, .. } if is_retryable_reused_io_kind(*kind) => {
-            RetryDisposition::Retryable
-        }
-        DnsError::Quic { kind, .. } => match kind {
-            DnsQuicKind::TimedOut
-            | DnsQuicKind::StatelessReset
-            | DnsQuicKind::Closed
-            | DnsQuicKind::Transport {
-                code: QUIC_TRANSPORT_NO_ERROR,
-            } => RetryDisposition::Retryable,
-            // RFC 9250 §4.4: a graceful server idle close (`DOQ_NO_ERROR`, or
-            // QUIC transport `NO_ERROR` `0x0` above) racing a query sent on a
-            // reused connection is safe to retry once on a fresh connection.
-            // All other application error codes — including `DOQ_EXCESSIVE_LOAD`,
-            // `DOQ_PROTOCOL_ERROR`, and unknown/unexpected codes treated as
-            // `DOQ_UNSPECIFIED_ERROR` per RFC 9250 §4.3.4 — plus single-stream
-            // `RESET_STREAM` (RFC 9250 §4.3.2) stay terminal.
-            DnsQuicKind::ApplicationClose {
-                code: DnsQuicKind::DOQ_NO_ERROR,
-            } => RetryDisposition::Retryable,
-            DnsQuicKind::Protocol
-            | DnsQuicKind::VersionMismatch
-            | DnsQuicKind::StreamReset { .. }
-            | DnsQuicKind::StreamStopped { .. }
-            | DnsQuicKind::ApplicationClose { .. }
-            | DnsQuicKind::Transport { .. } => RetryDisposition::Terminal,
-        },
-        _ => RetryDisposition::Terminal,
-    }
 }
 
 struct PendingDoqQuery {
@@ -568,7 +525,7 @@ impl<T: DnsTransport> PooledDoqHandler<T> {
 
     fn fail_stream_eof(reply: ReplySender<DoqSendOutcome>, reuse: ConnReuse) {
         let error = DnsError::UnexpectedEof;
-        let retry = is_retryable_doq_connection_error(&error, reuse);
+        let retry = classify_doq_connection_retry(&error, reuse);
         reply.send(DoqSendOutcome::Failed { error, retry });
     }
 
@@ -597,7 +554,7 @@ impl<T: DnsTransport> PooledDoqHandler<T> {
         //# If a connection fails, all the
         //# in-progress transactions on that connection MUST be abandoned.
         for (_, stream) in self.active.drain() {
-            let retry = is_retryable_doq_connection_error(error, stream.reuse);
+            let retry = classify_doq_connection_retry(error, stream.reuse);
             stream.reply.send(DoqSendOutcome::Failed {
                 error: error.clone(),
                 retry,
@@ -813,7 +770,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
                                     .send_stream(id)
                                     .reset(doq_code_varint(DnsQuicKind::DOQ_REQUEST_CANCELLED));
                             }
-                            let retry = is_retryable_doq_connection_error(&error, removed.reuse);
+                            let retry = classify_doq_connection_retry(&error, removed.reuse);
                             removed.reply.send(DoqSendOutcome::Failed { error, retry });
                         }
                         self.consecutive_stream_resets =
@@ -1031,83 +988,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dns::doq_proto::DOQ_ERROR_RESERVED;
-
-    #[test]
-    fn retryable_doq_connection_error_respects_rfc9250_abandonment_and_idle_close() {
-        let idle_close = DnsError::Quic {
-            kind: DnsQuicKind::ApplicationClose {
-                code: DnsQuicKind::DOQ_NO_ERROR,
-            },
-            message: "idle close".to_owned(),
-        };
-        assert_eq!(
-            is_retryable_doq_connection_error(&idle_close, ConnReuse::Reused),
-            RetryDisposition::Retryable
-        );
-        assert_eq!(
-            is_retryable_doq_connection_error(&idle_close, ConnReuse::Fresh),
-            RetryDisposition::Terminal
-        );
-
-        let transport_no_error = DnsError::Quic {
-            kind: DnsQuicKind::Transport { code: 0 },
-            message: "QUIC transport NO_ERROR".to_owned(),
-        };
-        assert_eq!(
-            is_retryable_doq_connection_error(&transport_no_error, ConnReuse::Reused),
-            RetryDisposition::Retryable
-        );
-        assert_eq!(
-            is_retryable_doq_connection_error(&transport_no_error, ConnReuse::Fresh),
-            RetryDisposition::Terminal
-        );
-
-        let stateless_reset = DnsError::Quic {
-            kind: DnsQuicKind::StatelessReset,
-            message: "stateless reset".to_owned(),
-        };
-        assert_eq!(
-            is_retryable_doq_connection_error(&stateless_reset, ConnReuse::Reused),
-            RetryDisposition::Retryable
-        );
-
-        // RFC 9250 §4.3.2: single-stream RESET_STREAM must abandon the
-        // transaction instead of evicting the pooled connection for a retry.
-        for code in [
-            DnsQuicKind::DOQ_INTERNAL_ERROR,
-            DnsQuicKind::DOQ_PROTOCOL_ERROR,
-            DnsQuicKind::DOQ_UNSPECIFIED_ERROR,
-            DOQ_ERROR_RESERVED,
-        ] {
-            let reset = DnsError::Quic {
-                kind: DnsQuicKind::StreamReset { code },
-                message: "reset".to_owned(),
-            };
-            assert_eq!(
-                is_retryable_doq_connection_error(&reset, ConnReuse::Reused),
-                RetryDisposition::Terminal,
-                "StreamReset code 0x{code:x} must not trigger pooled reconnect retry"
-            );
-        }
-
-        // Excessive load / protocol error / internal error connection closes stay terminal
-        // so ExchangeMachine fails over cleanly instead of hammering the same peer.
-        for code in [
-            DnsQuicKind::DOQ_EXCESSIVE_LOAD,
-            DnsQuicKind::DOQ_PROTOCOL_ERROR,
-            DnsQuicKind::DOQ_INTERNAL_ERROR,
-        ] {
-            let app_close = DnsError::Quic {
-                kind: DnsQuicKind::ApplicationClose { code },
-                message: "app close".to_owned(),
-            };
-            assert_eq!(
-                is_retryable_doq_connection_error(&app_close, ConnReuse::Reused),
-                RetryDisposition::Terminal
-            );
-        }
-    }
 
     #[test]
     fn compute_usable_idle_window_leaves_safety_margin_below_idle_timeout() {

@@ -14,12 +14,14 @@
 
 use std::collections::VecDeque;
 use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use super::{ConnReuse, RetryDisposition, is_retryable_reused_io_kind};
 use crate::core::time::MonoTime;
+use crate::dns::config::DEFAULT_DNS_PORT;
 use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, encode_tcp_frame};
-use crate::dns::{DnsError, DnsFramingKind, DnsWireKind};
+use crate::dns::{DnsEncryptedProtocol, DnsError, DnsFramingKind, DnsWireKind};
 
 /// Maximum single DNS TCP/DoT frame size: 2-byte length prefix + 65,535-byte
 /// DNS wire message (RFC 1035 §4.2.2).
@@ -141,6 +143,20 @@ pub(crate) enum FramedDnsEvent {
     },
     /// The connection entered its terminal closed state (emitted at most once).
     Closed,
+}
+
+/// Reject cleartext DNS port 53 for DNS-over-TLS per RFC 7858 §3.1.
+pub(crate) fn validate_dot_port(server_addr: SocketAddr) -> Result<(), DnsError> {
+    //= references/rfc/rfc7858.txt#section-3.1
+    //# Such another port MUST NOT be
+    //# port 53 but MAY be from the "first-come, first-served" port range.
+    if server_addr.port() == DEFAULT_DNS_PORT {
+        return Err(DnsError::ForbiddenPlaintextPort {
+            protocol: DnsEncryptedProtocol::DoT,
+            port: DEFAULT_DNS_PORT,
+        });
+    }
+    Ok(())
 }
 
 /// Returns `true` when `err` represents a connection close or broken-socket
@@ -2394,5 +2410,19 @@ mod tests {
             m.enqueue(make_query_frame(0x4343, 3), ConnReuse::Reused),
             None
         );
+
+        //= references/rfc/rfc7858.txt#section-3.1
+        //= type=test
+        //# Such another port MUST NOT be
+        //# port 53 but MAY be from the "first-come, first-served" port range.
+        assert_eq!(
+            validate_dot_port("127.0.0.1:53".parse().unwrap()),
+            Err(DnsError::ForbiddenPlaintextPort {
+                protocol: DnsEncryptedProtocol::DoT,
+                port: DEFAULT_DNS_PORT,
+            })
+        );
+        assert!(validate_dot_port("127.0.0.1:853".parse().unwrap()).is_ok());
+        assert!(validate_dot_port("[::1]:8853".parse().unwrap()).is_ok());
     }
 }

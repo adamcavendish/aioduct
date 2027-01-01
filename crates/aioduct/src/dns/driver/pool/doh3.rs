@@ -44,15 +44,9 @@ use parking_lot::Mutex;
 use quinn_proto::{Dir, StreamEvent, StreamId};
 
 use super::sync::{ReplySender, ShutdownSignal, ShutdownSubscription, next_pool_id, reply_channel};
-use super::{ConnReuse, RetryDisposition, is_retryable_reused_io_kind};
+use super::{ConnReuse, RetryDisposition};
 use crate::core::time::{MonoTime, Timeline};
 use crate::dns::config::ValidatedDohEndpoint;
-use crate::dns::doh_response::DohExchangeReply;
-use crate::dns::doh3_proto::{
-    DOH3_ALPN, Doh3ConnectionState, Doh3ResponseDecoder, Doh3StreamRejection, encode_doh3_request,
-    h3_goaway_error, h3_stream_reset_error, map_doh3_quic_error,
-    map_h3_connection_close_to_dns_error,
-};
 use crate::dns::driver::doh3::{
     ClientControlStream, Doh3RecvProgress, doh3_transport_config, drive_all_peer_uni_streams,
     drive_doh3_response_stream, drive_peer_uni_stream, h3_code_varint,
@@ -66,15 +60,18 @@ use crate::dns::driver::quic::{
 };
 use crate::dns::driver::tls::DnsTlsConfig;
 use crate::dns::driver::transport::DnsTransport;
-use crate::dns::{DnsError, DnsHttpKind, DnsQuicKind};
+use crate::dns::proto::doh::DohExchangeReply;
+use crate::dns::proto::doh3::{
+    DOH3_ALPN, Doh3ConnectionState, Doh3ResponseDecoder, Doh3StreamRejection,
+    classify_doh3_connection_retry, encode_doh3_request, h3_goaway_error, h3_stream_reset_error,
+    map_doh3_quic_error, map_h3_connection_close_to_dns_error,
+};
+use crate::dns::{DnsError, DnsQuicKind};
 use crate::h3_proto::error::{H3ConnectionClose, H3ErrorCode};
 
 /// Maximum consecutive unsolicited `RESET_STREAM` frames accepted on a pooled
 /// DoH3 connection before proactively closing and evicting it.
 const MAX_CONSECUTIVE_STREAM_RESETS: u32 = 8;
-
-/// RFC 9000 §20.1 QUIC transport `NO_ERROR` close code (`0x00`).
-const QUIC_TRANSPORT_NO_ERROR: u64 = 0x0;
 
 fn closed_error(message: &str) -> DnsError {
     DnsError::Quic {
@@ -112,72 +109,6 @@ pub(super) enum Doh3SendOutcome {
         error: DnsError,
         retry: RetryDisposition,
     },
-}
-
-/// Classify whether a DoH3 connection-level failure on an in-flight stream
-/// permits one transparent retry on a fresh QUIC + HTTP/3 connection.
-///
-/// Unprocessed `GOAWAY` (`stream_id >= last_stream_id`, RFC 9114 §5.2) and
-/// `RESET_STREAM(H3_REQUEST_REJECTED = 0x010b)` (RFC 9114 §8.1) are marked
-/// `RetryDisposition::Retryable` directly at the event site regardless of
-/// `ConnReuse`.
-fn is_retryable_doh3_connection_error(error: &DnsError, reuse: ConnReuse) -> RetryDisposition {
-    if reuse != ConnReuse::Reused {
-        return RetryDisposition::Terminal;
-    }
-    match error {
-        DnsError::UnexpectedEof => RetryDisposition::Retryable,
-        DnsError::Io { kind, .. } if is_retryable_reused_io_kind(*kind) => {
-            RetryDisposition::Retryable
-        }
-        DnsError::Quic { kind, .. } => match kind {
-            DnsQuicKind::TimedOut
-            | DnsQuicKind::StatelessReset
-            | DnsQuicKind::Closed
-            | DnsQuicKind::Transport {
-                code: QUIC_TRANSPORT_NO_ERROR,
-            } => RetryDisposition::Retryable,
-            DnsQuicKind::Protocol
-            | DnsQuicKind::VersionMismatch
-            | DnsQuicKind::StreamReset { .. }
-            | DnsQuicKind::StreamStopped { .. }
-            | DnsQuicKind::ApplicationClose { .. }
-            | DnsQuicKind::Transport { .. } => RetryDisposition::Terminal,
-        },
-        DnsError::Http { kind, .. } => match kind {
-            // Includes graceful peer `CONNECTION_CLOSE(H3_NO_ERROR)` and
-            // RFC 9114 §8 unknown/GREASE closes racing a reused DoH3 request.
-            DnsHttpKind::Transport => RetryDisposition::Retryable,
-            DnsHttpKind::UnexpectedStatus { .. }
-            | DnsHttpKind::InvalidContentType
-            | DnsHttpKind::UnsupportedContentEncoding
-            | DnsHttpKind::InvalidContentLength
-            | DnsHttpKind::ResponseTooLarge { .. }
-            | DnsHttpKind::EmptyResponseBody
-            | DnsHttpKind::RequestBuild
-            | DnsHttpKind::GoAway { .. }
-            | DnsHttpKind::StreamReset { .. }
-            | DnsHttpKind::Canceled
-            | DnsHttpKind::Protocol => RetryDisposition::Terminal,
-        },
-        DnsError::NoNameServers
-        | DnsError::TimedOut
-        | DnsError::Entropy { .. }
-        | DnsError::InvalidServerTarget { .. }
-        | DnsError::ForbiddenPlaintextPort { .. }
-        | DnsError::Wire(_)
-        | DnsError::MalformedResponse(_)
-        | DnsError::ResponseMismatch(_)
-        | DnsError::ServerRcode { .. }
-        | DnsError::TruncatedTcpResponse
-        | DnsError::Connect { .. }
-        | DnsError::Io { .. }
-        | DnsError::Framing(_)
-        | DnsError::Tls { .. }
-        | DnsError::DnssecValidation(_)
-        | DnsError::UnsupportedTransport
-        | DnsError::AllServersFailed { .. } => RetryDisposition::Terminal,
-    }
 }
 
 struct PendingDoh3Query {
@@ -650,7 +581,7 @@ impl<T: DnsTransport> PooledDoh3Handler<T> {
         let retry = if received_head {
             RetryDisposition::Terminal
         } else {
-            is_retryable_doh3_connection_error(&error, reuse)
+            classify_doh3_connection_retry(&error, reuse)
         };
         reply.send(Doh3SendOutcome::Failed { error, retry });
     }
@@ -695,7 +626,7 @@ impl<T: DnsTransport> PooledDoh3Handler<T> {
             let retry = if received_head {
                 RetryDisposition::Terminal
             } else {
-                is_retryable_doh3_connection_error(error, stream.reuse)
+                classify_doh3_connection_retry(error, stream.reuse)
             };
             stream.reply.send(Doh3SendOutcome::Failed {
                 error: error.clone(),
@@ -1207,71 +1138,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn retryable_doh3_connection_error_classifies_graceful_vs_protocol_and_reset() {
-        let h3_no_error = map_doh3_quic_error(DnsError::Quic {
-            kind: DnsQuicKind::ApplicationClose {
-                code: H3ErrorCode::H3_NO_ERROR.value(),
-            },
-            message: "idle close".to_owned(),
-        });
-        assert_eq!(
-            is_retryable_doh3_connection_error(&h3_no_error, ConnReuse::Reused),
-            RetryDisposition::Retryable
-        );
-        assert_eq!(
-            is_retryable_doh3_connection_error(&h3_no_error, ConnReuse::Fresh),
-            RetryDisposition::Terminal
-        );
-
-        let transport_no_error = DnsError::Quic {
-            kind: DnsQuicKind::Transport { code: 0 },
-            message: "QUIC NO_ERROR".to_owned(),
-        };
-        assert_eq!(
-            is_retryable_doh3_connection_error(&transport_no_error, ConnReuse::Reused),
-            RetryDisposition::Retryable
-        );
-        assert_eq!(
-            is_retryable_doh3_connection_error(&transport_no_error, ConnReuse::Fresh),
-            RetryDisposition::Terminal
-        );
-
-        let stateless_reset = DnsError::Quic {
-            kind: DnsQuicKind::StatelessReset,
-            message: "reset".to_owned(),
-        };
-        assert_eq!(
-            is_retryable_doh3_connection_error(&stateless_reset, ConnReuse::Reused),
-            RetryDisposition::Retryable
-        );
-
-        for code in [
-            H3ErrorCode::H3_EXCESSIVE_LOAD.value(),
-            H3ErrorCode::H3_INTERNAL_ERROR.value(),
-            H3ErrorCode::H3_FRAME_ERROR.value(),
-            H3ErrorCode::H3_VERSION_FALLBACK.value(),
-        ] {
-            let app_close = map_doh3_quic_error(DnsError::Quic {
-                kind: DnsQuicKind::ApplicationClose { code },
-                message: "app close".to_owned(),
-            });
-            assert_eq!(
-                is_retryable_doh3_connection_error(&app_close, ConnReuse::Reused),
-                RetryDisposition::Terminal
-            );
-        }
-
-        let bad_status = DnsError::Http {
-            kind: DnsHttpKind::UnexpectedStatus { status: 503 },
-            message: "503".to_owned(),
-        };
-        assert_eq!(
-            is_retryable_doh3_connection_error(&bad_status, ConnReuse::Reused),
-            RetryDisposition::Terminal
-        );
-    }
 
     #[test]
     fn doh3_mux_handle_is_usable_evaluates_virtual_mono_time_boundaries() {
