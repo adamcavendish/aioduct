@@ -49,6 +49,76 @@ use super::service_binding::{CanonicalEndpoint, request_allows_opportunistic_h3}
 use super::tcp_dial::TcpMode;
 use super::{ConnectionDeadline, FreshConnectionRequired, HttpEngineInner};
 
+/// Per-attempt HTTP/3 dispatch policy and fallback state for one direct HTTPS
+/// request. Encapsulates strict vs. opportunistic invariants so strict HTTP/3
+/// (`Http3Mode::Strict` or explicit `Version::HTTP_3`) can never be suppressed
+/// into a TCP fallback.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+struct H3DispatchState {
+    direct_https: bool,
+    enabled: bool,
+    strict: bool,
+    opportunistic: bool,
+    direct_preferred: bool,
+    direct_h3_suppressed: bool,
+    alt_svc: Option<(Option<String>, u16)>,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl H3DispatchState {
+    fn new(
+        direct_https: bool,
+        h3_mode: crate::http3::Http3Mode,
+        effective_protocol: ProtocolHint,
+        opp_h3_allowed: bool,
+        alt_svc: Option<(Option<String>, u16)>,
+    ) -> Self {
+        let enabled = h3_mode.is_enabled();
+        let auto_protocol = effective_protocol == ProtocolHint::Auto;
+        let strict =
+            effective_protocol == ProtocolHint::Http3 || (auto_protocol && h3_mode.is_strict());
+        let opportunistic = auto_protocol && h3_mode.permits_opportunistic_tcp_fallback();
+        let direct_preferred = auto_protocol && h3_mode.attempts_direct_h3() && opp_h3_allowed;
+        Self {
+            direct_https,
+            enabled,
+            strict,
+            opportunistic,
+            direct_preferred,
+            direct_h3_suppressed: false,
+            alt_svc,
+        }
+    }
+
+    fn requires_sni_validation(&self) -> bool {
+        self.direct_https && self.enabled && (self.strict || self.direct_preferred)
+    }
+
+    fn should_try_h3(&self) -> bool {
+        self.direct_https
+            && self.enabled
+            && (self.strict
+                || (self.direct_preferred && !self.direct_h3_suppressed)
+                || self.alt_svc.is_some())
+    }
+
+    fn allows_version_fallback(&self, request_version: http::Version) -> bool {
+        self.opportunistic
+            && request_version == http::Version::HTTP_11
+            && ((self.direct_preferred && !self.direct_h3_suppressed) || self.alt_svc.is_some())
+    }
+
+    fn suppress_direct_h3(&mut self) {
+        if !self.strict {
+            self.direct_h3_suppressed = true;
+        }
+    }
+
+    fn clear_alt_svc(&mut self) -> bool {
+        self.alt_svc.take().is_some()
+    }
+}
+
 impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     pub(super) async fn dispatch_request(
         &self,
@@ -141,7 +211,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         let direct_https = is_https && !is_proxied && unix_socket.is_none();
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let opp_h3_allowed = effective_protocol == ProtocolHint::Http3
-            || self.core.prefer_h3
+            || self.core.h3_mode.is_strict()
             || request_allows_opportunistic_h3(request.method(), request.uri(), request.headers());
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let has_proxy_policy = self.core.proxy.is_some() || self.core.proxy_chain.is_some();
@@ -159,7 +229,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             .as_ref()
             .is_some_and(|tls| tls.config().enable_sni);
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let mut h3_alt_svc = if !direct_https
+        let initial_alt_svc = if !direct_https
             || !opp_h3_allowed
             || force_addr.is_some()
             || !sni_enabled
@@ -174,21 +244,28 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             } else {
                 self.core.alt_svc_cache.lookup_h3(&pool_key.origin)
             }
-        } else if effective_protocol == ProtocolHint::Auto && !self.core.prefer_h3 {
+        } else if effective_protocol == ProtocolHint::Auto
+            && !(self.core.h3_mode.attempts_direct_h3() && opp_h3_allowed)
+        {
             self.core
                 .alt_svc_cache
                 .origin_h3_port(&pool_key.origin)
                 .map(|port| (None, port))
         } else {
-            // Required H3 always uses the managed origin, independently of advertisements.
+            // Direct H3 (`Prefer` / `Strict` / explicit `HTTP_3`) uses the managed origin
+            // directly rather than waiting on `Alt-Svc` advertisements.
             None
         };
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        if direct_https
-            && self.core.h3_enabled
-            && (effective_protocol == ProtocolHint::Http3
-                || (effective_protocol == ProtocolHint::Auto && self.core.prefer_h3))
-        {
+        let mut h3_state = H3DispatchState::new(
+            direct_https,
+            self.core.h3_mode,
+            effective_protocol,
+            opp_h3_allowed,
+            initial_alt_svc,
+        );
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        if h3_state.requires_sni_validation() {
             crate::h3_transport::validate_sni_for_host(
                 sni_enabled,
                 crate::tls::server_name_host(authority.host()),
@@ -272,9 +349,11 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     effective_protocol,
                     version_fallback,
                     #[cfg(feature = "http3")]
-                    h3_alt_svc: h3_alt_svc.as_ref(),
+                    h3_alt_svc: h3_state.alt_svc.as_ref(),
                     #[cfg(feature = "http3")]
                     prior_failed_quic: None,
+                    #[cfg(feature = "http3")]
+                    prior_quic_budget_exhausted: false,
                     can_use_pooled_connection,
                     can_stale_retry,
                     replay_policy,
@@ -306,11 +385,18 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 service_binding::ServiceBindingOutcome::FallbackToOrdinary {
                     request: next_request,
                     clear_h3_alt_svc,
+                    #[cfg(feature = "http3")]
+                        skip_direct_h3: sb_skip_direct_h3,
                 } => {
                     request = next_request;
                     #[cfg(feature = "http3")]
-                    if clear_h3_alt_svc {
-                        h3_alt_svc = None;
+                    {
+                        if clear_h3_alt_svc {
+                            h3_state.clear_alt_svc();
+                        }
+                        if sb_skip_direct_h3 {
+                            h3_state.suppress_direct_h3();
+                        }
                     }
                     #[cfg(not(feature = "http3"))]
                     let _ = clear_h3_alt_svc;
@@ -319,24 +405,17 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         }
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let h3_dispatch_selected = direct_https
-            && self.core.h3_enabled
-            && (effective_protocol == ProtocolHint::Http3
-                || (effective_protocol == ProtocolHint::Auto
-                    && (self.core.prefer_h3 || h3_alt_svc.is_some())));
+        let h3_dispatch_selected = h3_state.should_try_h3();
         #[cfg(all(feature = "rustls", not(feature = "http3")))]
         let h3_dispatch_selected = false;
         #[cfg(all(feature = "http3", feature = "rustls"))]
         // Only replay a wire head that the HTTP/1.1 sender can encode.
-        let allow_h3_version_fallback = effective_protocol == ProtocolHint::Auto
-            && !self.core.prefer_h3
-            && request.version() == http::Version::HTTP_11
-            && h3_alt_svc.is_some();
+        let allow_h3_version_fallback = h3_state.allows_version_fallback(request.version());
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         let allow_h3_version_fallback = false;
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if h3_dispatch_selected {
-            pool_key.select_h3_endpoint(authority, h3_alt_svc.as_ref());
+            pool_key.select_h3_endpoint(authority, h3_state.alt_svc.as_ref());
         }
 
         let wait_h1 = self.core.pool.h1_wait_enabled(&pool_key);
@@ -382,7 +461,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         let mut alias_h3_resolution = None;
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let alternate = h3_dispatch_selected && h3_alt_svc.is_some();
+        let alternate = h3_dispatch_selected && h3_state.alt_svc.is_some();
         #[cfg(feature = "rustls")]
         let alias_tls = self.core.tls.as_ref().filter(|tls| {
             can_use_pooled_connection
@@ -425,6 +504,8 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         let mut alt_svc_fell_back_opportunistically = false;
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let mut failed_alt_svc_quic: Option<CanonicalEndpoint> = None;
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let mut alt_svc_quic_budget_exhausted = false;
         let balanced_fresh = loop {
             let reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
             #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -436,8 +517,8 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     self.discover(original_uri, connection_deadline.acquisition_deadline());
                 _activity = direct.discover(lookup).await?;
                 connection_deadline.check()?;
-                let advertised = h3_alt_svc.is_some();
-                let opportunistic_balanced_h3 = advertised;
+                let advertised = h3_state.alt_svc.is_some();
+                let opportunistic_balanced_h3 = advertised || h3_state.opportunistic;
                 let admission = self
                     .balanced_admission(
                         &direct,
@@ -451,7 +532,9 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 let result = match admission {
                     // The connect budget also runs while waiting for a QUIC slot.
                     // Pool limits and discovery errors keep their own semantics.
-                    Err(error) if advertised && permits_tcp_fallback(&error) => Err(error),
+                    Err(error) if opportunistic_balanced_h3 && permits_tcp_fallback(&error) => {
+                        Err(error)
+                    }
                     Err(error) => return Err(error),
                     Ok(TcpAdmission::Reuse(conn)) => Ok(Some(h3::AcquiredH3::Reuse(conn))),
                     Ok(TcpAdmission::Dial(mut dials, active)) => {
@@ -533,7 +616,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                 request = fallback_req;
                                 connection_deadline.request.check()?;
                                 connection_deadline = timeouts.start_connection_for(recovery);
-                                h3_alt_svc = None;
+                                h3_state.clear_alt_svc();
                                 pool_key.h3_endpoint = None;
                                 continue;
                             }
@@ -546,10 +629,10 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                             fresh_after_pooled_recovery,
                         ));
                     }
-                    Err(error) if advertised && permits_tcp_fallback(&error) => {
+                    Err(error) if opportunistic_balanced_h3 && permits_tcp_fallback(&error) => {
                         connection_deadline.request.check()?;
                         connection_deadline = timeouts.start_connection_for(recovery);
-                        h3_alt_svc = None;
+                        h3_state.clear_alt_svc();
                         pool_key.h3_endpoint = None;
                         continue;
                     }
@@ -583,7 +666,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 let active_h3 = h3_dispatch_selected && pool_key.h3_endpoint.is_some();
                 #[cfg(all(feature = "http3", feature = "rustls"))]
-                let active_alternate = active_h3 && h3_alt_svc.is_some();
+                let active_alternate = active_h3 && h3_state.alt_svc.is_some();
                 #[cfg(not(all(feature = "http3", feature = "rustls")))]
                 let active_alternate = false;
                 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -591,10 +674,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 #[cfg(not(all(feature = "http3", feature = "rustls")))]
                 let active_wait_h3 = false;
                 #[cfg(all(feature = "http3", feature = "rustls"))]
-                let active_opportunistic_h3 = active_h3
-                    && effective_protocol == ProtocolHint::Auto
-                    && !self.core.prefer_h3
-                    && h3_alt_svc.is_some();
+                let active_opportunistic_h3 = active_h3 && h3_state.opportunistic;
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 let resolved = if active_h3 {
                     &mut alias_h3_resolution
@@ -625,12 +705,17 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     Err(error) if active_opportunistic_h3 && permits_tcp_fallback(&error) => {
                         connection_deadline.request.check()?;
                         connection_deadline = timeouts.start_connection_for(recovery);
-                        failed_alt_svc_quic = pool_key
-                            .h3_endpoint
-                            .as_ref()
-                            .map(|(host, port)| CanonicalEndpoint::new(host, *port));
-                        alt_svc_fell_back_opportunistically = true;
-                        h3_alt_svc = None;
+                        if active_alternate {
+                            failed_alt_svc_quic = pool_key
+                                .h3_endpoint
+                                .as_ref()
+                                .map(|(host, port)| CanonicalEndpoint::new(host, *port));
+                            alt_svc_fell_back_opportunistically = true;
+                            alt_svc_quic_budget_exhausted =
+                                matches!(error.unwrap_context(), AioductError::ConnectTimeout);
+                        }
+                        h3_state.suppress_direct_h3();
+                        h3_state.clear_alt_svc();
                         pool_key.h3_endpoint = None;
                         alias_h3_resolution = None;
                         break None;
@@ -640,8 +725,9 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             };
 
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            let h3_advertised =
-                h3_dispatch_selected && pool_key.h3_endpoint.is_some() && h3_alt_svc.is_some();
+            let h3_advertised = h3_dispatch_selected
+                && pool_key.h3_endpoint.is_some()
+                && h3_state.alt_svc.is_some();
             #[cfg(not(all(feature = "http3", feature = "rustls")))]
             let h3_advertised = false;
 
@@ -691,15 +777,20 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     recovery = next_recovery;
                     #[cfg(all(feature = "http3", feature = "rustls"))]
                     if clear_h3_alt_svc {
-                        h3_alt_svc = None;
-                        if effective_protocol == ProtocolHint::Auto && !self.core.prefer_h3 {
+                        let had_alt_svc = h3_state.clear_alt_svc();
+                        if h3_state.opportunistic {
                             if balanced {
                                 pool_key.h3_endpoint = None;
                             } else {
-                                if let Some((host, port)) = &pool_key.h3_endpoint {
-                                    failed_alt_svc_quic = Some(CanonicalEndpoint::new(host, *port));
+                                if had_alt_svc {
+                                    if let Some((host, port)) = &pool_key.h3_endpoint {
+                                        failed_alt_svc_quic =
+                                            Some(CanonicalEndpoint::new(host, *port));
+                                    }
+                                    alt_svc_fell_back_opportunistically = true;
                                 }
-                                alt_svc_fell_back_opportunistically = true;
+                                h3_state.suppress_direct_h3();
+                                pool_key.h3_endpoint = None;
                             }
                         }
                     }
@@ -729,20 +820,11 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         'h3_dispatch: {
             if !balanced
-                && direct_https
+                && h3_state.should_try_h3()
                 && let Some(endpoint) = &self.h3_endpoint
             {
-                let used_alt_svc = h3_alt_svc.is_some();
-                let opportunistic_h3 = effective_protocol == ProtocolHint::Auto
-                    && !self.core.prefer_h3
-                    && used_alt_svc;
-                let use_h3 = effective_protocol == ProtocolHint::Http3
-                    || (effective_protocol == ProtocolHint::Auto
-                        && (self.core.prefer_h3 || used_alt_svc));
-                if !use_h3 {
-                    pool_key.h3_endpoint = None;
-                    break 'h3_dispatch;
-                }
+                let used_alt_svc = h3_state.alt_svc.is_some();
+                let opportunistic_h3 = h3_state.opportunistic;
                 // A DNS/Alt-Svc fallback must drop the QUIC reservation before
                 // the TCP acquisition under its own capacity key.
                 let first_h3_dial = admitted_dial.take();
@@ -774,13 +856,19 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     .and_then(|owner| owner.establishment_scope());
 
                 let (connect_host, h3_port) =
-                    pool_key.select_h3_endpoint(authority, h3_alt_svc.as_ref());
+                    pool_key.select_h3_endpoint(authority, h3_state.alt_svc.as_ref());
                 let mut begin_opportunistic_tcp_fallback =
-                    |deadline: &mut ConnectionDeadline| -> Result<(), AioductError> {
+                    |deadline: &mut ConnectionDeadline,
+                     budget_exhausted: bool|
+                     -> Result<(), AioductError> {
                         deadline.request.check()?;
                         *deadline = timeouts.start_connection_for(recovery);
-                        failed_alt_svc_quic = Some(CanonicalEndpoint::new(connect_host, h3_port));
-                        alt_svc_fell_back_opportunistically = true;
+                        if used_alt_svc {
+                            failed_alt_svc_quic =
+                                Some(CanonicalEndpoint::new(connect_host, h3_port));
+                            alt_svc_fell_back_opportunistically = true;
+                            alt_svc_quic_budget_exhausted |= budget_exhausted;
+                        }
                         Ok(())
                     };
                 let resolved = if let Some(addr) = force_addr {
@@ -844,8 +932,13 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                         return Err(error);
                     }
                     Err(error) => {
-                        if opportunistic_h3 {
-                            begin_opportunistic_tcp_fallback(&mut connection_deadline)?;
+                        if opportunistic_h3 && used_alt_svc {
+                            let budget_exhausted =
+                                matches!(error.unwrap_context(), AioductError::ConnectTimeout);
+                            begin_opportunistic_tcp_fallback(
+                                &mut connection_deadline,
+                                budget_exhausted,
+                            )?;
                             break 'h3_dispatch;
                         }
                         return Err(error);
@@ -868,7 +961,12 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     {
                         Ok(pair) => pair,
                         Err(error) if opportunistic_h3 && permits_tcp_fallback(&error) => {
-                            begin_opportunistic_tcp_fallback(&mut connection_deadline)?;
+                            let budget_exhausted =
+                                matches!(error.unwrap_context(), AioductError::ConnectTimeout);
+                            begin_opportunistic_tcp_fallback(
+                                &mut connection_deadline,
+                                budget_exhausted,
+                            )?;
                             break 'h3_dispatch;
                         }
                         Err(error) => return Err(error),
@@ -921,7 +1019,20 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                         //# establish a QUIC connection; clients SHOULD attempt to use TCP-based
                         //# versions of HTTP in this case.
                         if opportunistic_h3 && permits_tcp_fallback(&error) {
-                            begin_opportunistic_tcp_fallback(&mut connection_deadline)?;
+                            let budget_exhausted = matches!(
+                                error.unwrap_context(),
+                                AioductError::ConnectTimeout
+                                    | AioductError::HttpProtocol(
+                                        crate::error::HttpProtocolError::Timeout {
+                                            version: Some(crate::error::HttpProtocolVersion::Http3),
+                                            ..
+                                        }
+                                    )
+                            ) || connection_deadline.check().is_err();
+                            begin_opportunistic_tcp_fallback(
+                                &mut connection_deadline,
+                                budget_exhausted,
+                            )?;
                             break 'h3_dispatch;
                         }
                         return Err(error);
@@ -957,10 +1068,23 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     h3::SendAcquiredH3Outcome::Done(outcome) => return Ok(outcome),
                     h3::SendAcquiredH3Outcome::PreHandshakeFallback {
                         request: fallback_req,
-                        ..
+                        error,
                     } => {
                         request = fallback_req;
-                        begin_opportunistic_tcp_fallback(&mut connection_deadline)?;
+                        let budget_exhausted = matches!(
+                            error.unwrap_context(),
+                            AioductError::ConnectTimeout
+                                | AioductError::HttpProtocol(
+                                    crate::error::HttpProtocolError::Timeout {
+                                        version: Some(crate::error::HttpProtocolVersion::Http3),
+                                        ..
+                                    }
+                                )
+                        ) || connection_deadline.check().is_err();
+                        begin_opportunistic_tcp_fallback(
+                            &mut connection_deadline,
+                            budget_exhausted,
+                        )?;
                         break 'h3_dispatch;
                     }
                 }
@@ -987,6 +1111,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                         version_fallback,
                         h3_alt_svc: None,
                         prior_failed_quic: failed_alt_svc_quic.take(),
+                        prior_quic_budget_exhausted: alt_svc_quic_budget_exhausted,
                         can_use_pooled_connection,
                         can_stale_retry,
                         replay_policy,

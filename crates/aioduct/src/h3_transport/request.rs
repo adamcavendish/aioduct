@@ -163,7 +163,7 @@ struct UploadFailure {
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 enum RequestProgress {
-    Response(Result<http::Response<()>, AioductError>),
+    Response(Result<(http::Response<()>, crate::QuicConnectionStats), AioductError>),
     Upload(Result<(), UploadFailure>),
 }
 
@@ -713,13 +713,14 @@ where
             );
             drop(handoff);
             match pending.await_headers().await {
-                Ok(head) if head.status().is_success() => {
+                Ok((head, quic_stats)) if head.status().is_success() => {
                     let upgrade_io = pending.into_upgrade_io();
                     let (parts, ()) = head.into_parts();
                     let mut response = Response::from_boxed(
                         http::Response::from_parts(parts, M::empty_body()),
                         url,
                     );
+                    response.set_quic_stats(Some(quic_stats));
                     response.attach_h3_upgrade(upgrade_io);
                     crate::alt_svc::RequestTime::record(started, clock, &mut response);
                     if sent_in_early_data {
@@ -727,9 +728,9 @@ where
                     }
                     return Ok(response);
                 }
-                Ok(head) => {
+                Ok((head, quic_stats)) => {
                     let mut response =
-                        pending.into_non_2xx_response::<M>(head, url, started, clock);
+                        pending.into_non_2xx_response::<M>(head, quic_stats, url, started, clock);
                     if sent_in_early_data {
                         response.extensions_mut().insert(SentInEarlyData);
                     }
@@ -767,7 +768,7 @@ where
             write_progress.clone(),
         );
         enum ExchangeOutcome {
-            Response(http::Response<()>),
+            Response(http::Response<()>, crate::QuicConnectionStats),
             ZeroRttRejected,
             Failure {
                 operation: H3Operation,
@@ -845,7 +846,9 @@ where
             .await;
 
             match progress {
-                RequestProgress::Response(Ok(response)) => ExchangeOutcome::Response(response),
+                RequestProgress::Response(Ok((response, quic_stats))) => {
+                    ExchangeOutcome::Response(response, quic_stats)
+                }
                 RequestProgress::Response(Err(error)) => {
                     if write_progress.was_zero_rtt_rejected() {
                         ExchangeOutcome::ZeroRttRejected
@@ -860,7 +863,9 @@ where
                     // Keep polling the same response future. Restarting a pending read
                     // can lose the wakeup that delivers the response headers.
                     match (&mut receive_response).await {
-                        Ok(response) => ExchangeOutcome::Response(response),
+                        Ok((response, quic_stats)) => {
+                            ExchangeOutcome::Response(response, quic_stats)
+                        }
                         Err(error) => {
                             if write_progress.was_zero_rtt_rejected() {
                                 ExchangeOutcome::ZeroRttRejected
@@ -899,7 +904,9 @@ where
                         None
                     };
                     match buffered {
-                        Some(Ok(response)) => ExchangeOutcome::Response(response),
+                        Some(Ok((response, quic_stats))) => {
+                            ExchangeOutcome::Response(response, quic_stats)
+                        }
                         Some(Err(error)) => ExchangeOutcome::Failure {
                             operation: H3Operation::ReceiveResponse,
                             error,
@@ -920,7 +927,7 @@ where
             // Shutdown may have raced the handoff. The registered receive owner
             // still preserves a response already buffered by the terminal QUIC core.
             match (&mut receive_response).await {
-                Ok(response) => ExchangeOutcome::Response(response),
+                Ok((response, quic_stats)) => ExchangeOutcome::Response(response, quic_stats),
                 Err(error) => ExchangeOutcome::Failure {
                     operation: H3Operation::ReceiveResponse,
                     error,
@@ -929,9 +936,9 @@ where
         };
 
         match outcome {
-            ExchangeOutcome::Response(response) => {
+            ExchangeOutcome::Response(response, quic_stats) => {
                 let mut finished = receive_response
-                    .finish::<M>(response, started, clock)
+                    .finish::<M>(response, quic_stats, started, clock)
                     .map_err(H3SendOutcome::Failed)?;
                 if sent_in_early_data {
                     finished.extensions_mut().insert(SentInEarlyData);

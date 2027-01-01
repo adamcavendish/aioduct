@@ -1511,7 +1511,7 @@ async fn tokio_alt_svc_fallback_reuses_same_origin_h2_without_alias_dns() {
     let client = server
         .builder()
         .pool_max_connections_per_key(2)
-        .alt_svc_h3(true)
+        .http3(crate::Http3Mode::AltSvc)
         .build()
         .unwrap();
     let url = server.warm_origins(&client).await;

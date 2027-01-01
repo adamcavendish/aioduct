@@ -305,6 +305,7 @@ pub struct Response<B = ResponseBody> {
     url: Uri,
     remote_addr: Option<SocketAddr>,
     tls_info: Option<Arc<crate::tls::TlsInfo>>,
+    quic_stats: Option<Box<crate::QuicConnectionStats>>,
     fragment: Option<String>,
 }
 
@@ -327,6 +328,7 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
             url,
             remote_addr: None,
             tls_info: None,
+            quic_stats: None,
             fragment: None,
         }
     }
@@ -362,6 +364,7 @@ impl<B> Response<B> {
             url,
             remote_addr: None,
             tls_info: None,
+            quic_stats: None,
             fragment: None,
         }
     }
@@ -380,6 +383,7 @@ impl<B> Response<B> {
             url: self.url,
             remote_addr: self.remote_addr,
             tls_info: self.tls_info,
+            quic_stats: self.quic_stats,
             fragment: self.fragment,
             pending_upgrade: self.pending_upgrade,
         }
@@ -391,6 +395,11 @@ impl<B> Response<B> {
 
     pub(crate) fn set_tls_info(&mut self, info: Option<Arc<crate::tls::TlsInfo>>) {
         self.tls_info = info;
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn set_quic_stats(&mut self, stats: Option<crate::QuicConnectionStats>) {
+        self.quic_stats = stats.map(Box::new);
     }
 
     /// Returns the final URL of this response, after any redirects.
@@ -419,6 +428,12 @@ impl<B> Response<B> {
     /// Returns TLS handshake info (peer certificate), if the connection used TLS.
     pub fn tls_info(&self) -> Option<&crate::tls::TlsInfo> {
         self.tls_info.as_deref()
+    }
+
+    /// Returns a snapshot of QUIC connection statistics captured when HTTP/3
+    /// response headers were received, or `None` for non-HTTP/3 responses.
+    pub fn quic_stats(&self) -> Option<&crate::QuicConnectionStats> {
+        self.quic_stats.as_deref()
     }
 
     /// Returns the HTTP status code.
@@ -541,6 +556,7 @@ struct ResponseMeta {
     url: Uri,
     remote_addr: Option<SocketAddr>,
     tls_info: Option<Arc<crate::tls::TlsInfo>>,
+    quic_stats: Option<Box<crate::QuicConnectionStats>>,
     fragment: Option<String>,
     pending_upgrade: Option<Box<crate::upgrade::PendingUpgrade>>,
 }
@@ -552,6 +568,7 @@ impl ResponseMeta {
             url: self.url,
             remote_addr: self.remote_addr,
             tls_info: self.tls_info,
+            quic_stats: self.quic_stats,
             fragment: self.fragment,
             pending_upgrade: self.pending_upgrade,
         }
@@ -565,6 +582,7 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
             url: self.url,
             remote_addr: self.remote_addr,
             tls_info: self.tls_info,
+            quic_stats: self.quic_stats,
             fragment: self.fragment,
             pending_upgrade: self.pending_upgrade,
         };

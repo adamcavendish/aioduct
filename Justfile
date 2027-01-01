@@ -224,8 +224,11 @@ check-test-matrix-all:
     cargo xtask check-test-matrix --features "{{ compio_features_aws_lc_rs }}" --write-json "${tmp_dir}/nextest-matrix-compio-aws-lc-rs.json"
     just check-test-matrix-baseline "${tmp_dir}"
 
-# Run WASI-P2 unit tests under wasmtime
+# Run WASI-P2 feature-isolation checks and unit tests under wasmtime
 test-wasi-p2:
+    cargo check -p aioduct --target wasm32-wasip2 --features wasi-p2,json,gzip,brotli,deflate
+    cargo check -p aioduct --target wasm32-wasip2 --features wasi-p2,http3
+    cargo check -p aioduct --target wasm32-wasip2 --features wasi-p2,http3,rustls,rustls-ring
     CARGO_TARGET_WASM32_WASIP2_RUNNER="wasmtime run --" \
         cargo test -p aioduct --target wasm32-wasip2 --features wasi-p2,json --lib
 

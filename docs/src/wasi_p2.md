@@ -38,7 +38,12 @@ only in the native application.
 
 The host controls DNS, proxy routing, TLS, connection reuse, and HTTP version.
 The guest rejects client-side load balancing at `build()` and explicit HTTP
-version selection at `send()` with `AioductError::Unsupported`.
+version selection at `send()` with `AioductError::Unsupported`. Native-only
+optional features such as `http3`, `rustls`, and native async runtimes keep
+their dependencies scoped to `cfg(not(target_arch = "wasm32"))`, so workspace
+feature unification enabling `http3` or `rustls` alongside `wasi-p2` still
+compiles cleanly for `wasm32-wasip2` without pulling in native TLS or QUIC
+crates.
 
 ## Blocking and timeouts
 

@@ -1266,7 +1266,7 @@ async fn h3_response_is_translated_to_h11_before_downstream_dispatch() {
     .await;
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .build()
         .unwrap();
     let broker = start_h1_forwarder(
@@ -1311,7 +1311,7 @@ async fn forward_h3_rejects_head_and_205_payloads_before_handoff() {
             .await;
         let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .build()
             .unwrap();
         let request = Request::builder()
@@ -1355,7 +1355,7 @@ async fn unknown_length_h3_response_is_close_delimited_for_h10() {
     .await;
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .build()
         .unwrap();
     let broker = start_h1_forwarder(
@@ -1411,7 +1411,7 @@ async fn h3_declared_response_trailers_forward_chunked_to_h11_and_undeclared_are
         .await;
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .build()
         .unwrap();
     let broker = start_h1_forwarder(

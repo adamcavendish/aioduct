@@ -912,7 +912,7 @@ async fn exact_h3_proxy_route_fails_before_first_network_io() {
     let proxy_addr = listener.local_addr().unwrap();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -1859,7 +1859,7 @@ async fn http3_with_proxy_uses_connect_tunnel() {
 
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .timeout(Duration::from_secs(10))
         .build()
@@ -1983,7 +1983,7 @@ async fn alt_svc_never_bypasses_proxy_or_no_proxy_and_proxied_responses_do_not_p
 
         let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .proxy_settings(settings)
             .resolver(move |req: aioduct::ResolveRequest| async move {
                 if req.host == "alt-proxied.test" || req.port == h3_port {
@@ -2026,7 +2026,7 @@ async fn alt_svc_never_bypasses_proxy_or_no_proxy_and_proxied_responses_do_not_p
     let (proxy_addr, _) = connect_proxy_with_capture(Some(connects.clone())).await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .timeout(Duration::from_secs(5))
         .build()
@@ -2072,7 +2072,7 @@ async fn alt_svc_never_bypasses_proxy_or_no_proxy_and_proxied_responses_do_not_p
     });
     let stateful_client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .proxy_settings(stateful_settings)
         .timeout(Duration::from_secs(5))
         .build()

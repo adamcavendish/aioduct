@@ -140,7 +140,7 @@ impl Peers {
             .resolver(|request: aioduct::ResolveRequest| async move {
                 Ok(vec![([127, 0, 0, 1], request.port).into()])
             })
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .timeout(Duration::from_secs(5))
     }
 
@@ -457,7 +457,7 @@ async fn h3_advertisement_age_counts_only_time_after_the_first_headers_write() {
         let roots = [root, edge_root, quic_root].map(|cert| Certificate::from_der(cert.to_vec()));
         let client = aioduct::TokioClient::builder()
             .tls(RustlsConnector::with_extra_roots(&roots))
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(super::loopback_quic_config())
             .resolver(|request: aioduct::ResolveRequest| async move {
                 Ok(vec![([127, 0, 0, 1], request.port).into()])

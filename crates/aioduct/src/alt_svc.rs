@@ -1189,7 +1189,7 @@ mod tests {
 
         FakeRuntime::enter(|_| {
             let client = crate::HttpEngine::<FakeRuntime, NoopSendConnector>::builder()
-                .http3(true)
+                .http3(crate::Http3Mode::Strict)
                 .build()
                 .unwrap();
             let cloned = client.clone();

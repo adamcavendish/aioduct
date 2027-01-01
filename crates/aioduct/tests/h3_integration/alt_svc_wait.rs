@@ -159,7 +159,7 @@ impl Peers {
             .resolver(|request: aioduct::ResolveRequest| async move {
                 Ok(vec![([127, 0, 0, 1], request.port).into()])
             })
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(super::loopback_quic_config())
             .pool_max_connections_per_key(1)
             .pool_max_in_flight_requests_per_connection(1)
@@ -642,7 +642,7 @@ async fn change_between_quic_candidates(limit: usize, change: CandidateChange) {
             Certificate::from_der(quic_cert.to_vec()),
             Certificate::from_der(tcp_cert.to_vec()),
         ]))
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .pool_max_connections_per_key(limit)
         .no_connection_reuse()
         .timeout(Duration::from_secs(5))
@@ -789,7 +789,7 @@ async fn stale_dns_at_the_same_port_cannot_fail_an_explicit_h3_request() {
         let client = HttpEngine::<TokioRuntime, tokio_rt::TcpConnector>::builder()
             .local_address([127, 0, 0, 1].into())
             .tls(RustlsConnector::danger_accept_invalid_certs())
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(super::loopback_quic_config())
             .resolver(move |request: aioduct::ResolveRequest| {
                 assert_eq!(request.port, b.port());

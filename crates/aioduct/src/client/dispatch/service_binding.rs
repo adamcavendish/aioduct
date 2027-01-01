@@ -46,7 +46,7 @@ use super::super::service_binding::{
     request_allows_opportunistic_h3,
 };
 use super::super::service_binding::{
-    Http3Mode, ServiceBindingCandidate, ServiceBindingTransport, client_alpn_support,
+    ServiceBindingCandidate, ServiceBindingHttp3Mode, ServiceBindingTransport, client_alpn_support,
     plan_https_candidates,
 };
 use super::super::{AttemptTimeouts, HttpEngineInner};
@@ -76,6 +76,8 @@ pub(super) struct ServiceBindingContext<'a> {
     pub(super) h3_alt_svc: Option<&'a (Option<String>, u16)>,
     #[cfg(feature = "http3")]
     pub(super) prior_failed_quic: Option<CanonicalEndpoint>,
+    #[cfg(feature = "http3")]
+    pub(super) prior_quic_budget_exhausted: bool,
     pub(super) can_use_pooled_connection: bool,
     pub(super) can_stale_retry: bool,
     pub(super) replay_policy: RequestReplayPolicy,
@@ -104,6 +106,8 @@ pub(super) enum ServiceBindingOutcome<M: ExecutionMode> {
     FallbackToOrdinary {
         request: Request<M::BoxBody>,
         clear_h3_alt_svc: bool,
+        #[cfg(feature = "http3")]
+        skip_direct_h3: bool,
     },
 }
 
@@ -168,7 +172,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         let origin_port = context.direct.destination.effective_port();
         #[cfg(feature = "http3")]
         let opp_h3_allowed = context.effective_protocol == ProtocolHint::Http3
-            || self.core.prefer_h3
+            || self.core.h3_mode.is_strict()
             || request_allows_opportunistic_h3(request.method(), request.uri(), request.headers());
         #[cfg(feature = "http3")]
         let mut clear_h3_alt_svc = !opp_h3_allowed;
@@ -181,11 +185,18 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         #[cfg(feature = "http3")]
         let mut failed_quic_endpoints: Vec<CanonicalEndpoint> =
             context.prior_failed_quic.take().into_iter().collect();
+        #[cfg(feature = "http3")]
+        let mut alt_svc_quic_timed_out = context.prior_quic_budget_exhausted;
+        #[cfg(feature = "http3")]
+        let strict_h3 = context.effective_protocol == ProtocolHint::Http3
+            || (context.effective_protocol == ProtocolHint::Auto && self.core.h3_mode.is_strict());
+        #[cfg(not(feature = "http3"))]
+        let strict_h3 = false;
 
         // RFC 9460 §9.3: reconcile cached `Alt-Svc` with the alt-authority's
         // `HTTPS` service binding before consulting the origin's `HTTPS` RR.
         #[cfg(feature = "http3")]
-        if self.core.h3_enabled
+        if self.core.h3_mode.is_enabled()
             && opp_h3_allowed
             && matches!(
                 context.effective_protocol,
@@ -198,11 +209,12 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 return Ok(ServiceBindingOutcome::FallbackToOrdinary {
                     request,
                     clear_h3_alt_svc: false,
+                    skip_direct_h3: false,
                 });
             }
 
-            let opportunistic_alt_svc =
-                context.effective_protocol == ProtocolHint::Auto && !self.core.prefer_h3;
+            let opportunistic_alt_svc = context.effective_protocol == ProtocolHint::Auto
+                && self.core.h3_mode.permits_opportunistic_tcp_fallback();
             let alt_answer = match self
                 .core
                 .resolve_https_service_binding::<R>(
@@ -218,6 +230,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     return Ok(ServiceBindingOutcome::FallbackToOrdinary {
                         request,
                         clear_h3_alt_svc: false,
+                        skip_direct_h3: false,
                     });
                 }
                 ServiceBindingLookupOutcome::ConnectTimeoutFallbackEligible => {
@@ -245,6 +258,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                         return Ok(ServiceBindingOutcome::FallbackToOrdinary {
                             request,
                             clear_h3_alt_svc: false,
+                            skip_direct_h3: false,
                         });
                     }
                     AltSvcHttpsDecision::Inconsistent => {
@@ -269,6 +283,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                 host: alt_host,
                                 port: *alt_port,
                             }),
+                            alt_svc_quic_timed_out,
                         ))
                         .await?
                         {
@@ -291,6 +306,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                 let CandidateDispatchExhausted {
                                     request: next_request,
                                     alt_svc_err,
+                                    quic_connect_budget_exhausted,
                                     failed_quic_endpoints: stage_failed_quic,
                                     ..
                                 } = *exhausted;
@@ -304,6 +320,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                     state.connection_deadline.request.check()?;
                                     state.connection_deadline =
                                         context.timeouts.start_connection_for(state.recovery);
+                                    alt_svc_quic_timed_out |= quic_connect_budget_exhausted;
                                     clear_h3_alt_svc = true;
                                     if same_as_origin {
                                         cached_origin_answer = Some(alt_answer);
@@ -315,6 +332,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                     return Ok(ServiceBindingOutcome::FallbackToOrdinary {
                                         request,
                                         clear_h3_alt_svc: false,
+                                        skip_direct_h3: false,
                                     });
                                 }
                             }
@@ -323,6 +341,11 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 }
             }
         }
+
+        #[cfg(feature = "http3")]
+        let origin_quic_already_failed = failed_quic_endpoints
+            .iter()
+            .any(|ep| ep.port == origin_port && ep.host == canonical_host(origin_host));
 
         // Consult the origin's `HTTPS` service binding record.
         let origin_answer = match cached_origin_answer {
@@ -348,21 +371,26 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             return Ok(ServiceBindingOutcome::FallbackToOrdinary {
                 request,
                 clear_h3_alt_svc,
+                #[cfg(feature = "http3")]
+                skip_direct_h3: !strict_h3
+                    && (origin_quic_already_failed || alt_svc_quic_timed_out),
             });
         };
 
         #[cfg(feature = "http3")]
-        let h3_mode = if self.core.h3_enabled && opp_h3_allowed {
-            if self.core.prefer_h3 {
-                Http3Mode::Preferred
-            } else {
-                Http3Mode::Opportunistic
+        let h3_mode = if opp_h3_allowed {
+            match self.core.h3_mode {
+                crate::http3::Http3Mode::Disabled => ServiceBindingHttp3Mode::Disabled,
+                crate::http3::Http3Mode::AltSvc | crate::http3::Http3Mode::Prefer => {
+                    ServiceBindingHttp3Mode::Opportunistic
+                }
+                crate::http3::Http3Mode::Strict => ServiceBindingHttp3Mode::Strict,
             }
         } else {
-            Http3Mode::Disabled
+            ServiceBindingHttp3Mode::Disabled
         };
         #[cfg(not(feature = "http3"))]
-        let h3_mode = Http3Mode::Disabled;
+        let h3_mode = ServiceBindingHttp3Mode::Disabled;
 
         let alpn_support = client_alpn_support(
             context.effective_protocol,
@@ -370,10 +398,11 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             self.core.tls_alpn_protocols(),
         );
         #[cfg(feature = "http3")]
-        let alias_prefers_quic = h3_mode != Http3Mode::Disabled
+        let alias_prefers_quic = opp_h3_allowed
+            && self.core.h3_mode.is_enabled()
             && (context.effective_protocol == ProtocolHint::Http3
                 || (context.effective_protocol == ProtocolHint::Auto
-                    && h3_mode == Http3Mode::Preferred));
+                    && self.core.h3_mode.attempts_direct_h3()));
         #[cfg(not(feature = "http3"))]
         let alias_prefers_quic = false;
         #[cfg(feature = "http3")]
@@ -407,6 +436,9 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             return Ok(ServiceBindingOutcome::FallbackToOrdinary {
                 request,
                 clear_h3_alt_svc,
+                #[cfg(feature = "http3")]
+                skip_direct_h3: !strict_h3
+                    && (origin_quic_already_failed || alt_svc_quic_timed_out),
             });
         }
 
@@ -418,6 +450,8 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             &candidates,
             #[cfg(feature = "http3")]
             None,
+            #[cfg(feature = "http3")]
+            alt_svc_quic_timed_out,
         ))
         .await?
         {
@@ -427,6 +461,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 Ok(ServiceBindingOutcome::FallbackToOrdinary {
                     request: drop_alt.request,
                     clear_h3_alt_svc: true,
+                    skip_direct_h3: !strict_h3,
                 })
             }
             CandidateDispatchOutcome::Exhausted(exhausted) => {
@@ -438,9 +473,17 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     quic_connect_budget_exhausted,
                     #[cfg(feature = "http3")]
                     granted_tcp_budget_reset,
+                    #[cfg(feature = "http3")]
+                        failed_quic_endpoints: stage_failed_quic,
                     ..
                 } = *exhausted;
-                let origin_err = if alias_prefers_quic {
+                #[cfg(feature = "http3")]
+                failed_quic_endpoints.extend(stage_failed_quic);
+                #[cfg(feature = "http3")]
+                let origin_quic_failed = failed_quic_endpoints
+                    .iter()
+                    .any(|ep| ep.port == origin_port && ep.host == canonical_host(origin_host));
+                let origin_err = if strict_h3 {
                     origin_h3_err
                 } else {
                     origin_tcp_err
@@ -449,9 +492,8 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     return Err(err);
                 }
                 #[cfg(feature = "http3")]
-                let can_reset_quic_connect_budget = !alias_prefers_quic
-                    && quic_connect_budget_exhausted
-                    && !granted_tcp_budget_reset;
+                let can_reset_quic_connect_budget =
+                    !strict_h3 && quic_connect_budget_exhausted && !granted_tcp_budget_reset;
                 #[cfg(not(feature = "http3"))]
                 let can_reset_quic_connect_budget = false;
                 if can_reset_quic_connect_budget {
@@ -467,11 +509,15 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 Ok(ServiceBindingOutcome::FallbackToOrdinary {
                     request,
                     clear_h3_alt_svc: true,
+                    #[cfg(feature = "http3")]
+                    skip_direct_h3: !strict_h3
+                        && (origin_quic_failed || quic_connect_budget_exhausted),
                 })
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_service_binding_candidates<'a, 'ctx>(
         &'a self,
         mut request: Request<M::BoxBody>,
@@ -480,6 +526,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         answer: &'a ServiceBindingAnswer,
         candidates: &'a [ServiceBindingCandidate],
         #[cfg(feature = "http3")] alt_svc_target: Option<AltSvcTarget<'a>>,
+        #[cfg(feature = "http3")] initial_quic_connect_budget_exhausted: bool,
     ) -> Result<CandidateDispatchOutcome<M>, AioductError>
     where
         M: DispatchTransportMode<R>
@@ -492,11 +539,11 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         let origin_port = context.direct.destination.effective_port();
 
         #[cfg(feature = "http3")]
-        let prefer_h3 = self.core.prefer_h3;
+        let strict_h3 = self.core.h3_mode.is_strict();
         #[cfg(not(feature = "http3"))]
-        let prefer_h3 = false;
+        let strict_h3 = false;
 
-        let opportunistic_quic = context.effective_protocol == ProtocolHint::Auto && !prefer_h3;
+        let opportunistic_quic = context.effective_protocol == ProtocolHint::Auto && !strict_h3;
         let allow_opportunistic_h3_fallback =
             opportunistic_quic && request.version() == Version::HTTP_11;
 
@@ -618,9 +665,9 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         }
 
         #[cfg(feature = "http3")]
-        let mut quic_connect_budget_exhausted = false;
+        let mut quic_connect_budget_exhausted = initial_quic_connect_budget_exhausted;
         #[cfg(feature = "http3")]
-        let mut granted_tcp_budget_reset = false;
+        let mut granted_tcp_budget_reset = initial_quic_connect_budget_exhausted;
         #[cfg(feature = "http3")]
         let mut failed_quic_endpoints: Vec<CanonicalEndpoint> = Vec::new();
         #[cfg(feature = "http3")]
@@ -762,6 +809,17 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                     error,
                                     authoritative_target_attempted,
                                 } => {
+                                    // An authoritative QUIC TLS certificate, alert, ALPN,
+                                    // or protocol failure fails closed instead of
+                                    // silently downgrading QUIC -> TCP on a later
+                                    // candidate or non-SVCB fallback, while still
+                                    // allowing untrusted Tier 1 glue failures to recover
+                                    // to Tier 2 authoritative addresses (RFC 9460 §7.3).
+                                    if authoritative_target_attempted
+                                        && !crate::h3_transport::permits_tcp_fallback(&error)
+                                    {
+                                        return Err(error);
+                                    }
                                     if cand.matches_authority(origin_host, origin_port)
                                         && authoritative_target_attempted
                                         && self

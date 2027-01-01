@@ -843,9 +843,9 @@ fn compio_custom_udp_socket_factory_supports_shared_and_exclusive_endpoints() {
     }
 
     impl H3UdpSocketFactory for CountingAsyncIoFactory {
-        fn bind_shared(&self, ip: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
+        fn bind_shared(&self, local: SocketAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
             self.shared_binds.fetch_add(1, Ordering::SeqCst);
-            let std_sock = UdpSocket::bind(SocketAddr::new(ip, 0))?;
+            let std_sock = UdpSocket::bind(local)?;
             Ok(Arc::from(crate::quic::wrap_async_io_udp_socket(std_sock)?))
         }
 

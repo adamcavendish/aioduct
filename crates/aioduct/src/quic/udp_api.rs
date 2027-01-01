@@ -179,14 +179,16 @@ pub trait H3UdpSocket: Send + Sync + Debug + 'static {
 /// HTTP/3 over an alternative datagram transport such as a user-space DPDK UDP
 /// stack or an in-memory simulated network.
 pub trait H3UdpSocketFactory: Send + Sync + 'static {
-    /// Bind a shared UDP socket for the requested local IP address.
+    /// Bind a shared UDP socket for the requested local socket address.
     ///
-    /// When `HttpEngineBuilder::local_address` is unset, aioduct calls this
-    /// once for IPv4 (`0.0.0.0`) and once for IPv6 (`::`). Returning an
+    /// `local.port()` is `0` for an OS/stack-assigned ephemeral port or a fixed
+    /// port configured via `HttpEngineBuilder::http3_local_port`. When
+    /// `HttpEngineBuilder::local_address` is unset, aioduct calls this once for
+    /// IPv4 (`0.0.0.0:<port>`) and once for IPv6 (`[::]:<port>`). Returning an
     /// [`io::Error`] with kind [`io::ErrorKind::AddrNotAvailable`] or
     /// [`io::ErrorKind::Unsupported`] indicates that the address family is
     /// unavailable on this transport.
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>>;
+    fn bind_shared(&self, local: SocketAddr) -> io::Result<Arc<dyn H3UdpSocket>>;
 
     /// Bind an exclusively owned UDP socket for a single outbound dial candidate.
     ///
@@ -201,7 +203,7 @@ pub trait H3UdpSocketFactory: Send + Sync + 'static {
 }
 
 impl<F: H3UdpSocketFactory + ?Sized> H3UdpSocketFactory for Arc<F> {
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
+    fn bind_shared(&self, local: SocketAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
         (**self).bind_shared(local)
     }
 

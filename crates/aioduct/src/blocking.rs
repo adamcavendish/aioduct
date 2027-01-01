@@ -422,6 +422,12 @@ impl<M: crate::mode::ExecutionMode, R: BlockingRuntime>
         self.inner.tls_info()
     }
 
+    /// Returns a snapshot of QUIC connection statistics captured when HTTP/3
+    /// response headers were received, or `None` for non-HTTP/3 responses.
+    pub fn quic_stats(&self) -> Option<&crate::QuicConnectionStats> {
+        self.inner.quic_stats()
+    }
+
     /// Returns a mutable reference to the response headers.
     pub fn headers_mut(&mut self) -> &mut HeaderMap {
         self.inner.headers_mut()

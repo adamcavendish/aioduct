@@ -561,9 +561,7 @@ mod tests {
             #[cfg(feature = "rustls")]
             tls: None,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_enabled: false,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            prefer_h3: false,
+            h3_mode: crate::http3::Http3Mode::Disabled,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             alt_svc_cache,
         }

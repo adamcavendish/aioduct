@@ -2099,7 +2099,7 @@ async fn engine_replays_non_idempotent_post_excluded_by_h3_goaway_on_replacement
     let client = crate::TokioClient::builder()
         .resolve("localhost", addr)
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -2507,7 +2507,7 @@ async fn dropping_unpolled_bodyless_h3_responses_preserves_pooled_connection() {
 
     let client = crate::TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .pool_max_connections_per_key(1)
         .timeout(Duration::from_secs(5))
@@ -2684,7 +2684,7 @@ async fn panicking_h3_request_body_isolates_stream_without_killing_pooled_connec
 
     let client = crate::TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .pool_max_connections_per_key(1)
         .timeout(Duration::from_secs(5))
@@ -2898,7 +2898,7 @@ async fn fresh_h3_connection_recovers_zero_byte_post_on_pre_submit_close_and_obs
     let retries = Arc::new(AtomicUsize::new(0));
     let client = crate::TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .observer(RetryRecorder(Arc::clone(&retries)))
@@ -3132,7 +3132,7 @@ async fn request_trailers_enforce_write_timeout_on_quic_flow_control_stall() {
 
     let client = crate::TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .write_timeout(Duration::from_millis(60))
         .timeout(Duration::from_secs(5))

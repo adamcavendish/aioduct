@@ -39,7 +39,7 @@ async fn tokio_managed_h3_discovery_timeout_does_not_restart_the_connect_budget(
         .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
             cert.to_vec(),
         )]))
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -94,7 +94,7 @@ async fn replace_handshake(wait: Duration) {
         .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
             cert.to_vec(),
         )]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .pool_max_connections_per_key(1)
         .pool_connection_wait_timeout(wait)
@@ -198,7 +198,7 @@ async fn drain(cap: usize) {
             Certificate::from_der(cert_a.to_vec()),
             Certificate::from_der(cert_b.to_vec()),
         ]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .pool_max_connections_per_key(cap)
         .pool_connection_wait_timeout(Duration::from_secs(4))

@@ -36,7 +36,8 @@ use crate::runtime::{
     TransportLifetime,
 };
 
-use super::{ForwardBuilder, ForwardDriverMode, ForwardH3Policy, send_prepared};
+use super::super::ForwardH3Policy;
+use super::{ForwardBuilder, ForwardDriverMode, send_prepared};
 
 #[derive(Clone)]
 enum ReadStep {

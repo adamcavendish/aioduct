@@ -1139,6 +1139,10 @@ mod native {
             self.zero_rtt_rejected
         }
 
+        pub(in crate::h3_transport) fn quic_stats(&self) -> crate::QuicConnectionStats {
+            crate::QuicConnectionStats::from_quinn(self.shared.connection.stats())
+        }
+
         pub(in crate::h3_transport) fn stop_sending(&mut self, code: H3ErrorCode) {
             if self.closed {
                 return;

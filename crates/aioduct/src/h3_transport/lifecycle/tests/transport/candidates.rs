@@ -129,7 +129,7 @@ async fn third_dial_waits_for_loser_socket_while_winner_keeps_streaming() {
                 fresh: server,
             })
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-            .http3(true)
+            .http3(crate::Http3Mode::Strict)
             .local_address(server.ip())
             .pool_max_connections_per_key(2)
             .pool_connection_wait_timeout(Duration::from_secs(10))
@@ -202,7 +202,7 @@ async fn cancel_dial_at_cap_one(already_waiting: bool) {
             .pool_max_connections_per_key(1)
             .pool_connection_wait_timeout(Duration::from_secs(10))
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-            .http3(true)
+            .http3(crate::Http3Mode::Strict)
             .build()
             .unwrap();
         let runtime = observe_sockets(&mut client);

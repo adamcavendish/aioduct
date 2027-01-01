@@ -14,11 +14,12 @@ async fn builder_http3_enable_then_disable() {
     install_crypto();
     let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
-        .http3(true)
-        .http3(false)
+        .http3(crate::Http3Mode::Strict)
+        .http3(crate::Http3Mode::Disabled)
         .build()
         .unwrap();
-    assert!(!client.inner.core.prefer_h3);
+    assert_eq!(client.inner.core.h3_mode, crate::Http3Mode::Disabled);
+    assert!(client.inner.h3_endpoint.is_none());
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -27,16 +28,13 @@ async fn builder_alt_svc_h3_enable_creates_endpoint() {
     install_crypto();
     let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
-        .alt_svc_h3(true)
+        .http3(crate::Http3Mode::AltSvc)
         .build()
         .unwrap();
-    assert!(
-        !client.inner.core.prefer_h3,
-        "alt_svc_h3 alone should not set prefer_h3"
-    );
+    assert_eq!(client.inner.core.h3_mode, crate::Http3Mode::AltSvc);
     assert!(
         client.inner.h3_endpoint.is_some(),
-        "alt_svc_h3(true) should create an h3 endpoint for opportunistic upgrade"
+        "Http3Mode::AltSvc should create an h3 endpoint for opportunistic upgrade"
     );
 }
 
@@ -46,14 +44,15 @@ async fn builder_alt_svc_h3_disable_clears_endpoint_without_prefer() {
     install_crypto();
     let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
-        .alt_svc_h3(true)
-        .alt_svc_h3(false)
+        .http3(crate::Http3Mode::AltSvc)
+        .http3(crate::Http3Mode::Disabled)
         .build()
         .unwrap();
     assert!(
         client.inner.h3_endpoint.is_none(),
-        "alt_svc_h3(false) without prefer_h3 should remove the endpoint"
+        "Http3Mode::Disabled should remove the endpoint"
     );
+    assert_eq!(client.inner.core.h3_mode, crate::Http3Mode::Disabled);
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -62,10 +61,10 @@ async fn builder_http3_enable_sets_prefer_and_endpoint() {
     install_crypto();
     let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .build()
         .unwrap();
-    assert!(client.inner.core.prefer_h3);
+    assert_eq!(client.inner.core.h3_mode, crate::Http3Mode::Strict);
     assert!(client.inner.h3_endpoint.is_some());
 }
 
@@ -75,10 +74,10 @@ async fn builder_http3_0rtt_enables_for_any_setter_order_and_is_noop_without_h3(
     install_crypto();
     let after_http3 = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .h3_zero_rtt(true)
         .build()
-        .expect("http3(true) followed by h3_zero_rtt(true) should succeed");
+        .expect("http3(Strict) followed by h3_zero_rtt(true) should succeed");
     assert!(
         after_http3
             .inner
@@ -90,9 +89,9 @@ async fn builder_http3_0rtt_enables_for_any_setter_order_and_is_noop_without_h3(
     let before_http3 = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .h3_zero_rtt(true)
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .build()
-        .expect("h3_zero_rtt(true) followed by http3(true) should succeed");
+        .expect("h3_zero_rtt(true) followed by http3(Strict) should succeed");
     assert!(
         before_http3
             .inner
@@ -103,10 +102,10 @@ async fn builder_http3_0rtt_enables_for_any_setter_order_and_is_noop_without_h3(
 
     let with_alt_svc = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
-        .alt_svc_h3(true)
+        .http3(crate::Http3Mode::AltSvc)
         .h3_zero_rtt(true)
         .build()
-        .expect("alt_svc_h3(true) + h3_zero_rtt(true) should succeed");
+        .expect("http3(AltSvc) + h3_zero_rtt(true) should succeed");
     assert!(
         with_alt_svc
             .inner
@@ -124,36 +123,29 @@ async fn builder_http3_0rtt_enables_for_any_setter_order_and_is_noop_without_h3(
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-#[tokio::test]
-async fn builder_alt_svc_h3_disable_keeps_endpoint_when_prefer_h3() {
+#[test]
+fn builder_http3_prefer_sets_prefer_mode_and_endpoint() {
     install_crypto();
     let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
-        .http3(true)
-        .alt_svc_h3(false)
+        .http3(crate::Http3Mode::Prefer)
         .build()
         .unwrap();
-    assert!(
-        client.inner.core.prefer_h3,
-        "prefer_h3 from http3(true) should persist"
-    );
-    assert!(
-        client.inner.h3_endpoint.is_some(),
-        "alt_svc_h3(false) should keep endpoint when prefer_h3 is set"
-    );
+    assert_eq!(client.inner.core.h3_mode, crate::Http3Mode::Prefer);
+    assert!(client.inner.h3_endpoint.is_some());
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn builder_http3_without_explicit_tls_uses_default_webpki() {
     install_crypto();
-    // http3(true) without calling .tls() first succeeds using default WebPKI roots.
+    // http3(Strict) without calling .tls() first succeeds using default WebPKI roots.
     let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .build()
-        .expect("http3(true) without explicit .tls() should use default WebPKI roots");
+        .expect("http3(Strict) without explicit .tls() should use default WebPKI roots");
     assert!(client.inner.h3_endpoint.is_some());
-    assert!(client.inner.core.prefer_h3);
+    assert_eq!(client.inner.core.h3_mode, crate::Http3Mode::Strict);
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -162,7 +154,7 @@ async fn builder_h3_zero_rtt_can_be_disabled_before_build() {
     install_crypto();
     let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .h3_zero_rtt(true)
         .h3_zero_rtt(false)
         .build()
@@ -1602,10 +1594,10 @@ async fn http3_convenience_constructors_configure_endpoint() {
     crate::tls::install_default_crypto_provider();
 
     let h3_client = crate::TokioClient::with_http3().unwrap();
-    assert!(h3_client.inner.core.prefer_h3);
+    assert_eq!(h3_client.inner.core.h3_mode, crate::Http3Mode::Strict);
     assert!(h3_client.inner.h3_endpoint.is_some());
 
     let alt_svc_client = crate::TokioClient::with_alt_svc_h3().unwrap();
-    assert!(!alt_svc_client.inner.core.prefer_h3);
+    assert_eq!(alt_svc_client.inner.core.h3_mode, crate::Http3Mode::AltSvc);
     assert!(alt_svc_client.inner.h3_endpoint.is_some());
 }

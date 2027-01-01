@@ -456,7 +456,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     {
         let mut resp = HttpEngineCore::retain_stream_permit(resp, method, &mut conn);
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        if self.core.h3_enabled && key.proxy_route != crate::pool::ProxyRoute::DIRECT {
+        if self.core.h3_mode.is_enabled() && key.proxy_route != crate::pool::ProxyRoute::DIRECT {
             resp.extensions_mut().insert(crate::client::ProxiedResponse);
         }
         if !self.core.no_connection_reuse {

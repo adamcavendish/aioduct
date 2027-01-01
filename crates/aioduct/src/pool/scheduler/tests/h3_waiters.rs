@@ -97,7 +97,7 @@ impl Wake for WaiterWake {
 fn client(physical: usize, streams: usize, lifetime: Option<Duration>) -> TestClient {
     let mut builder = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(physical)

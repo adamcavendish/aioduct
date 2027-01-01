@@ -498,7 +498,7 @@ async fn pooled_goaway(action: AfterGoaway) {
     let address = server.local_addr().unwrap();
     let client = TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)
@@ -684,7 +684,7 @@ async fn refused_opening_retries_one_shot_once_beside_live_sse() {
         let origin = format!("https://{}", server.local_addr().unwrap());
         let client = TokioClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-            .http3(true)
+            .http3(crate::Http3Mode::Strict)
             .retry(crate::RetryConfig::default().max_retries(0))
             .pool_max_connections_per_key(1)
             .pool_max_in_flight_requests_per_connection(3)

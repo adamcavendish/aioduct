@@ -25,7 +25,7 @@ async fn cancel_returned<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)

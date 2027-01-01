@@ -316,8 +316,9 @@ impl CanonicalEndpoint {
 /// HTTP/3 without being unconditionally rejected by HTTP/3 request validation.
 ///
 /// Requests carrying `Method::CONNECT`, an `Upgrade` header, or `OPTIONS *`
-/// cannot be expressed by aioduct's HTTP/3 sender and therefore stay on
-/// TLS-over-TCP when HTTP/3 is only opportunistic (`alt_svc_h3(true)`).
+/// cannot be expressed by aioduct's opportunistic HTTP/3 path and therefore stay
+/// on TLS-over-TCP under [`crate::Http3Mode::AltSvc`] and
+/// [`crate::Http3Mode::Prefer`].
 #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
 pub(crate) fn request_allows_opportunistic_h3(
     method: &Method,
@@ -349,21 +350,21 @@ impl ClientAlpnSupport {
     }
 }
 
-/// Client-side HTTP/3 availability and preference for a single `https://`
-/// request when planning RFC 9460 `HTTPS` service-binding candidates.
+/// Client-side HTTP/3 availability for a single `https://` request when
+/// planning RFC 9460 `HTTPS` service-binding ALPN intersections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Http3Mode {
+pub(crate) enum ServiceBindingHttp3Mode {
     /// HTTP/3 is unavailable or disallowed for this request (for example
-    /// `LocalMode`, no H3 endpoint, or `Upgrade`/`CONNECT`/`OPTIONS *`).
+    /// no H3 endpoint, or `Upgrade`/`CONNECT`/`OPTIONS *` under opportunistic modes).
     Disabled,
-    /// HTTP/3 is available opportunistically (`alt_svc_h3(true)`), with
-    /// TLS-over-TCP fallback permitted.
+    /// HTTP/3 is available alongside TLS-over-TCP fallback (`Http3Mode::AltSvc`
+    /// or `Http3Mode::Prefer`).
     #[cfg(any(feature = "http3", test, feature = "__fuzz"))]
     Opportunistic,
-    /// HTTP/3 is explicitly preferred (`http3(true)`): automatic requests stay
-    /// on QUIC and never silently downgrade to TLS-over-TCP via `HTTPS` RRs.
+    /// HTTP/3 is required (`Http3Mode::Strict`): automatic requests stay on
+    /// QUIC and never silently downgrade to TLS-over-TCP via `HTTPS` RRs.
     #[cfg(any(feature = "http3", test, feature = "__fuzz"))]
-    Preferred,
+    Strict,
 }
 
 /// Derive the client's allowed ALPN protocols for an `https://` request from
@@ -371,10 +372,10 @@ pub(crate) enum Http3Mode {
 /// ALPN list.
 pub(crate) fn client_alpn_support(
     effective_protocol: ProtocolHint,
-    h3_mode: Http3Mode,
+    h3_mode: ServiceBindingHttp3Mode,
     tls_alpn_protocols: &[Vec<u8>],
 ) -> ClientAlpnSupport {
-    let h3_available = h3_mode != Http3Mode::Disabled;
+    let h3_available = h3_mode != ServiceBindingHttp3Mode::Disabled;
     match effective_protocol {
         ProtocolHint::Http3 => ClientAlpnSupport {
             h3: h3_available,
@@ -393,12 +394,12 @@ pub(crate) fn client_alpn_support(
         },
         ProtocolHint::Auto | ProtocolHint::AdaptiveH2c => {
             #[cfg(any(feature = "http3", test, feature = "__fuzz"))]
-            let prefer_h3 = h3_mode == Http3Mode::Preferred;
+            let strict_h3 = h3_mode == ServiceBindingHttp3Mode::Strict;
             #[cfg(not(any(feature = "http3", test, feature = "__fuzz")))]
-            let prefer_h3 = false;
-            if prefer_h3 {
-                // `http3(true)` pins automatic HTTPS requests to QUIC and must
-                // not silently downgrade to TLS-over-TCP via HTTPS RRs.
+            let strict_h3 = false;
+            if strict_h3 {
+                // `Http3Mode::Strict` pins automatic HTTPS requests to QUIC and
+                // must not silently downgrade to TLS-over-TCP via HTTPS RRs.
                 ClientAlpnSupport {
                     h3: true,
                     h2: false,
@@ -535,29 +536,27 @@ pub(crate) fn plan_https_candidates(
     let mut candidates = Vec::new();
     let mut seen: HashSet<(ServiceBindingTransport, String, u16)> = HashSet::new();
 
-    // Reserve one slot for the RFC 9460 §3 `SHALL`-appended `alias_target`
+    // Reserve slot(s) for the RFC 9460 §3 `SHALL`-appended `alias_target`
     // endpoint when an alias chain was followed so ServiceMode records cannot
-    // crowd out the required alias fallback.
+    // crowd out the required alias fallback. Under `Prefer`, emit QUIC first
+    // followed by TLS-over-TCP fallback for the alias target.
     let valid_alias = answer
         .alias_target
         .as_deref()
         .filter(|_| origin_port != 0)
         .and_then(normalize_target_host)
         .and_then(|(dns_target, canonical)| {
-            let transport = if alias_prefers_quic && alpn_support.h3 {
-                Some(ServiceBindingTransport::Quic)
-            } else if alpn_support.allows_tls_tcp() {
-                Some(ServiceBindingTransport::TlsOverTcp)
-            } else {
-                None
-            };
-            transport.map(|t| (t, dns_target, canonical))
+            let mut transports = Vec::with_capacity(2);
+            if alias_prefers_quic && alpn_support.h3 {
+                transports.push(ServiceBindingTransport::Quic);
+            }
+            if alpn_support.allows_tls_tcp() {
+                transports.push(ServiceBindingTransport::TlsOverTcp);
+            }
+            (!transports.is_empty()).then_some((transports, dns_target, canonical))
         });
-    let service_mode_cap = if valid_alias.is_some() {
-        MAX_SERVICE_BINDING_CANDIDATES.saturating_sub(1)
-    } else {
-        MAX_SERVICE_BINDING_CANDIDATES
-    };
+    let alias_slots = valid_alias.as_ref().map_or(0, |(t, _, _)| t.len());
+    let service_mode_cap = MAX_SERVICE_BINDING_CANDIDATES.saturating_sub(alias_slots);
 
     for ep in ordered_endpoints(&answer.endpoints) {
         if candidates.len() >= service_mode_cap {
@@ -647,19 +646,22 @@ pub(crate) fn plan_https_candidates(
     //# append to the list of endpoints an endpoint consisting of the final
     //# value of $QNAME, the authority endpoint's port number, and no
     //# SvcParams.
-    if let Some((transport, dns_target, canonical)) = valid_alias
-        && candidates.len() < MAX_SERVICE_BINDING_CANDIDATES
-        && seen.insert((transport, canonical.clone(), origin_port))
-    {
-        candidates.push(ServiceBindingCandidate {
-            transport,
-            dns_target,
-            canonical_host: canonical,
-            port: origin_port,
-            ipv4_hints: Vec::new(),
-            ipv6_hints: Vec::new(),
-            is_alt_svc: false,
-        });
+    if let Some((transports, dns_target, canonical)) = valid_alias {
+        for transport in transports {
+            if candidates.len() < MAX_SERVICE_BINDING_CANDIDATES
+                && seen.insert((transport, canonical.clone(), origin_port))
+            {
+                candidates.push(ServiceBindingCandidate {
+                    transport,
+                    dns_target: dns_target.clone(),
+                    canonical_host: canonical.clone(),
+                    port: origin_port,
+                    ipv4_hints: Vec::new(),
+                    ipv6_hints: Vec::new(),
+                    is_alt_svc: false,
+                });
+            }
+        }
     }
 
     candidates
@@ -994,14 +996,14 @@ pub(crate) mod fuzz_harness {
     use crate::{ServiceBindingAnswer, ServiceEndpoint};
 
     use super::{
-        AltSvcHttpsDecision, CanonicalEndpoint, Http3Mode, MAX_SERVICE_BINDING_CANDIDATES,
-        ServiceBindingEligibilityInput, ServiceBindingLookupDisposition, ServiceBindingTransport,
-        Tier2DeadlineState, Tier2ResolveDisposition, classify_service_binding_lookup_error,
-        classify_tier2_resolve_error, client_alpn_support, filter_untried_addrs,
-        is_dns_not_found_error, is_dns_nxdomain, plan_alt_svc_h3_candidates, plan_https_candidates,
-        request_allows_opportunistic_h3, select_additional_addrs, select_hint_addrs,
-        should_propagate_candidate_error, should_propagate_candidate_error_with_protection,
-        should_query_https_service_binding,
+        AltSvcHttpsDecision, CanonicalEndpoint, MAX_SERVICE_BINDING_CANDIDATES,
+        ServiceBindingEligibilityInput, ServiceBindingHttp3Mode, ServiceBindingLookupDisposition,
+        ServiceBindingTransport, Tier2DeadlineState, Tier2ResolveDisposition,
+        classify_service_binding_lookup_error, classify_tier2_resolve_error, client_alpn_support,
+        filter_untried_addrs, is_dns_not_found_error, is_dns_nxdomain, plan_alt_svc_h3_candidates,
+        plan_https_candidates, request_allows_opportunistic_h3, select_additional_addrs,
+        select_hint_addrs, should_propagate_candidate_error,
+        should_propagate_candidate_error_with_protection, should_query_https_service_binding,
     };
 
     fn take_u8(data: &mut &[u8]) -> u8 {
@@ -1068,12 +1070,12 @@ pub(crate) mod fuzz_harness {
             5 => ProtocolHint::H2c,
             _ => ProtocolHint::AdaptiveH2c,
         };
-        let h3_mode = match (proto_byte >> 3) & 3 {
-            0 => Http3Mode::Disabled,
-            1 => Http3Mode::Opportunistic,
-            _ => Http3Mode::Preferred,
+        let (h3_mode, alias_prefers_quic) = match (proto_byte >> 3) & 3 {
+            0 => (ServiceBindingHttp3Mode::Disabled, false),
+            1 => (ServiceBindingHttp3Mode::Opportunistic, false),
+            2 => (ServiceBindingHttp3Mode::Opportunistic, true),
+            _ => (ServiceBindingHttp3Mode::Strict, true),
         };
-        let prefer_h3 = h3_mode == Http3Mode::Preferred;
         let tls_alpn: Vec<Vec<u8>> = match (proto_byte >> 5) & 3 {
             0 => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             1 => vec![b"http/1.1".to_vec()],
@@ -1081,7 +1083,7 @@ pub(crate) mod fuzz_harness {
             _ => Vec::new(),
         };
         let alpn_support = client_alpn_support(hint, h3_mode, &tls_alpn);
-        if h3_mode == Http3Mode::Disabled {
+        if h3_mode == ServiceBindingHttp3Mode::Disabled {
             assert!(!alpn_support.h3);
         }
 
@@ -1289,7 +1291,7 @@ pub(crate) mod fuzz_harness {
         answer.service_unavailable = take_u8(&mut data) & 1 != 0;
 
         let base_key = PoolKey::new(Scheme::HTTPS, Authority::from_static("origin.example"));
-        let planned = plan_https_candidates(&answer, origin_port, alpn_support, prefer_h3);
+        let planned = plan_https_candidates(&answer, origin_port, alpn_support, alias_prefers_quic);
         assert!(planned.len() <= MAX_SERVICE_BINDING_CANDIDATES);
         let mut seen = HashSet::new();
         for cand in &planned {
@@ -1642,7 +1644,7 @@ mod tests {
         //#     regard to the SVCB ALPN set.
         let support = client_alpn_support(
             ProtocolHint::Auto,
-            Http3Mode::Opportunistic,
+            ServiceBindingHttp3Mode::Opportunistic,
             &default_tls_alpn(),
         );
         let cands = plan_https_candidates(&answer, 443, support, false);
@@ -1653,8 +1655,11 @@ mod tests {
         assert_eq!(cands[0].canonical_host, "example.com");
 
         // Without H3 enabled: only TLS/TCP is planned
-        let tcp_only =
-            client_alpn_support(ProtocolHint::Auto, Http3Mode::Disabled, &default_tls_alpn());
+        let tcp_only = client_alpn_support(
+            ProtocolHint::Auto,
+            ServiceBindingHttp3Mode::Disabled,
+            &default_tls_alpn(),
+        );
         let cands_tcp = plan_https_candidates(&answer, 443, tcp_only, false);
         assert_eq!(cands_tcp.len(), 1);
         assert_eq!(cands_tcp[0].transport, ServiceBindingTransport::TlsOverTcp);
@@ -1694,8 +1699,11 @@ mod tests {
         //# 4.  If one or more "compatible" (Section 8) ServiceMode records are
         //#     returned, these represent the alternative endpoints.  Sort the
         //#     records by ascending SvcPriority.
-        let auto =
-            client_alpn_support(ProtocolHint::Auto, Http3Mode::Disabled, &default_tls_alpn());
+        let auto = client_alpn_support(
+            ProtocolHint::Auto,
+            ServiceBindingHttp3Mode::Disabled,
+            &default_tls_alpn(),
+        );
         let cands = plan_https_candidates(&answer, 443, auto, false);
         let hosts: Vec<&str> = cands.iter().map(|c| c.canonical_host.as_str()).collect();
         assert_eq!(
@@ -1717,7 +1725,7 @@ mod tests {
 
         let h2_only = client_alpn_support(
             ProtocolHint::Http2,
-            Http3Mode::Opportunistic,
+            ServiceBindingHttp3Mode::Opportunistic,
             &default_tls_alpn(),
         );
         let cands = plan_https_candidates(&answer, 443, h2_only, false);
@@ -1726,8 +1734,11 @@ mod tests {
         assert_eq!(cands[0].port, 9443);
 
         // Auto accepts ep_default via default `http/1.1` (and sends full TLS ALPN).
-        let auto =
-            client_alpn_support(ProtocolHint::Auto, Http3Mode::Disabled, &default_tls_alpn());
+        let auto = client_alpn_support(
+            ProtocolHint::Auto,
+            ServiceBindingHttp3Mode::Disabled,
+            &default_tls_alpn(),
+        );
         let cands_auto = plan_https_candidates(&answer, 443, auto, false);
         assert_eq!(cands_auto.len(), 2);
         assert_eq!(cands_auto[0].canonical_host, "h1-only.example");
@@ -1747,8 +1758,11 @@ mod tests {
         opt_ech.ech = Some(vec![0, 6, 0xfe, 0x0d, 0, 2, 1, 2]);
         answer.endpoints.push(opt_ech);
 
-        let auto =
-            client_alpn_support(ProtocolHint::Auto, Http3Mode::Disabled, &default_tls_alpn());
+        let auto = client_alpn_support(
+            ProtocolHint::Auto,
+            ServiceBindingHttp3Mode::Disabled,
+            &default_tls_alpn(),
+        );
         let cands = plan_https_candidates(&answer, 443, auto, false);
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].canonical_host, "ech-optional.example");
@@ -1791,8 +1805,11 @@ mod tests {
         //# The "port" SvcParamKey defines the TCP or UDP port that should be
         //# used to reach this alternative endpoint.  If this key is not present,
         //# clients SHALL use the authority endpoint's port number.
-        let auto =
-            client_alpn_support(ProtocolHint::Auto, Http3Mode::Disabled, &default_tls_alpn());
+        let auto = client_alpn_support(
+            ProtocolHint::Auto,
+            ServiceBindingHttp3Mode::Disabled,
+            &default_tls_alpn(),
+        );
         let cands = plan_https_candidates(&answer, 443, auto, false);
         assert_eq!(cands.len(), 2);
         assert_eq!(cands[0].canonical_host, "edge.example");
@@ -1802,7 +1819,7 @@ mod tests {
     }
 
     #[test]
-    fn prefer_h3_never_plans_tcp_candidates_and_aliases_over_quic() {
+    fn strict_h3_never_plans_tcp_candidates_and_aliases_over_quic() {
         let mut answer = ServiceBindingAnswer::empty();
         let mut ep = ServiceEndpoint::new(1, "edge.example.");
         ep.alpn = vec![b"h2".to_vec(), b"h3".to_vec()];
@@ -1812,7 +1829,7 @@ mod tests {
 
         let support = client_alpn_support(
             ProtocolHint::Auto,
-            Http3Mode::Preferred,
+            ServiceBindingHttp3Mode::Strict,
             &default_tls_alpn(),
         );
         let cands = plan_https_candidates(&answer, 443, support, true);
@@ -1823,6 +1840,37 @@ mod tests {
         assert_eq!(cands[1].transport, ServiceBindingTransport::Quic);
         assert_eq!(cands[1].canonical_host, "alias.example");
         assert_eq!(cands[1].port, 443);
+    }
+
+    #[test]
+    fn prefer_h3_plans_quic_before_tcp_and_falls_back_on_alias_targets() {
+        let mut answer = ServiceBindingAnswer::empty();
+        let mut ep = ServiceEndpoint::new(1, "edge.example.");
+        ep.alpn = vec![b"h2".to_vec(), b"h3".to_vec()];
+        ep.port = Some(8443);
+        answer.endpoints.push(ep);
+        answer.alias_target = Some("alias.example.".to_owned());
+
+        let support = client_alpn_support(
+            ProtocolHint::Auto,
+            ServiceBindingHttp3Mode::Opportunistic,
+            &default_tls_alpn(),
+        );
+        assert!(support.h3 && support.h2 && support.http11);
+        let cands = plan_https_candidates(&answer, 443, support, true);
+        assert_eq!(cands.len(), 4);
+        assert_eq!(cands[0].transport, ServiceBindingTransport::Quic);
+        assert_eq!(cands[0].canonical_host, "edge.example");
+        assert_eq!(cands[0].port, 8443);
+        assert_eq!(cands[1].transport, ServiceBindingTransport::TlsOverTcp);
+        assert_eq!(cands[1].canonical_host, "edge.example");
+        assert_eq!(cands[1].port, 8443);
+        assert_eq!(cands[2].transport, ServiceBindingTransport::Quic);
+        assert_eq!(cands[2].canonical_host, "alias.example");
+        assert_eq!(cands[2].port, 443);
+        assert_eq!(cands[3].transport, ServiceBindingTransport::TlsOverTcp);
+        assert_eq!(cands[3].canonical_host, "alias.example");
+        assert_eq!(cands[3].port, 443);
     }
 
     #[test]
@@ -2145,7 +2193,7 @@ mod tests {
         assert_eq!(
             client_alpn_support(
                 ProtocolHint::Http3,
-                Http3Mode::Opportunistic,
+                ServiceBindingHttp3Mode::Opportunistic,
                 &default_tls_alpn()
             ),
             ClientAlpnSupport {
@@ -2157,7 +2205,7 @@ mod tests {
         assert_eq!(
             client_alpn_support(
                 ProtocolHint::Http3,
-                Http3Mode::Disabled,
+                ServiceBindingHttp3Mode::Disabled,
                 &default_tls_alpn()
             ),
             ClientAlpnSupport {
@@ -2169,7 +2217,7 @@ mod tests {
         assert_eq!(
             client_alpn_support(
                 ProtocolHint::Http1,
-                Http3Mode::Preferred,
+                ServiceBindingHttp3Mode::Strict,
                 &default_tls_alpn()
             ),
             ClientAlpnSupport {
@@ -2181,7 +2229,7 @@ mod tests {
         assert_eq!(
             client_alpn_support(
                 ProtocolHint::AutoHttp1,
-                Http3Mode::Preferred,
+                ServiceBindingHttp3Mode::Strict,
                 &default_tls_alpn()
             ),
             ClientAlpnSupport {
@@ -2191,7 +2239,11 @@ mod tests {
             }
         );
         assert_eq!(
-            client_alpn_support(ProtocolHint::Auto, Http3Mode::Disabled, &h1_only_tls),
+            client_alpn_support(
+                ProtocolHint::Auto,
+                ServiceBindingHttp3Mode::Disabled,
+                &h1_only_tls
+            ),
             ClientAlpnSupport {
                 h3: false,
                 h2: false,
@@ -2199,7 +2251,11 @@ mod tests {
             }
         );
         assert_eq!(
-            client_alpn_support(ProtocolHint::Auto, Http3Mode::Disabled, &h2_only_tls),
+            client_alpn_support(
+                ProtocolHint::Auto,
+                ServiceBindingHttp3Mode::Disabled,
+                &h2_only_tls
+            ),
             ClientAlpnSupport {
                 h3: false,
                 h2: true,
@@ -2207,7 +2263,11 @@ mod tests {
             }
         );
         assert_eq!(
-            client_alpn_support(ProtocolHint::Auto, Http3Mode::Disabled, &empty_tls),
+            client_alpn_support(
+                ProtocolHint::Auto,
+                ServiceBindingHttp3Mode::Disabled,
+                &empty_tls
+            ),
             ClientAlpnSupport {
                 h3: false,
                 h2: false,
@@ -2236,7 +2296,7 @@ mod tests {
 
         let support = client_alpn_support(
             ProtocolHint::Auto,
-            Http3Mode::Opportunistic,
+            ServiceBindingHttp3Mode::Opportunistic,
             &default_tls_alpn(),
         );
         let cands = plan_https_candidates(&answer, 443, support, false);
@@ -2399,8 +2459,11 @@ mod tests {
         }
         answer.alias_target = Some("alias-final.example.".to_owned());
 
-        let support =
-            client_alpn_support(ProtocolHint::Auto, Http3Mode::Disabled, &default_tls_alpn());
+        let support = client_alpn_support(
+            ProtocolHint::Auto,
+            ServiceBindingHttp3Mode::Disabled,
+            &default_tls_alpn(),
+        );
         let cands = plan_https_candidates(&answer, 443, support, false);
         assert_eq!(cands.len(), MAX_SERVICE_BINDING_CANDIDATES);
         let last = cands.last().unwrap();

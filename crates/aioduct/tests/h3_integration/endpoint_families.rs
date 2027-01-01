@@ -11,7 +11,7 @@ async fn mapped_dns_result_uses_ipv4_preference_and_original_tls_name() {
     for family in [AddressFamily::Ipv4Only, AddressFamily::Ipv6Only] {
         let client = aioduct::TokioClient::builder()
             .tls(tls.clone())
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .resolve_to_addrs("localhost", &[mapped])
             .address_family(family)
             .timeout(Duration::from_secs(5))
@@ -42,7 +42,7 @@ async fn unavailable_explicit_local_address_fails_at_build() {
     };
     let result = aioduct::TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .local_address(local)
         .build();
     assert!(matches!(result, Err(aioduct::AioductError::Io(e)) if e.kind() == expected.kind()));
@@ -56,7 +56,7 @@ async fn literal_uses_its_transport_family_even_with_opposite_dns_preference() {
         for remote in [v4, mapped] {
             let response = aioduct::TokioClient::builder()
                 .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-                .http3(true)
+                .http3(aioduct::Http3Mode::Strict)
                 .local_address(mapped.ip())
                 .address_family(AddressFamily::Ipv6Only)
                 .pool_max_connections_per_key(limit)
@@ -108,7 +108,7 @@ async fn shared_endpoints_race_both_families_and_accept_an_ipv6_literal() {
             .await;
         let client = aioduct::TokioClient::builder()
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .resolve_to_addrs("race.test", &[sink.local_addr().unwrap(), peer])
             .timeout(Duration::from_secs(5))
             .build()
@@ -127,7 +127,7 @@ async fn shared_endpoints_race_both_families_and_accept_an_ipv6_literal() {
         if winning.is_ipv6() {
             let client = aioduct::TokioClient::builder()
                 .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-                .http3(true)
+                .http3(aioduct::Http3Mode::Strict)
                 .local_address(v6)
                 .address_family(AddressFamily::Ipv4Only)
                 .timeout(Duration::from_secs(5))
@@ -152,7 +152,7 @@ async fn different_origins_on_client_clones_share_the_ipv4_source_socket() {
     let second = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let client = aioduct::TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .resolve("a.test", first.local_addr().unwrap())
         .resolve("b.test", second.local_addr().unwrap())
@@ -200,7 +200,7 @@ async fn mismatched_local_socket_family_returns_addr_not_available() {
     for limit in [0, 1] {
         let client = aioduct::TokioClient::builder()
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
             .pool_max_connections_per_key(limit)
             .timeout(Duration::from_secs(5))
@@ -274,7 +274,7 @@ fn tokio_shared_h3_builds_outside_runtime_attaches_lazily_and_handles_concurrent
     let bad_local = "192.0.2.247".parse::<IpAddr>().unwrap();
     if let Err(expected) = std::net::UdpSocket::bind((bad_local, 0)) {
         let err = aioduct::TokioClient::builder()
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .local_address(bad_local)
             .build()
             .unwrap_err();
@@ -288,7 +288,7 @@ fn tokio_shared_h3_builds_outside_runtime_attaches_lazily_and_handles_concurrent
     let h3_client = aioduct::TokioClient::builder()
         .add_root_certificates(&[Certificate::from_der(h3_cert.to_vec())])
         .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()
@@ -300,7 +300,7 @@ fn tokio_shared_h3_builds_outside_runtime_attaches_lazily_and_handles_concurrent
             Certificate::from_der(tcp_cert.to_vec()),
         ])
         .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .http3_config(super::loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()
@@ -466,7 +466,7 @@ fn blocking_tokio_client_http3_reuses_quic_connection_and_alt_svc_upgrades() {
     let inner = aioduct::TokioClient::builder()
         .add_root_certificates(&[Certificate::from_der(h3_cert.to_vec())])
         .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![h3_addr]) })
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()
@@ -506,7 +506,7 @@ fn blocking_tokio_client_http3_reuses_quic_connection_and_alt_svc_upgrades() {
             Certificate::from_der(h3_cert.to_vec()),
             Certificate::from_der(tcp_cert.to_vec()),
         ])
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .http3_config(super::loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()
@@ -537,7 +537,7 @@ fn blocking_tokio_client_http3_reuses_quic_connection_and_alt_svc_upgrades() {
         .add_root_certificates(&[Certificate::from_der(h3_cert.to_vec())])
         .resolve("localhost", h3_addr)
         .pool_max_connections_per_key(1)
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()

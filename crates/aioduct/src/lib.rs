@@ -333,14 +333,15 @@ pub use dns::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use forward::ForwardBuilder;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-pub use http3::Http3Config;
+pub use http3::{Http3Config, Http3CongestionControl, Http3Mode};
 #[cfg(not(target_arch = "wasm32"))]
 pub use mode::{ChunkDownloadMode, ChunkParallelMode, ChunkSinkMode, EngineMode};
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 pub use quic::wrap_h3_udp_socket;
 #[cfg(not(target_arch = "wasm32"))]
 pub use quic::{
-    EcnCodepoint, H3UdpSender, H3UdpSocket, H3UdpSocketFactory, UdpRecvMeta, UdpTransmit,
+    EcnCodepoint, H3UdpSender, H3UdpSocket, H3UdpSocketFactory, QuicConnectionStats, QuicUdpStats,
+    UdpRecvMeta, UdpTransmit,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use request::RequestBuilder;

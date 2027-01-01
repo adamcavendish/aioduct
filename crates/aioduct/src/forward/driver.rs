@@ -313,17 +313,7 @@ where
 {
     /// Execute the forwarded request.
     pub async fn send(self) -> Result<Response, AioductError> {
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        let h3_policy = if self.client.inner.core.prefer_h3 {
-            ForwardH3Policy::Preferred
-        } else if self.client.inner.core.h3_enabled {
-            ForwardH3Policy::Enabled
-        } else {
-            ForwardH3Policy::Disabled
-        };
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let h3_policy = ForwardH3Policy::Disabled;
-
+        let h3_policy = ForwardH3Policy::from_engine(self.client);
         let prepared = self.prepare_request(h3_policy, |body| Box::pin(body))?;
         send_prepared(prepared).await
     }
@@ -379,17 +369,7 @@ where
 {
     /// Execute the forwarded request.
     pub async fn send(self) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        let h3_policy = if self.client.inner.core.prefer_h3 {
-            ForwardH3Policy::Preferred
-        } else if self.client.inner.core.h3_enabled {
-            ForwardH3Policy::Enabled
-        } else {
-            ForwardH3Policy::Disabled
-        };
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let h3_policy = ForwardH3Policy::Disabled;
-
+        let h3_policy = ForwardH3Policy::from_engine(self.client);
         let prepared = self.prepare_request(h3_policy, |body| Box::pin(body))?;
         send_prepared(prepared).await
     }

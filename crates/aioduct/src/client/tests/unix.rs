@@ -111,7 +111,7 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
                 lookups.fetch_add(1, Ordering::Relaxed);
                 async move { Ok(vec![([127, 0, 0, 1], request.port).into()]) }
             })
-            .alt_svc_h3(true)
+            .http3(crate::Http3Mode::AltSvc)
             .timeout(Duration::from_secs(3))
     };
     let mut engine = builder().build().unwrap();
@@ -129,7 +129,7 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
     // Switch this test client (with its real warmed pool) to fixed Unix routing.
     let mut peer = UnixPeer::start(&["/preferred", "/cached", "/redirect", "/local", "/next"]);
     engine.inner_mut().core.unix_socket = Some(peer.path.clone());
-    engine.inner_mut().core.prefer_h3 = true;
+    engine.inner_mut().core.h3_mode = crate::http3::Http3Mode::Strict;
     let response = engine
         .get(&format!("{url}/preferred"))
         .unwrap()
@@ -138,7 +138,7 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
         .unwrap();
     assert_eq!(response.version(), http::Version::HTTP_11);
     assert_eq!(response.text().await.unwrap(), "Unix");
-    engine.inner_mut().core.prefer_h3 = false;
+    engine.inner_mut().core.h3_mode = crate::http3::Http3Mode::AltSvc;
     let mut advertisement = http::HeaderMap::new();
     advertisement.insert(
         http::header::ALT_SVC,

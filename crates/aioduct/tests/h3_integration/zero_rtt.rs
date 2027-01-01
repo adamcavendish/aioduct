@@ -174,7 +174,7 @@ async fn h3_zero_rtt_happy_path_shared_exclusive_and_alt_svc() {
         });
 
         let mut builder = build_trusted_client_builder(&cert_der, addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true);
         if finite_cap {
             builder = builder
@@ -291,7 +291,7 @@ async fn h3_zero_rtt_happy_path_shared_exclusive_and_alt_svc() {
                 Certificate::from_der(h3_cert.to_vec()),
             ]))
             .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![tcp_addr]) })
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .h3_zero_rtt(true)
             .http3_config(loopback_quic_config())
             .timeout(Duration::from_secs(5))
@@ -385,7 +385,7 @@ async fn h3_zero_rtt_rejection_recovers_transparently_on_same_1rtt_connection() 
 
     // Deliberately NO RetryConfig and single in-flight stream cap (verifies H3Lease_1 refund).
     let client = build_trusted_client_builder(&cert_der, addr)
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .h3_zero_rtt(true)
         .pool_max_in_flight_requests_per_connection(1)
         .build()
@@ -548,7 +548,7 @@ async fn h3_zero_rtt_425_too_early_retries_once_at_1rtt_and_preserves_retry_budg
             .initial_backoff(Duration::from_millis(5))
             .max_backoff(Duration::from_millis(5));
         let client = build_trusted_client_builder(&cert_der, addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .retry(retry_cfg)
             .build()
@@ -649,7 +649,7 @@ async fn h3_zero_rtt_425_too_early_retries_once_at_1rtt_and_preserves_retry_budg
         });
 
         let client = build_trusted_client_builder(&cert_der, addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .build()
             .unwrap();
@@ -737,7 +737,7 @@ async fn h3_zero_rtt_never_sends_unsafe_methods_oneshot_bodies_or_publishes_earl
         });
 
         let client = build_trusted_client_builder(&cert_der, addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .build()
             .unwrap();
@@ -882,7 +882,7 @@ async fn h3_zero_rtt_never_sends_unsafe_methods_oneshot_bodies_or_publishes_earl
         });
 
         let client = build_trusted_client_builder(&cert_der, proxy_addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .build()
             .unwrap();
@@ -1013,7 +1013,7 @@ async fn h3_zero_rtt_post_handshake_settings_violation_enforces_rfc9114_and_rfc9
         });
 
         let client = build_trusted_client_builder(&cert_der, addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .build()
             .unwrap();
@@ -1101,7 +1101,7 @@ async fn h3_zero_rtt_session_store_is_isolated_from_tcp_tls() {
             Certificate::from_der(h3_cert.to_vec()),
         ]))
         .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![tcp_addr]) })
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .h3_zero_rtt(true)
         .http3_config(loopback_quic_config())
         .timeout(Duration::from_secs(5))
@@ -1230,7 +1230,7 @@ async fn h3_zero_rtt_resigns_rfc9421_signatures_on_rejection_and_425() {
     };
 
     let client = build_trusted_client_builder(&cert_der, addr)
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .h3_zero_rtt(true)
         .message_signature(sig_cfg, signer)
         .build()
@@ -1330,7 +1330,7 @@ async fn h3_zero_rtt_forward_builder_never_initiates_0rtt_and_preserves_early_da
     });
 
     let client = build_trusted_client_builder(&cert_der, addr)
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .h3_zero_rtt(true)
         .build()
         .unwrap();
@@ -1435,7 +1435,7 @@ async fn h3_zero_rtt_connect_timeout_aborts_udp_blackhole_and_allows_slow_header
         });
 
         let client = build_trusted_client_builder(&cert_der, proxy_addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .connect_timeout(Duration::from_millis(180))
             .timeout(Duration::from_secs(5))
@@ -1512,7 +1512,7 @@ async fn h3_zero_rtt_connect_timeout_aborts_udp_blackhole_and_allows_slow_header
         });
 
         let client = build_trusted_client_builder(&cert_der, addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .connect_timeout(Duration::from_millis(180))
             .timeout(Duration::from_secs(5))
@@ -1582,7 +1582,7 @@ async fn h3_zero_rtt_graceful_close_425_retry_config_and_active_slot_accounting(
         });
 
         let client = build_trusted_client_builder(&cert_der, addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .no_connection_reuse()
             .build()
@@ -1700,7 +1700,7 @@ async fn h3_zero_rtt_graceful_close_425_retry_config_and_active_slot_accounting(
             .initial_backoff(Duration::from_millis(120))
             .max_backoff(Duration::from_millis(120));
         let client = build_trusted_client_builder(&cert_der, addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .retry(retry_cfg)
             .build()
@@ -1800,7 +1800,7 @@ fn blocking_tokio_h3_zero_rtt_accept_and_reject() {
     });
 
     let inner = build_trusted_client_builder(&cert_der, addr)
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .h3_zero_rtt(true)
         // Evict idle connections between blocking calls so each step dials fresh
         // without requiring a background runtime poll while the caller thread sleeps.

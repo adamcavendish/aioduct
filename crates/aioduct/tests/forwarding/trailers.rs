@@ -627,7 +627,7 @@ async fn forward_h1_request_to_h3_strips_forbidden_and_forwards_safe_trailers() 
     .await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .build()
         .unwrap();
     let request = Request::builder()
@@ -698,7 +698,7 @@ async fn forward_request_trailers_to_h3_complete_when_early_response_races_them(
     .await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .build()
         .unwrap();
     let mut trailers = HeaderMap::new();
@@ -761,7 +761,7 @@ async fn forward_h1_forbidden_only_request_trailer_to_h3_is_sanitized_and_native
     .await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .build()
         .unwrap();
 
@@ -842,7 +842,7 @@ async fn forward_response_trailers_from_h3_preserve_safe_fields_for_h2_and_h3() 
         .await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .build()
         .unwrap();
     for downstream_version in [http::Version::HTTP_2, http::Version::HTTP_3] {

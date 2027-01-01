@@ -404,7 +404,7 @@ impl ForwardDispatchPlan {
         }
 
         let allow_h3 = h3_policy.allows_h3();
-        let prefer_h3 = h3_policy.prefers_h3();
+        let strict_h3 = h3_policy.is_strict_h3();
 
         egress = match mode {
             ForwardMode::H1Upgrade => match egress {
@@ -418,7 +418,7 @@ impl ForwardDispatchPlan {
             },
             ForwardMode::ExtendedConnect => match egress {
                 EgressProtocol::Negotiated => {
-                    if prefer_h3 && scheme == Scheme::HTTPS {
+                    if strict_h3 && scheme == Scheme::HTTPS {
                         EgressProtocol::Http3
                     } else {
                         EgressProtocol::Http2
@@ -436,13 +436,13 @@ impl ForwardDispatchPlan {
         };
 
         // Ordinary CONNECT has protocol-specific tunnel handoff semantics.
-        // Without an explicit HTTP/3 preference, retain the universally
-        // supported H1 form rather than negotiating opportunistic H3.
+        // Without strict HTTP/3 mode, retain the universally supported H1 form
+        // rather than negotiating opportunistic H3.
         if mode == ForwardMode::Normal
             && parts.method == http::Method::CONNECT
             && egress == EgressProtocol::Negotiated
         {
-            egress = if prefer_h3 && scheme == Scheme::HTTPS {
+            egress = if strict_h3 && scheme == Scheme::HTTPS {
                 EgressProtocol::Http3
             } else {
                 EgressProtocol::Http1

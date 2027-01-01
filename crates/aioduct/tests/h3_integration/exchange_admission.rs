@@ -51,7 +51,7 @@ async fn hold_only_quic_stream(max_waiters: usize) -> HeldQuicRequest {
     .await;
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)
@@ -280,7 +280,7 @@ async fn first_h3_request_counts_with_zero_wait_and_with_unlimited_physical_capa
         let (server, count, release) = gated_sse_server().await;
         let client = TokioClient::builder()
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .pool_max_connections_per_key(physical)
             .pool_max_in_flight_requests_per_connection(1)
             .build()
@@ -334,7 +334,7 @@ async fn abandoned_stream_stays_charged_beside_a_live_response() {
     .await;
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)
@@ -369,7 +369,7 @@ async fn exhausted_h3_connection_serves_its_waiter_on_a_fresh_connection_after_s
     let wait_timeout = Duration::from_secs(3);
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
@@ -423,7 +423,7 @@ async fn queued_h3_requests_keep_their_order_across_connection_retirement() {
     let (server, count, release) = gated_sse_server().await;
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
@@ -466,7 +466,7 @@ async fn h3_rotates_at_the_default_or_explicit_exchange_limit() {
         let mut builder = TokioClient::builder()
             .timeout(Duration::from_secs(5))
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .http3_config(super::loopback_quic_config());
         if let Some(max) = configured {
             builder = builder.pool_max_in_flight_requests_per_connection(max);
@@ -525,7 +525,7 @@ async fn finite_h3_budget_reuses_remaining_slots_then_retires_without_a_waiter()
     .await;
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)
@@ -566,7 +566,7 @@ async fn one_shot_post_completes_beside_live_sse_on_the_same_connection() {
     let (server, count, release) = gated_sse_server().await;
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .retry(aioduct::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)
@@ -610,7 +610,7 @@ async fn forwarded_streaming_post_uses_a_fresh_connection_beside_live_sse() {
     let origin = format!("https://{server}");
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .pool_max_connections_per_key(2)
         .pool_max_in_flight_requests_per_connection(2)
         .timeout(Duration::from_secs(5))
@@ -673,7 +673,7 @@ async fn response_eof_keeps_a_detached_upload_live_while_a_fresh_dial_waits() {
     .await;
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)

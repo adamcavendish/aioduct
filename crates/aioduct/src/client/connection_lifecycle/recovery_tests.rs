@@ -815,7 +815,7 @@ async fn version_fallback_redials_with_http11_when_the_borrowed_sender_goes_stal
     let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .observer(observer)
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .alt_svc_h3(true)
+        .http3(crate::Http3Mode::AltSvc)
         .pool_max_connections_per_key(1)
         .timeout(std::time::Duration::from_secs(5))
         .build()

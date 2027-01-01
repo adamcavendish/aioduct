@@ -37,7 +37,7 @@ async fn parked_after_upload<R: RuntimePoll, C: crate::runtime::ConnectorSend + 
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .build()
         .unwrap();
     let (started, uploading) = oneshot::channel();
@@ -116,7 +116,7 @@ fn capped_client<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>(
 ) -> crate::HttpEngine<R, C> {
     crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(25)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)

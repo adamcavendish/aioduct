@@ -905,7 +905,7 @@ async fn single_slot_admits_waiter_after_quic_driver_loss() {
             ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
         let mut client = crate::TokioClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-            .http3(true)
+            .http3(crate::Http3Mode::Strict)
             .pool_max_connections_per_key(1)
             .pool_connection_wait_timeout(Duration::from_secs(3))
             .build()

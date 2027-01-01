@@ -627,7 +627,7 @@ fn h3_extended_connect_and_cross_version_forwarding_work() {
         false,
         None,
         false,
-        super::super::ForwardH3Policy::Preferred,
+        super::super::ForwardH3Policy::Strict,
         true,
         Some("websocket"),
         http::Version::HTTP_3,

@@ -714,7 +714,7 @@ pub(super) enum ForwardH3Policy {
     #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
     Enabled,
     #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
-    Preferred,
+    Strict,
 }
 
 impl ForwardH3Policy {
@@ -724,15 +724,35 @@ impl ForwardH3Policy {
     }
 
     #[inline]
-    pub(super) const fn prefers_h3(self) -> bool {
+    pub(super) const fn is_strict_h3(self) -> bool {
         #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
         {
-            matches!(self, Self::Preferred)
+            matches!(self, Self::Strict)
         }
         #[cfg(not(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz")))]
         {
             let _ = self;
             false
+        }
+    }
+}
+
+impl ForwardH3Policy {
+    pub(super) fn from_engine<R, C, O: crate::observer::Observer, M: ExecutionMode>(
+        client: &crate::client::HttpEngine<R, C, O, M>,
+    ) -> Self {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        {
+            match client.inner.core.h3_mode {
+                crate::http3::Http3Mode::Strict => Self::Strict,
+                crate::http3::Http3Mode::AltSvc | crate::http3::Http3Mode::Prefer => Self::Enabled,
+                crate::http3::Http3Mode::Disabled => Self::Disabled,
+            }
+        }
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        {
+            let _ = client;
+            Self::Disabled
         }
     }
 }

@@ -104,9 +104,7 @@ fn empty_core_with_clock(clock: crate::clock::LazyMonoClock) -> HttpEngineCore<(
         #[cfg(feature = "rustls")]
         tls: None,
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        h3_enabled: false,
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        prefer_h3: false,
+        h3_mode: crate::http3::Http3Mode::Disabled,
         #[cfg(all(feature = "http3", feature = "rustls"))]
         alt_svc_cache,
     }
@@ -4896,7 +4894,7 @@ fn execute_machine_caches_alt_svc_and_ignores_421_and_proxied_in_send_and_local_
 
     fn run<M: ExecutionMode>() {
         let mut core = empty_core();
-        core.h3_enabled = true;
+        core.h3_mode = crate::http3::Http3Mode::AltSvc;
         let uri: Uri = "https://origin.example/alt".parse().unwrap();
         let origin = PoolOrigin::new(http::uri::Scheme::HTTPS, uri.authority().unwrap());
 
