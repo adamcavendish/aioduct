@@ -1,0 +1,11 @@
+[advisories]
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained with no security advisory; migration to rustls-pki-types PEM parsing is tracked separately" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

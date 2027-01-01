@@ -1,0 +1,26 @@
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        actions/*: ref-pin
+        Swatinem/rust-cache: ref-pin
+        benchmark-action/github-action-benchmark: ref-pin
+        codecov/codecov-action: ref-pin
+        dtolnay/rust-toolchain: ref-pin
+        taiki-e/install-action: ref-pin
+        "*": hash-pin
+
+  excessive-permissions:
+    ignore:
+      - nightly.yml
+      - release.yml
+
+  template-injection:
+    ignore:
+      - nightly.yml
+      - release.yml
+
+  unpinned-images:
+    ignore:
+      - nightly.yml
+      - release.yml
