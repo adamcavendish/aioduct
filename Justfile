@@ -4,8 +4,9 @@ default:
 
 all_features_ring := "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dnssec,dot,doh,doh3,doq,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
 all_features_aws_lc_rs := "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dnssec,dot,doh,doh3,doq,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
-wasmtime_features_smol_ring := "wasmtime,smol,rustls,rustls-ring"
-wasmtime_features_compio_ring := "wasmtime,compio,rustls,rustls-ring"
+tokio_features_ring := "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dnssec,dot,doh,doh3,doq,blocking,tokio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+smol_features_ring := "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dnssec,dot,doh,doh3,doq,blocking,smol,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+compio_features_aws_lc_rs := "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dnssec,dot,doh,doh3,doq,blocking,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
 fuzz_features := "__internal-no-runtime,__fuzz,dns,json,charset,gzip,deflate,brotli,zstd"
 
 # ---------- Build ----------
@@ -22,46 +23,64 @@ build-workspace:
 build-all:
     cargo build -p aioduct --features {{ all_features_ring }}
     cargo build -p aioduct --features {{ all_features_aws_lc_rs }}
-    cargo build -p aioduct --features {{ wasmtime_features_smol_ring }}
-    cargo build -p aioduct --features {{ wasmtime_features_compio_ring }}
+    cargo build -p aioduct --features {{ smol_features_ring }}
+    cargo build -p aioduct --features {{ compio_features_aws_lc_rs }}
 
 # Check MSRV (1.97)
 msrv:
     cargo +1.97.0 check -p aioduct --features {{ all_features_ring }}
     cargo +1.97.0 check -p aioduct --features {{ all_features_aws_lc_rs }}
-    cargo +1.97.0 check -p aioduct --features {{ wasmtime_features_smol_ring }}
-    cargo +1.97.0 check -p aioduct --features {{ wasmtime_features_compio_ring }}
+    cargo +1.97.0 check -p aioduct --features {{ smol_features_ring }}
+    cargo +1.97.0 check -p aioduct --features {{ compio_features_aws_lc_rs }}
 
 # ---------- Lint ----------
 
-# Run clippy across selected feature combinations
+# Run clippy across symmetric isolated feature combinations
 clippy:
     cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime -- -D warnings
     cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime,doq,rustls-ring -- -D warnings
     cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime,doh3,rustls-ring -- -D warnings
-    cargo clippy -p aioduct --features tokio              --all-targets -- -D warnings
-    cargo clippy -p aioduct --features smol               --all-targets -- -D warnings
-    cargo clippy -p aioduct --features compio             --all-targets -- -D warnings
-    cargo clippy -p aioduct --features tokio,dns          --all-targets -- -D warnings
-    cargo clippy -p aioduct --features tokio,dnssec,rustls-ring --all-targets -- -D warnings
-    cargo clippy -p aioduct --features smol,dns           --all-targets -- -D warnings
-    cargo clippy -p aioduct --features compio,dns         --all-targets -- -D warnings
-    cargo clippy -p aioduct --features compio,dnssec,rustls-aws-lc-rs --all-targets -- -D warnings
-    cargo clippy -p aioduct --features tokio,doq,rustls-ring         --all-targets -- -D warnings
-    cargo clippy -p aioduct --features tokio,doh3,rustls-ring        --all-targets -- -D warnings
-    cargo clippy -p aioduct --features smol,dot,doh,doh3,doq,rustls-ring   --all-targets -- -D warnings
-    cargo clippy -p aioduct --features compio,dot,doh,doh3,doq,rustls-aws-lc-rs --all-targets -- -D warnings
-    cargo clippy -p aioduct --features tokio,rustls,rustls-ring       --all-targets -- -D warnings
-    cargo clippy -p aioduct --features smol,rustls,rustls-ring        --all-targets -- -D warnings
-    cargo clippy -p aioduct --features tokio,json         --all-targets -- -D warnings
-    cargo clippy -p aioduct --features tokio,rustls,rustls-ring,json  --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio                             --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,blocking                    --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,json                        --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,dns                         --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,dnssec,rustls-ring          --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,rustls,rustls-ring          --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,http3,rustls,rustls-ring    --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,doq,rustls-ring             --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,doh3,rustls-ring            --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,dot,doh,rustls-ring         --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,wasmtime,rustls,rustls-ring --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol                              --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,blocking                     --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,json                         --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,dns                          --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,dnssec,rustls-ring           --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,rustls,rustls-ring           --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,http3,rustls,rustls-ring     --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,doq,rustls-ring              --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,doh3,rustls-ring             --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,dot,doh,rustls-ring          --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,wasmtime,rustls,rustls-ring  --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio                                  --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,blocking                         --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,json                             --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,dns                              --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,dnssec,rustls-aws-lc-rs          --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,rustls,rustls-aws-lc-rs          --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,http3,rustls,rustls-aws-lc-rs    --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,doq,rustls-aws-lc-rs             --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,doh3,rustls-aws-lc-rs            --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,dot,doh,rustls-aws-lc-rs         --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,wasmtime,rustls,rustls-aws-lc-rs --all-targets -- -D warnings
 
 # Run clippy with every compatible all-feature provider set
 clippy-all:
     cargo clippy -p aioduct --features {{ all_features_ring }} --all-targets -- -D warnings
+    cargo clippy -p aioduct --features {{ tokio_features_ring }} --all-targets -- -D warnings
+    cargo clippy -p aioduct --features {{ smol_features_ring }} --all-targets -- -D warnings
     cargo clippy -p aioduct --features {{ all_features_aws_lc_rs }} --all-targets -- -D warnings
-    cargo clippy -p aioduct --features {{ wasmtime_features_smol_ring }} --all-targets -- -D warnings
-    cargo clippy -p aioduct --features {{ wasmtime_features_compio_ring }} --all-targets -- -D warnings
+    cargo clippy -p aioduct --features {{ compio_features_aws_lc_rs }} --all-targets -- -D warnings
     cargo clippy -p aioduct --lib --no-default-features --features {{ fuzz_features }} -- -D warnings
     cargo clippy -p aioduct-cli --all-targets -- -D warnings
     cargo clippy -p aioduct-cli --no-default-features --features __fuzz --all-targets -- -D warnings
@@ -102,8 +121,8 @@ test:
 test-all:
     cargo nextest run -p aioduct --features {{ all_features_ring }}
     cargo nextest run -p aioduct --features {{ all_features_aws_lc_rs }}
-    cargo nextest run -p aioduct --features {{ wasmtime_features_smol_ring }}
-    cargo nextest run -p aioduct --features {{ wasmtime_features_compio_ring }}
+    cargo nextest run -p aioduct --features {{ smol_features_ring }}
+    cargo nextest run -p aioduct --features {{ compio_features_aws_lc_rs }}
 
 # Run tests with a specific feature set
 test-features features:
@@ -121,6 +140,10 @@ check-docs-links:
 check-feature-docs:
     cargo xtask check-feature-docs
 
+# Verify CI and Justfile runtime symmetry across tokio, smol, and compio
+check-ci-symmetry:
+    cargo xtask check-ci-symmetry
+
 # Verify pure Sans-IO module boundaries and root `#![forbid(unsafe_code)]`
 check-sans-io-boundaries:
     cargo xtask check-sans-io-boundaries
@@ -128,6 +151,7 @@ check-sans-io-boundaries:
 # Run xtask unit tests and fast workspace documentation/feature/boundary gates
 check-gates:
     cargo test -p xtask
+    cargo xtask check-ci-symmetry
     cargo xtask check-docs-links
     cargo xtask check-feature-docs
     cargo xtask check-sans-io-boundaries
@@ -166,15 +190,21 @@ check-test-matrix-baseline dir:
         --baseline-features {{ all_features_ring }} \
         --baseline-json "{{ dir }}/nextest-matrix-ring.json"
     cargo xtask check-test-matrix \
-        --features {{ wasmtime_features_smol_ring }} \
-        --json "{{ dir }}/nextest-matrix-wasmtime-smol-ring.json" \
+        --features {{ smol_features_ring }} \
+        --json "{{ dir }}/nextest-matrix-smol-ring.json" \
         --baseline-features {{ all_features_ring }} \
         --baseline-json "{{ dir }}/nextest-matrix-ring.json"
     cargo xtask check-test-matrix \
-        --features {{ wasmtime_features_compio_ring }} \
-        --json "{{ dir }}/nextest-matrix-wasmtime-compio-ring.json" \
+        --features {{ compio_features_aws_lc_rs }} \
+        --json "{{ dir }}/nextest-matrix-compio-aws-lc-rs.json" \
         --baseline-features {{ all_features_ring }} \
         --baseline-json "{{ dir }}/nextest-matrix-ring.json"
+    cargo xtask check-test-matrix \
+        --features {{ all_features_ring }} \
+        --json "{{ dir }}/nextest-matrix-ring.json" \
+        --check-tokio-budget \
+        --isolated-json "{{ dir }}/nextest-matrix-smol-ring.json" \
+        --isolated-json "{{ dir }}/nextest-matrix-compio-aws-lc-rs.json"
 
 # Verify multi-runtime contract test matrix and baseline parity across every CI feature set
 [env('CARGO_INCREMENTAL', '0')]
@@ -185,8 +215,8 @@ check-test-matrix-all:
     trap 'rm -rf "${tmp_dir}"' EXIT
     cargo xtask check-test-matrix --features "{{ all_features_ring }}" --write-json "${tmp_dir}/nextest-matrix-ring.json"
     cargo xtask check-test-matrix --features "{{ all_features_aws_lc_rs }}" --write-json "${tmp_dir}/nextest-matrix-aws-lc-rs.json"
-    cargo xtask check-test-matrix --features "{{ wasmtime_features_smol_ring }}" --write-json "${tmp_dir}/nextest-matrix-wasmtime-smol-ring.json"
-    cargo xtask check-test-matrix --features "{{ wasmtime_features_compio_ring }}" --write-json "${tmp_dir}/nextest-matrix-wasmtime-compio-ring.json"
+    cargo xtask check-test-matrix --features "{{ smol_features_ring }}" --write-json "${tmp_dir}/nextest-matrix-smol-ring.json"
+    cargo xtask check-test-matrix --features "{{ compio_features_aws_lc_rs }}" --write-json "${tmp_dir}/nextest-matrix-compio-aws-lc-rs.json"
     just check-test-matrix-baseline "${tmp_dir}"
 
 # Run WASI-P2 unit tests under wasmtime

@@ -99,7 +99,7 @@ pub(crate) use transport_impl::connect_h3_local;
 use transport_impl::prepare_h3_with_group;
 #[cfg(all(
     test,
-    any(feature = "tokio", feature = "compio"),
+    any(feature = "tokio", feature = "smol", feature = "compio"),
     feature = "http3",
     feature = "rustls"
 ))]
@@ -1323,7 +1323,7 @@ mod transport_impl {
         Arc::new(config)
     }
 
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(crate) fn quic_client_config(
         tls_config: Arc<rustls::ClientConfig>,
     ) -> Result<quinn_proto::ClientConfig, AioductError> {
