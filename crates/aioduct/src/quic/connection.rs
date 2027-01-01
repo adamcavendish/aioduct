@@ -31,13 +31,12 @@ use quinn_proto::{
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use rustls::pki_types::CertificateDer;
 
+use super::QuinnInstantBridge;
 #[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
 use super::compio_udp::CompioUdpSocket;
 use super::driver_state::{Driver, DriverRole, HandleOwner, SocketOperation, should_record_io};
 use super::endpoint::{EndpointCore, LocalUdpSocket, QuicDatagram};
-use super::runtime::{
-    BoxUnitFuture, LocalBoxUnitFuture, LocalQuicRuntime, QuicRuntime, QuinnInstantBridge,
-};
+use super::runtime::{BoxUnitFuture, LocalBoxUnitFuture, LocalQuicRuntime, QuicRuntime};
 use super::stream::{
     FinishRejection, QuicChunk, QuicRecvStream, QuicSendStream, ReadRejection, RecvState,
     WriteRejection,

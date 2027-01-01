@@ -37,7 +37,7 @@ use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -91,13 +91,14 @@ pub(super) async fn connect_doh3<T: DnsTransport>(
     tls_server_name: &str,
     tls_config: &DnsTlsConfig,
     idle_timeout: Duration,
+    timeline: Timeline,
 ) -> Result<EstablishedDnsQuic<T>, DnsError> {
     let client_config = build_dns_quic_client_config(
         tls_config.doh3_client_config(),
         doh3_transport_config(idle_timeout),
         DOH3_ALPN,
     )?;
-    connect_dns_quic::<T>(server_addr, tls_server_name, client_config)
+    connect_dns_quic::<T>(server_addr, tls_server_name, client_config, timeline)
         .await
         .map_err(map_doh3_quic_error)
 }
@@ -199,8 +200,8 @@ struct Doh3MuxShared {
     queued: VecDeque<PendingDoh3Query>,
     cancelled: Vec<u64>,
     driver_waker: Option<Waker>,
-    last_server_activity: Instant,
-    last_dns_activity: Instant,
+    last_server_activity: MonoTime,
+    last_dns_activity: MonoTime,
     active_streams: usize,
     usable_idle_window: Duration,
     stream_credit_exhausted: bool,
@@ -224,7 +225,7 @@ impl Doh3MuxHandle {
     /// Returns `true` while this DoH3 connection is open, unretired (no
     /// `GOAWAY` or eviction), has available bidirectional stream credit, and
     /// its idle time remains sufficiently below the negotiated idle timeout.
-    pub(super) fn is_usable(&self, now: Instant) -> bool {
+    pub(super) fn is_usable(&self, now: MonoTime) -> bool {
         let shared = self.shared.lock();
         !shared.closed
             && !shared.retire_requested
@@ -338,8 +339,8 @@ where
     E: FnOnce(u64) + 'static,
 {
     let id = next_pool_id();
-    let created_at = T::now();
-    let timeline = Timeline::new(created_at);
+    let timeline = established.timeline;
+    let created_at = timeline.at(T::now());
     let clamped_local_idle = clamp_dns_quic_idle_timeout(idle_timeout);
     let effective_idle = established
         .proto
@@ -368,8 +369,7 @@ where
         timeline,
         idle_timeout: effective_idle,
         max_in_flight: max_in_flight.max(1),
-        last_activity: MonoTime::ZERO,
-        last_dns_instant: created_at,
+        last_activity: created_at,
         shutdown: Some(ShutdownSubscription::new(shutdown)),
         on_evict: Some(on_evict),
     };
@@ -391,7 +391,6 @@ where
     idle_timeout: Duration,
     max_in_flight: usize,
     last_activity: MonoTime,
-    last_dns_instant: Instant,
     shutdown: Option<ShutdownSubscription>,
     on_evict: Option<E>,
 }
@@ -429,8 +428,7 @@ struct PooledDoh3Handler<T: DnsTransport> {
     max_in_flight: usize,
     idle_timeout: Duration,
     last_activity: MonoTime,
-    last_dns_instant: Instant,
-    published_dns_instant: Instant,
+    published_dns_activity: MonoTime,
     published_active_streams: usize,
     idle_sleep: Option<Pin<Box<SleepUntilMono<T>>>>,
     consecutive_stream_resets: u32,
@@ -461,21 +459,20 @@ impl<T: DnsTransport> PooledDoh3Handler<T> {
         shared.retire_requested = true;
     }
 
-    fn record_dns_activity(&mut self, now: Instant) {
-        self.last_activity = self.last_activity.max(self.timeline.at(now));
-        self.last_dns_instant = self.last_dns_instant.max(now);
+    fn record_dns_activity(&mut self, now: MonoTime) {
+        self.last_activity = self.last_activity.max(now);
         self.idle_sleep = None;
     }
 
     fn publish_dns_activity_if_changed(&mut self) {
         let active_streams = self.active.len();
-        if self.last_dns_instant != self.published_dns_instant
+        if self.last_activity != self.published_dns_activity
             || active_streams != self.published_active_streams
         {
             let mut shared = self.shared.lock();
-            shared.last_dns_activity = self.last_dns_instant;
+            shared.last_dns_activity = self.last_activity;
             shared.active_streams = active_streams;
-            self.published_dns_instant = self.last_dns_instant;
+            self.published_dns_activity = self.last_activity;
             self.published_active_streams = active_streams;
         }
     }
@@ -487,7 +484,12 @@ impl<T: DnsTransport> PooledDoh3Handler<T> {
         }
     }
 
-    fn apply_cancellations(&mut self, proto: &mut DnsQuicProto, cancelled: Vec<u64>, now: Instant) {
+    fn apply_cancellations(
+        &mut self,
+        proto: &mut DnsQuicProto,
+        cancelled: Vec<u64>,
+        now: MonoTime,
+    ) {
         let cancel_code = h3_code_varint(H3ErrorCode::H3_REQUEST_CANCELLED);
         for cancel_id in cancelled {
             self.deferred.retain(|q| q.query_id != cancel_id);
@@ -511,7 +513,7 @@ impl<T: DnsTransport> PooledDoh3Handler<T> {
         }
     }
 
-    fn handle_goaway(&mut self, proto: &mut DnsQuicProto, last_stream_id: u64, now: Instant) {
+    fn handle_goaway(&mut self, proto: &mut DnsQuicProto, last_stream_id: u64, now: MonoTime) {
         //= references/rfc/rfc9114.txt#section-5.2
         //# Upon receipt of a GOAWAY frame, if the client has already sent
         //# requests with a stream ID greater than or equal to the identifier
@@ -557,7 +559,7 @@ impl<T: DnsTransport> PooledDoh3Handler<T> {
     fn drive_peer_uni(
         &mut self,
         proto: &mut DnsQuicProto,
-        now: Instant,
+        now: MonoTime,
     ) -> ControlFlow<Doh3DriverExit> {
         match drive_all_peer_uni_streams(proto, &mut self.h3, &mut self.peer_uni_ids_scratch) {
             Ok(Some(goaway_id)) => {
@@ -569,7 +571,7 @@ impl<T: DnsTransport> PooledDoh3Handler<T> {
         }
     }
 
-    fn admit_deferred(&mut self, proto: &mut DnsQuicProto, now: Instant) {
+    fn admit_deferred(&mut self, proto: &mut DnsQuicProto, now: MonoTime) {
         // RFC 9114 §§3.2, 6.2.1: do not open request streams until the client
         // HTTP/3 control stream + SETTINGS preface has been written.
         if !self.control.is_ready() {
@@ -719,7 +721,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoh3Handler<T> {
         &mut self,
         proto: &mut DnsQuicProto,
         cx: &mut Context<'_>,
-        now: Instant,
+        now: MonoTime,
     ) -> ControlFlow<Self::Output> {
         if self.shutdown.poll_triggered(cx) {
             return ControlFlow::Break(Doh3DriverExit::Graceful);
@@ -794,7 +796,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoh3Handler<T> {
         &mut self,
         proto: &mut DnsQuicProto,
         event: StreamEvent,
-        now: Instant,
+        now: MonoTime,
     ) -> ControlFlow<Self::Output> {
         self.sync_server_activity(proto);
         match event {
@@ -1016,7 +1018,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoh3Handler<T> {
         &mut self,
         proto: &mut DnsQuicProto,
         error: DnsError,
-        now: Instant,
+        now: MonoTime,
     ) -> Self::Output {
         // Drain any buffered peer unidirectional frames (`GOAWAY` or
         // protocol violations) that arrived in the same flight as
@@ -1043,7 +1045,12 @@ where
     /// drain completion, retirement, resolver shutdown, peer closure, or
     /// protocol/transport error.
     pub(super) async fn run(mut self) {
-        let Some(EstablishedDnsQuic { sock, proto }) = self.established.take() else {
+        let Some(EstablishedDnsQuic {
+            sock,
+            proto,
+            timeline,
+        }) = self.established.take()
+        else {
             return;
         };
         let Some(shutdown) = self.shutdown.take() else {
@@ -1068,8 +1075,7 @@ where
             max_in_flight: self.max_in_flight,
             idle_timeout: self.idle_timeout,
             last_activity: self.last_activity,
-            last_dns_instant: self.last_dns_instant,
-            published_dns_instant: self.last_dns_instant,
+            published_dns_activity: self.last_activity,
             published_active_streams: 0,
             idle_sleep: None,
             consecutive_stream_resets: 0,
@@ -1079,6 +1085,7 @@ where
         let mut session = CloseOnDropQuic::<T> {
             sock,
             proto,
+            timeline,
             close_code: h3_code_varint(H3ErrorCode::H3_NO_ERROR),
             closed: false,
         };
@@ -1106,7 +1113,13 @@ where
             on_evict: self.on_evict.take(),
         };
 
-        let exit = drive_dns_quic::<T, _>(&session.sock, &mut session.proto, &mut handler).await;
+        let exit = drive_dns_quic::<T, _>(
+            &session.sock,
+            &mut session.proto,
+            session.timeline,
+            &mut handler,
+        )
+        .await;
 
         drop(retire_guard);
 
@@ -1119,6 +1132,7 @@ where
                 close_and_flush_dns_quic::<T>(
                     &session.sock,
                     &mut session.proto,
+                    session.timeline,
                     h3_code_varint(H3ErrorCode::H3_NO_ERROR),
                     b"idle or shutdown",
                 )
@@ -1136,6 +1150,7 @@ where
                 close_and_flush_dns_quic::<T>(
                     &session.sock,
                     &mut session.proto,
+                    session.timeline,
                     session.close_code,
                     reason.as_bytes(),
                 )
@@ -1148,6 +1163,7 @@ where
                 flush_pending_transmits::<T>(
                     &session.sock,
                     &mut session.proto,
+                    session.timeline,
                     MAX_CLOSE_FLUSH_PACKETS,
                 )
                 .await;
@@ -1173,6 +1189,7 @@ where
             close_and_try_flush_dns_quic_sync::<T>(
                 &est.sock,
                 &mut est.proto,
+                est.timeline,
                 h3_code_varint(H3ErrorCode::H3_NO_ERROR),
                 b"unpolled driver dropped",
             );
@@ -1254,5 +1271,69 @@ mod tests {
             is_retryable_doh3_connection_error(&bad_status, ConnReuse::Reused),
             RetryDisposition::Terminal
         );
+    }
+
+    #[test]
+    fn doh3_mux_handle_is_usable_evaluates_virtual_mono_time_boundaries() {
+        let origin = MonoTime::ZERO.plus(Duration::from_secs(1_000));
+        let usable_window = compute_usable_quic_idle_window(Duration::from_secs(10)); // 9s
+        let shared = Arc::new(Mutex::new(Doh3MuxShared {
+            queued: VecDeque::new(),
+            cancelled: Vec::new(),
+            driver_waker: None,
+            last_server_activity: origin,
+            last_dns_activity: origin,
+            active_streams: 0,
+            usable_idle_window: usable_window,
+            stream_credit_exhausted: false,
+            retire_requested: false,
+            closed: false,
+        }));
+        let handle = Doh3MuxHandle {
+            id: 1,
+            shared: Arc::clone(&shared),
+        };
+
+        // Concurrent sample slightly earlier than `origin` saturates to 0s -> usable.
+        assert!(handle.is_usable(origin.minus(Duration::from_millis(5))));
+        assert!(handle.is_usable(origin));
+        assert!(handle.is_usable(origin.plus(Duration::from_secs(8) + Duration::from_millis(999))));
+
+        // At and beyond `usable_idle_window` (9s) -> unusable when idle.
+        assert!(!handle.is_usable(origin.plus(Duration::from_secs(9))));
+        assert!(!handle.is_usable(MonoTime::MAX));
+
+        // Active stream keeps connection usable while `last_server_activity` is
+        // still fresh even if `last_dns_activity` aged past `usable_idle_window`.
+        {
+            let mut guard = shared.lock();
+            guard.active_streams = 1;
+            guard.last_server_activity = origin.plus(Duration::from_secs(5));
+        }
+        assert!(handle.is_usable(origin.plus(Duration::from_secs(10))));
+        // Once `last_server_activity` ages past `usable_idle_window`, unusable even with active stream.
+        assert!(!handle.is_usable(origin.plus(Duration::from_secs(14))));
+
+        // Stream-credit exhaustion, retirement (including GOAWAY), and close each flip usability off immediately.
+        {
+            let mut guard = shared.lock();
+            guard.active_streams = 0;
+            guard.last_server_activity = origin;
+            guard.last_dns_activity = origin;
+            guard.stream_credit_exhausted = true;
+        }
+        assert!(!handle.is_usable(origin));
+
+        shared.lock().stream_credit_exhausted = false;
+        assert!(handle.is_usable(origin));
+        handle.retire();
+        assert!(!handle.is_usable(origin));
+
+        {
+            let mut guard = shared.lock();
+            guard.retire_requested = false;
+            guard.closed = true;
+        }
+        assert!(!handle.is_usable(origin));
     }
 }

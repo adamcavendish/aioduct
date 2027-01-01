@@ -4026,6 +4026,7 @@ mod doq_pool_tests {
         RuntimeBucket, create_and_install_doq_mux, execute_pooled_doq,
     };
     use super::MemoryDuplex;
+    use crate::core::time::Timeline;
     use crate::dns::config::{NameServer, NameServerProtocol, ValidatedTlsServerName};
     use crate::dns::doq_proto::encode_doq_query_frame;
     use crate::dns::driver::doq::exchange_doq_framed;
@@ -4419,6 +4420,7 @@ mod doq_pool_tests {
                     &sni,
                     &client_tls,
                     Duration::from_secs(30),
+                    Timeline::new(FakeRuntime::now()),
                 ))
                 .unwrap();
             let (retired_handle, retired_driver) = new_doq_mux(
@@ -4804,6 +4806,7 @@ mod doq_pool_tests {
                     &sni,
                     &client_tls,
                     Duration::from_secs(30),
+                    Timeline::new(FakeRuntime::now()),
                 ))
                 .unwrap();
             let (handle, driver) = new_doq_mux(
@@ -4901,12 +4904,14 @@ mod doq_pool_tests {
             let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
             let sni = virtual_sni();
             let idle_target = MAX_SLEEP_SEGMENT + Duration::from_secs(30);
+            let timeline = Timeline::new(FakeRuntime::now());
             let est = rt
                 .block_on(connect_doq::<VirtualUdpTransport>(
                     addr,
                     &sni,
                     &client_tls,
                     idle_target,
+                    timeline,
                 ))
                 .unwrap();
             let (handle, driver) =
@@ -4916,7 +4921,7 @@ mod doq_pool_tests {
             FakeRuntime::spawn_send(driver.run());
             rt.run_until_stalled();
             assert!(!evicted.load(Ordering::SeqCst));
-            assert!(handle.is_usable(FakeRuntime::now()));
+            assert!(handle.is_usable(timeline.at(FakeRuntime::now())));
 
             // Advance by exactly MAX_SLEEP_SEGMENT (24 days): must segment
             // cleanly without premature eviction!
@@ -4931,7 +4936,7 @@ mod doq_pool_tests {
                 evicted.load(Ordering::SeqCst),
                 "DoqMuxDriver must evict cleanly once composite idle deadline elapses"
             );
-            assert!(!handle.is_usable(FakeRuntime::now()));
+            assert!(!handle.is_usable(timeline.at(FakeRuntime::now())));
         });
 
         // 3. RFC 9250 §5.8 stream-credit exhaustion: when a server advertises
@@ -4962,12 +4967,14 @@ mod doq_pool_tests {
             let evicted_cb = Arc::clone(&evicted);
             let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
             let sni = virtual_sni();
+            let timeline = Timeline::new(FakeRuntime::now());
             let est = rt
                 .block_on(connect_doq::<VirtualUdpTransport>(
                     addr,
                     &sni,
                     &client_tls,
                     Duration::from_secs(30),
+                    timeline,
                 ))
                 .unwrap();
             let (handle, driver) = new_doq_mux(
@@ -4979,14 +4986,14 @@ mod doq_pool_tests {
             );
             FakeRuntime::spawn_send(driver.run());
             rt.run_until_stalled();
-            assert!(handle.is_usable(FakeRuntime::now()));
+            assert!(handle.is_usable(timeline.at(FakeRuntime::now())));
 
             {
                 let mut stalled_fut =
                     std::pin::pin!(handle.send_query(framed_doq_query(0x91), ConnReuse::Fresh));
                 assert!(rt.poll_until_stalled(stalled_fut.as_mut()).is_pending());
                 assert!(
-                    !handle.is_usable(FakeRuntime::now()),
+                    !handle.is_usable(timeline.at(FakeRuntime::now())),
                     "stream-credit-exhausted handle with zero active streams must immediately become unusable"
                 );
                 // Concurrent `send_query` racing on the exhausted handle MUST
@@ -5039,12 +5046,14 @@ mod doq_pool_tests {
             let shutdown = Arc::new(ShutdownSignal::new());
             let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
             let sni = virtual_sni();
+            let timeline = Timeline::new(FakeRuntime::now());
             let est = rt
                 .block_on(connect_doq::<VirtualUdpTransport>(
                     addr,
                     &sni,
                     &client_tls,
                     Duration::from_secs(30),
+                    timeline,
                 ))
                 .unwrap();
             let (handle, driver) = new_doq_mux(
@@ -5067,7 +5076,7 @@ mod doq_pool_tests {
                 });
             }
             rt.run_until_stalled();
-            assert!(!handle.is_usable(FakeRuntime::now()));
+            assert!(!handle.is_usable(timeline.at(FakeRuntime::now())));
             assert!(deferred_res.lock().is_none());
 
             // Eviction/retirement immediately unblocks the stalled deferred query.
@@ -5117,6 +5126,7 @@ mod doq_pool_tests {
                     &sni,
                     &client_tls,
                     Duration::from_secs(30),
+                    Timeline::new(FakeRuntime::now()),
                 ))
                 .unwrap();
             let (handle, driver) = new_doq_mux(
@@ -5191,6 +5201,7 @@ mod doq_pool_tests {
                     &sni,
                     &client_tls,
                     Duration::from_secs(30),
+                    Timeline::new(FakeRuntime::now()),
                 ))
                 .unwrap();
             let (handle, driver) = new_doq_mux(
@@ -5278,6 +5289,7 @@ mod doh3_pool_tests {
         RuntimeBucket, create_and_install_doh3_mux, execute_pooled_doh3,
     };
     use super::MemoryDuplex;
+    use crate::core::time::Timeline;
     use crate::dns::config::{ValidatedDohEndpoint, parse_doh_endpoint_url};
     use crate::dns::driver::doh3::{doh3_transport_config, exchange_doh3};
     use crate::dns::driver::quic::virtual_quic_test::{
@@ -5623,12 +5635,14 @@ mod doh3_pool_tests {
             let evicted_cb = Arc::clone(&evicted);
             let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
             let endpoint = virtual_doh3_endpoint();
+            let timeline = Timeline::new(FakeRuntime::now());
             let est = rt
                 .block_on(connect_doh3::<VirtualUdpTransport>(
                     addr,
                     endpoint.tls_server_name.as_str(),
                     &client_tls,
                     Duration::from_secs(30),
+                    timeline,
                 ))
                 .unwrap();
             assert_eq!(
@@ -5661,7 +5675,7 @@ mod doh3_pool_tests {
             rt.run_until_stalled();
 
             // Stream 4 (>= 4) and deferred query MUST already be released as Retryable!
-            assert!(!handle.is_usable(FakeRuntime::now()));
+            assert!(!handle.is_usable(timeline.at(FakeRuntime::now())));
             assert!(
                 out0.lock().is_none(),
                 "Stream 0 (< GOAWAY 4) must stay alive while draining"
@@ -6061,6 +6075,7 @@ mod doh3_pool_tests {
                     addr,
                     "virtual.doh3.test",
                     client_cfg,
+                    Timeline::new(FakeRuntime::now()),
                 ))
                 .err()
                 .expect("wrong ALPN `h2` must fail DoH3 handshake with AlpnMismatch");
@@ -6103,12 +6118,14 @@ mod doh3_pool_tests {
             let shutdown = Arc::new(ShutdownSignal::new());
             let evicted = Arc::new(AtomicBool::new(false));
             let evicted_cb = Arc::clone(&evicted);
+            let timeline = Timeline::new(FakeRuntime::now());
             let est = rt
                 .block_on(connect_doh3::<VirtualUdpTransport>(
                     addr,
                     endpoint.tls_server_name.as_str(),
                     &client_tls,
                     Duration::from_secs(30),
+                    timeline,
                 ))
                 .unwrap();
             assert_eq!(
@@ -6192,12 +6209,14 @@ mod doh3_pool_tests {
             let evicted = Arc::new(AtomicBool::new(false));
             let evicted_cb = Arc::clone(&evicted);
             let idle_target = MAX_SLEEP_SEGMENT + Duration::from_secs(30);
+            let timeline = Timeline::new(FakeRuntime::now());
             let est = rt
                 .block_on(connect_doh3::<VirtualUdpTransport>(
                     addr,
                     endpoint.tls_server_name.as_str(),
                     &client_tls,
                     idle_target,
+                    timeline,
                 ))
                 .unwrap();
             let (handle, driver) =
@@ -6207,7 +6226,7 @@ mod doh3_pool_tests {
             FakeRuntime::spawn_send(driver.run());
             rt.run_until_stalled();
             assert!(!evicted.load(Ordering::SeqCst));
-            assert!(handle.is_usable(FakeRuntime::now()));
+            assert!(handle.is_usable(timeline.at(FakeRuntime::now())));
 
             rt.advance_and_drive(MAX_SLEEP_SEGMENT);
             assert!(
@@ -6216,7 +6235,7 @@ mod doh3_pool_tests {
             );
             rt.advance_and_drive(Duration::from_secs(30));
             assert!(evicted.load(Ordering::SeqCst));
-            assert!(!handle.is_usable(FakeRuntime::now()));
+            assert!(!handle.is_usable(timeline.at(FakeRuntime::now())));
         });
 
         // 3. Stream-credit exhaustion (`max_concurrent_bidi_streams = 0`):
@@ -6247,12 +6266,14 @@ mod doh3_pool_tests {
             let shutdown = Arc::new(ShutdownSignal::new());
             let evicted = Arc::new(AtomicBool::new(false));
             let evicted_cb = Arc::clone(&evicted);
+            let timeline = Timeline::new(FakeRuntime::now());
             let est = rt
                 .block_on(connect_doh3::<VirtualUdpTransport>(
                     addr,
                     endpoint.tls_server_name.as_str(),
                     &client_tls,
                     Duration::from_secs(30),
+                    timeline,
                 ))
                 .unwrap();
             assert_eq!(
@@ -6268,7 +6289,7 @@ mod doh3_pool_tests {
             );
             FakeRuntime::spawn_send(driver.run());
             rt.run_until_stalled();
-            assert!(handle.is_usable(FakeRuntime::now()));
+            assert!(handle.is_usable(timeline.at(FakeRuntime::now())));
 
             {
                 let mut stalled_fut = std::pin::pin!(handle.send_query(
@@ -6277,7 +6298,7 @@ mod doh3_pool_tests {
                     ConnReuse::Fresh
                 ));
                 assert!(rt.poll_until_stalled(stalled_fut.as_mut()).is_pending());
-                assert!(!handle.is_usable(FakeRuntime::now()));
+                assert!(!handle.is_usable(timeline.at(FakeRuntime::now())));
 
                 match rt.block_on(handle.send_query(
                     Arc::clone(&endpoint),
@@ -6788,12 +6809,14 @@ mod doh3_pool_tests {
             // peer SETTINGS_MAX_FIELD_SECTION_SIZE=64 is guaranteed received
             // before admitting the request (or inline when SETTINGS arrives before send).
             let shutdown = Arc::new(ShutdownSignal::new());
+            let timeline = Timeline::new(FakeRuntime::now());
             let est = rt
                 .block_on(connect_doh3::<VirtualUdpTransport>(
                     addr,
                     endpoint.tls_server_name.as_str(),
                     &client_tls,
                     Duration::from_secs(30),
+                    timeline,
                 ))
                 .unwrap();
             let (handle, driver) = new_doh3_mux(

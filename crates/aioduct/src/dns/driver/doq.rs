@@ -24,7 +24,7 @@
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::task::Context;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use quinn_proto::{Dir, StreamEvent, StreamId, TransportConfig, VarInt};
@@ -37,6 +37,7 @@ use super::quic::{
 };
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, map_connect_error};
+use crate::core::time::{MonoTime, Timeline};
 use crate::dns::config::ValidatedTlsServerName;
 use crate::dns::doq_proto::{
     DOQ_ALPN, DoqStreamDecoder, DoqStreamViolation, encode_doq_query_frame, validate_doq_port,
@@ -130,8 +131,9 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
     let sock = T::udp_connect(server_addr)
         .await
         .map_err(map_connect_error)?;
+    let timeline = Timeline::new(T::now());
     let proto = DnsQuicProto::new_client(
-        T::now(),
+        MonoTime::ZERO,
         server_addr,
         tls_server_name.as_str(),
         client_config,
@@ -139,6 +141,7 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
     let mut session = CloseOnDropQuic::<T> {
         sock,
         proto,
+        timeline,
         close_code: doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
         closed: false,
     };
@@ -151,7 +154,13 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
         connection_lost: false,
     };
 
-    let result = drive_dns_quic::<T, _>(&session.sock, &mut session.proto, &mut handler).await;
+    let result = drive_dns_quic::<T, _>(
+        &session.sock,
+        &mut session.proto,
+        session.timeline,
+        &mut handler,
+    )
+    .await;
     session.closed = true;
 
     match (&result, handler.protocol_close_reason) {
@@ -159,6 +168,7 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
+                session.timeline,
                 doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
                 b"done",
             )
@@ -173,6 +183,7 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
+                session.timeline,
                 doq_code_varint(DnsQuicKind::DOQ_PROTOCOL_ERROR),
                 reason,
             )
@@ -185,6 +196,7 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
+                session.timeline,
                 doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
                 b"done",
             )
@@ -196,6 +208,7 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
             flush_pending_transmits::<T>(
                 &session.sock,
                 &mut session.proto,
+                session.timeline,
                 MAX_CLOSE_FLUSH_PACKETS,
             )
             .await;
@@ -321,7 +334,7 @@ impl QuicSessionHandler for InlineDoqHandler {
         &mut self,
         proto: &mut DnsQuicProto,
         _cx: &mut Context<'_>,
-        _now: Instant,
+        _now: MonoTime,
     ) -> ControlFlow<Self::Output> {
         self.check_peer_stop_sending(proto)?;
         self.try_open_and_send(proto)
@@ -330,7 +343,7 @@ impl QuicSessionHandler for InlineDoqHandler {
     fn on_connected(
         &mut self,
         proto: &mut DnsQuicProto,
-        _now: Instant,
+        _now: MonoTime,
     ) -> ControlFlow<Self::Output> {
         self.try_open_and_send(proto)
     }
@@ -339,7 +352,7 @@ impl QuicSessionHandler for InlineDoqHandler {
         &mut self,
         proto: &mut DnsQuicProto,
         event: StreamEvent,
-        _now: Instant,
+        _now: MonoTime,
     ) -> ControlFlow<Self::Output> {
         match event {
             StreamEvent::Opened { dir } => {
@@ -404,7 +417,7 @@ impl QuicSessionHandler for InlineDoqHandler {
         &mut self,
         _proto: &mut DnsQuicProto,
         error: DnsError,
-        _now: Instant,
+        _now: MonoTime,
     ) -> Self::Output {
         self.connection_lost = true;
         Err(error)
@@ -430,7 +443,7 @@ mod tests {
             let client_cfg =
                 build_dns_quic_client_config(dns_tls.doq_client_config(), max_cfg, DOQ_ALPN)
                     .unwrap();
-            let now = Instant::now();
+            let now = MonoTime::ZERO;
             let mut proto = DnsQuicProto::new_client(
                 now,
                 "127.0.0.1:853".parse().unwrap(),
@@ -438,9 +451,8 @@ mod tests {
                 client_cfg,
             )
             .unwrap();
-            let mut scratch = Vec::new();
-            let _ = proto.conn.poll_transmit(now, 1, &mut scratch);
-            let _ = proto.conn.poll_timeout();
+            let _ = proto.next_transmit(now);
+            let _ = proto.poll_timeout(now);
         }
     }
 }

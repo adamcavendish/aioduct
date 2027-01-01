@@ -6,6 +6,17 @@
 
 #[cfg(all(
     not(target_arch = "wasm32"),
+    any(
+        all(
+            any(feature = "http3", feature = "doq", feature = "doh3"),
+            feature = "rustls"
+        ),
+        feature = "__fuzz"
+    )
+))]
+mod bridge;
+#[cfg(all(
+    not(target_arch = "wasm32"),
     feature = "compio",
     feature = "http3",
     feature = "rustls"
@@ -45,6 +56,17 @@ mod stream;
 ))]
 mod udp;
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        all(
+            any(feature = "http3", feature = "doq", feature = "doh3"),
+            feature = "rustls"
+        ),
+        feature = "__fuzz"
+    )
+))]
+pub(crate) use bridge::QuinnInstantBridge;
 #[cfg(all(
     not(target_arch = "wasm32"),
     feature = "compio",

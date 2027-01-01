@@ -49,6 +49,7 @@ use super::transport::{DnsTransport, UDP_RECV_BUF_LEN, map_connect_error, map_io
 use crate::core::time::{MonoTime, Timeline};
 use crate::dns::{DnsError, DnsQuicKind, DnsTlsKind};
 use crate::error::HttpProtocolError;
+use crate::quic::QuinnInstantBridge;
 use crate::runtime::time::poll_until_mono_deadline;
 
 /// Maximum consecutive active I/O / event passes inside one `poll_fn` turn
@@ -164,6 +165,7 @@ pub(super) fn compute_usable_quic_idle_window(idle_timeout: Duration) -> Duratio
 pub(super) struct CloseOnDropQuic<T: DnsTransport> {
     pub(super) sock: T::UdpSocket,
     pub(super) proto: DnsQuicProto,
+    pub(super) timeline: Timeline,
     pub(super) close_code: VarInt,
     pub(super) closed: bool,
 }
@@ -178,6 +180,7 @@ impl<T: DnsTransport> Drop for CloseOnDropQuic<T> {
             close_and_try_flush_dns_quic_sync::<T>(
                 &self.sock,
                 &mut self.proto,
+                self.timeline,
                 self.close_code,
                 b"cancelled",
             );
@@ -660,17 +663,36 @@ const fn frame_rx_total(stats: &FrameStats) -> u64 {
 /// underlying [`DnsTransport::UdpSocket`] so callers can destructure
 /// `(sock, proto)` and pin concurrent `udp_recv` / `udp_send` futures safely
 /// with zero `unsafe`.
+///
+/// Quarantines `quinn-proto`'s `std::time::Instant` strictly behind
+/// [`QuinnInstantBridge`] so all DNS-over-QUIC state and driver timestamps
+/// operate exclusively on [`MonoTime`].
 pub(super) struct DnsQuicProto {
     server_addr: SocketAddr,
     endpoint: Endpoint,
     conn_handle: ConnectionHandle,
     pub(super) conn: Connection,
+    bridge: QuinnInstantBridge,
+    /// Latched `(mono_target, quinn_deadline)` for `Timer::Close` when a closed
+    /// connection's drain timer lies past bridge saturation or `MonoTime::MAX`.
+    overflowed_close: Option<(MonoTime, Instant)>,
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
-    pub(super) last_server_activity: Instant,
+    pub(super) last_server_activity: MonoTime,
     connected: bool,
     tx_queue: VecDeque<Vec<u8>>,
     tx_scratch: Vec<u8>,
     response_buf: Vec<u8>,
+}
+
+enum DnsQuicTimeout {
+    None,
+    Due {
+        /// Underlying `quinn-proto` deadline when `deadline_quinn <= quinn_now`,
+        /// or `None` when a latched `overflowed_close` is ready to drain.
+        deadline_quinn: Option<Instant>,
+        saturated: bool,
+    },
+    At(MonoTime),
 }
 
 impl DnsQuicProto {
@@ -678,7 +700,7 @@ impl DnsQuicProto {
     /// TLS SNI `server_name` and `client_config` (constructed via
     /// [`build_dns_quic_client_config`] for strict RFC 9001 §8.1 ALPN enforcement).
     pub(super) fn new_client(
-        now: Instant,
+        now: MonoTime,
         server_addr: SocketAddr,
         server_name: &str,
         client_config: ClientConfig,
@@ -689,9 +711,11 @@ impl DnsQuicProto {
         // `UDP_RECV_BUF_LEN`.
         let max_udp = u16::try_from(UDP_RECV_BUF_LEN).unwrap_or(1200);
         let _ = endpoint_config.max_udp_payload_size(max_udp);
+        let bridge = QuinnInstantBridge::new(now);
+        let quinn_now = bridge.to_quinn(now);
         let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, false, None);
         let (conn_handle, conn) = endpoint
-            .connect(now, client_config, server_addr, server_name)
+            .connect(quinn_now, client_config, server_addr, server_name)
             .map_err(|err| map_quic_connect_error(&err))?;
 
         Ok(Self {
@@ -699,6 +723,8 @@ impl DnsQuicProto {
             endpoint,
             conn_handle,
             conn,
+            bridge,
+            overflowed_close: None,
             #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
             last_server_activity: now,
             connected: false,
@@ -736,9 +762,11 @@ impl DnsQuicProto {
 
     /// Initiate a local QUIC `CONNECTION_CLOSE` with application `error_code`
     /// and `reason`.
-    pub(super) fn close_local(&mut self, now: Instant, error_code: VarInt, reason: &[u8]) {
+    pub(super) fn close_local(&mut self, now: MonoTime, error_code: VarInt, reason: &[u8]) {
+        self.overflowed_close = None;
+        let quinn_now = self.bridge.to_quinn(now);
         self.conn
-            .close(now, error_code, Bytes::copy_from_slice(reason));
+            .close(quinn_now, error_code, Bytes::copy_from_slice(reason));
     }
 
     /// Returns `true` if the peer has delivered any QUIC `STOP_SENDING` frame
@@ -763,14 +791,15 @@ impl DnsQuicProto {
             .map(VarInt::into_inner)
     }
 
-    fn handle_datagram(&mut self, now: Instant, bytes: &[u8]) {
+    fn handle_datagram(&mut self, now: MonoTime, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
+        let quinn_now = self.bridge.to_quinn(now);
         self.response_buf.clear();
         let data = BytesMut::from(bytes);
         match self.endpoint.handle(
-            now,
+            quinn_now,
             self.server_addr,
             None,
             None,
@@ -785,7 +814,7 @@ impl DnsQuicProto {
                 {
                     let frames_after = frame_rx_total(&self.conn.stats().frame_rx);
                     if frames_after != frames_before {
-                        self.last_server_activity = now;
+                        self.last_server_activity = self.last_server_activity.max(now);
                     }
                 }
             }
@@ -811,13 +840,14 @@ impl DnsQuicProto {
         }
     }
 
-    fn next_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
+    pub(super) fn next_transmit(&mut self, now: MonoTime) -> Option<Vec<u8>> {
         if let Some(pkt) = self.tx_queue.pop_front() {
             return Some(pkt);
         }
+        let quinn_now = self.bridge.to_quinn(now);
         let mut buf = std::mem::take(&mut self.tx_scratch);
         buf.clear();
-        if let Some(tx) = self.conn.poll_transmit(now, 1, &mut buf) {
+        if let Some(tx) = self.conn.poll_transmit(quinn_now, 1, &mut buf) {
             let end = tx.size.min(buf.len());
             buf.truncate(end);
             if !buf.is_empty() {
@@ -834,13 +864,124 @@ impl DnsQuicProto {
             self.tx_scratch = buf;
         }
     }
+
+    /// Evaluate the next `quinn-proto` timer deadline safely on [`MonoTime`],
+    /// checking due-ness in `quinn-proto`'s `Instant` domain, latching
+    /// `overflowed_close` when a closed connection's `Timer::Close` lies past
+    /// bridge saturation or [`MonoTime::MAX`], and returning
+    /// [`DnsQuicTimeout::None`] for unreachable open-connection deadlines.
+    fn poll_timeout_status(&mut self, now: MonoTime) -> DnsQuicTimeout {
+        let Some(deadline_quinn) = self.conn.poll_timeout() else {
+            self.overflowed_close = None;
+            return DnsQuicTimeout::None;
+        };
+        let (quinn_now, saturated) = self.bridge.to_quinn_checked(now);
+        if deadline_quinn <= quinn_now {
+            self.overflowed_close = None;
+            return DnsQuicTimeout::Due {
+                deadline_quinn: Some(deadline_quinn),
+                saturated,
+            };
+        }
+        if !saturated && let Some(target) = self.bridge.to_mono_checked(deadline_quinn) {
+            self.overflowed_close = None;
+            return DnsQuicTimeout::At(target);
+        }
+        // Either the bridge saturated at its host `Instant` headroom ceiling or
+        // `deadline_quinn` maps past `MonoTime::MAX`.
+        //
+        // For a closed (Closing/Draining) connection, `Timer::Close` is the
+        // sole armed timer in `quinn-proto`: latch its relative duration onto
+        // `MonoTime` so the connection deterministically transitions to
+        // `State::Drained` instead of leaking.
+        if self.conn.is_closed() && !self.conn.is_drained() {
+            let target = match self.overflowed_close {
+                Some((latched_target, latched_q)) if latched_q == deadline_quinn => latched_target,
+                _ => {
+                    let delta = deadline_quinn.saturating_duration_since(quinn_now);
+                    let target = now.saturating_add(delta);
+                    self.overflowed_close = Some((target, deadline_quinn));
+                    target
+                }
+            };
+            return if now >= target {
+                DnsQuicTimeout::Due {
+                    deadline_quinn: None,
+                    saturated,
+                }
+            } else {
+                DnsQuicTimeout::At(target)
+            };
+        }
+        // Open connection with an unreachable deadline past bridge saturation
+        // or `MonoTime::MAX`: park cleanly rather than busy-spinning.
+        self.overflowed_close = None;
+        DnsQuicTimeout::None
+    }
+
+    /// Return the next reachable [`MonoTime`] deadline (returning `Some(now)`
+    /// when already due and `None` when no timer is armed or an open
+    /// connection's timer is unreachable past saturation or [`MonoTime::MAX`]).
+    #[cfg(test)]
+    pub(super) fn poll_timeout(&mut self, now: MonoTime) -> Option<MonoTime> {
+        match self.poll_timeout_status(now) {
+            DnsQuicTimeout::None => None,
+            DnsQuicTimeout::Due { .. } => Some(now),
+            DnsQuicTimeout::At(target) => Some(target),
+        }
+    }
+
+    /// Fire any due `quinn-proto` timer at `now`, including a previously
+    /// latched `overflowed_close` once `now >= target`.
+    ///
+    /// Returns `(ran_timeout, stuck_timeout_quinn_now)` where
+    /// `stuck_timeout_quinn_now` is `Some(quinn_now)` when
+    /// `conn.handle_timeout(quinn_now)` ran on a still-undrained connection.
+    fn handle_timeout_if_due(
+        &mut self,
+        now: MonoTime,
+        timeout_due: bool,
+    ) -> (bool, Option<Instant>) {
+        if let Some((target, fire_quinn)) = self.overflowed_close {
+            if !self.conn.is_closed()
+                || self.conn.is_drained()
+                || self.conn.poll_timeout() != Some(fire_quinn)
+            {
+                self.overflowed_close = None;
+            } else if now >= target {
+                self.overflowed_close = None;
+                self.conn.handle_timeout(fire_quinn);
+                return (true, None);
+            } else {
+                return (false, None);
+            }
+        }
+        if self.conn.is_drained() {
+            return (false, None);
+        }
+        let quinn_now = self.bridge.to_quinn(now);
+        if timeout_due || self.conn.poll_timeout().is_some_and(|d| d <= quinn_now) {
+            self.conn.handle_timeout(quinn_now);
+            let stuck = (!self.conn.is_drained()).then_some(quinn_now);
+            return (true, stuck);
+        }
+        (false, None)
+    }
+
+    /// Advance `quinn-proto` timers at `now`.
+    #[cfg(test)]
+    pub(super) fn handle_timeout(&mut self, now: MonoTime) {
+        let _ = self.handle_timeout_if_due(now, true);
+    }
 }
 
-/// Established QUIC connection paired with its connected runtime UDP socket.
+/// Established QUIC connection paired with its connected runtime UDP socket
+/// and shared monotonic [`Timeline`].
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 pub(super) struct EstablishedDnsQuic<T: DnsTransport> {
     pub(super) sock: T::UdpSocket,
     pub(super) proto: DnsQuicProto,
+    pub(super) timeline: Timeline,
 }
 
 /// Protocol-specific callback hooks driven by [`drive_dns_quic`].
@@ -854,7 +995,7 @@ pub(super) trait QuicSessionHandler {
         &mut self,
         proto: &mut DnsQuicProto,
         cx: &mut Context<'_>,
-        now: Instant,
+        now: MonoTime,
     ) -> ControlFlow<Self::Output>;
 
     /// Invoked once when the QUIC + TLS 1.3 handshake completes and ALPN
@@ -862,7 +1003,7 @@ pub(super) trait QuicSessionHandler {
     fn on_connected(
         &mut self,
         _proto: &mut DnsQuicProto,
-        _now: Instant,
+        _now: MonoTime,
     ) -> ControlFlow<Self::Output> {
         ControlFlow::Continue(())
     }
@@ -872,7 +1013,7 @@ pub(super) trait QuicSessionHandler {
         &mut self,
         proto: &mut DnsQuicProto,
         event: StreamEvent,
-        now: Instant,
+        now: MonoTime,
     ) -> ControlFlow<Self::Output>;
 
     /// Invoked when the QUIC connection terminates or encounters a fatal socket
@@ -882,7 +1023,7 @@ pub(super) trait QuicSessionHandler {
         &mut self,
         proto: &mut DnsQuicProto,
         error: DnsError,
-        now: Instant,
+        now: MonoTime,
     ) -> Self::Output;
 }
 
@@ -893,11 +1034,17 @@ pub(super) async fn connect_dns_quic<T: DnsTransport>(
     server_addr: SocketAddr,
     server_name: &str,
     client_config: ClientConfig,
+    timeline: Timeline,
 ) -> Result<EstablishedDnsQuic<T>, DnsError> {
     let sock = T::udp_connect(server_addr)
         .await
         .map_err(map_connect_error)?;
-    let mut proto = DnsQuicProto::new_client(T::now(), server_addr, server_name, client_config)?;
+    let mut proto = DnsQuicProto::new_client(
+        timeline.at(T::now()),
+        server_addr,
+        server_name,
+        client_config,
+    )?;
 
     struct HandshakeHandler;
     impl QuicSessionHandler for HandshakeHandler {
@@ -907,7 +1054,7 @@ pub(super) async fn connect_dns_quic<T: DnsTransport>(
             &mut self,
             _proto: &mut DnsQuicProto,
             _cx: &mut Context<'_>,
-            _now: Instant,
+            _now: MonoTime,
         ) -> ControlFlow<Self::Output> {
             ControlFlow::Continue(())
         }
@@ -915,7 +1062,7 @@ pub(super) async fn connect_dns_quic<T: DnsTransport>(
         fn on_connected(
             &mut self,
             _proto: &mut DnsQuicProto,
-            _now: Instant,
+            _now: MonoTime,
         ) -> ControlFlow<Self::Output> {
             ControlFlow::Break(Ok(()))
         }
@@ -924,7 +1071,7 @@ pub(super) async fn connect_dns_quic<T: DnsTransport>(
             &mut self,
             _proto: &mut DnsQuicProto,
             _event: StreamEvent,
-            _now: Instant,
+            _now: MonoTime,
         ) -> ControlFlow<Self::Output> {
             ControlFlow::Continue(())
         }
@@ -933,23 +1080,28 @@ pub(super) async fn connect_dns_quic<T: DnsTransport>(
             &mut self,
             _proto: &mut DnsQuicProto,
             error: DnsError,
-            _now: Instant,
+            _now: MonoTime,
         ) -> Self::Output {
             Err(error)
         }
     }
 
     let mut handler = HandshakeHandler;
-    let res = drive_dns_quic::<T, _>(&sock, &mut proto, &mut handler).await;
+    let res = drive_dns_quic::<T, _>(&sock, &mut proto, timeline, &mut handler).await;
     match res {
         Ok(()) => {
             // Flush any TLS Finished / handshake ACK datagrams immediately
             // before handing the established connection to the session driver.
-            flush_pending_transmits::<T>(&sock, &mut proto, 4).await;
-            Ok(EstablishedDnsQuic { sock, proto })
+            flush_pending_transmits::<T>(&sock, &mut proto, timeline, 4).await;
+            Ok(EstablishedDnsQuic {
+                sock,
+                proto,
+                timeline,
+            })
         }
         Err(err) => {
-            flush_pending_transmits::<T>(&sock, &mut proto, MAX_CLOSE_FLUSH_PACKETS).await;
+            flush_pending_transmits::<T>(&sock, &mut proto, timeline, MAX_CLOSE_FLUSH_PACKETS)
+                .await;
             Err(err)
         }
     }
@@ -961,11 +1113,12 @@ pub(super) async fn connect_dns_quic<T: DnsTransport>(
 pub(super) async fn close_and_flush_dns_quic<T: DnsTransport>(
     sock: &T::UdpSocket,
     proto: &mut DnsQuicProto,
+    timeline: Timeline,
     error_code: VarInt,
     reason: &[u8],
 ) {
-    proto.close_local(T::now(), error_code, reason);
-    flush_pending_transmits::<T>(sock, proto, MAX_CLOSE_FLUSH_PACKETS).await;
+    proto.close_local(timeline.at(T::now()), error_code, reason);
+    flush_pending_transmits::<T>(sock, proto, timeline, MAX_CLOSE_FLUSH_PACKETS).await;
 }
 
 /// Best-effort synchronous close and non-blocking transmit used inside `Drop`
@@ -975,13 +1128,14 @@ pub(super) async fn close_and_flush_dns_quic<T: DnsTransport>(
 pub(super) fn close_and_try_flush_dns_quic_sync<T: DnsTransport>(
     sock: &T::UdpSocket,
     proto: &mut DnsQuicProto,
+    timeline: Timeline,
     error_code: VarInt,
     reason: &[u8],
 ) {
-    proto.close_local(T::now(), error_code, reason);
+    proto.close_local(timeline.at(T::now()), error_code, reason);
     for _ in 0..MAX_CLOSE_FLUSH_PACKETS {
         proto.pump_endpoint_events();
-        let Some(pkt) = proto.next_transmit(T::now()) else {
+        let Some(pkt) = proto.next_transmit(timeline.at(T::now())) else {
             break;
         };
         let res = T::udp_try_send(sock, &pkt);
@@ -996,11 +1150,12 @@ pub(super) fn close_and_try_flush_dns_quic_sync<T: DnsTransport>(
 pub(super) async fn flush_pending_transmits<T: DnsTransport>(
     sock: &T::UdpSocket,
     proto: &mut DnsQuicProto,
+    timeline: Timeline,
     max_packets: usize,
 ) {
     for _ in 0..max_packets {
         proto.pump_endpoint_events();
-        let Some(pkt) = proto.next_transmit(T::now()) else {
+        let Some(pkt) = proto.next_transmit(timeline.at(T::now())) else {
             break;
         };
         let (res, buf) = T::udp_send(sock, pkt).await;
@@ -1085,6 +1240,16 @@ fn classify_udp_send_error(err: io::Error, connected: bool) -> Option<DnsError> 
     classify_udp_recv_error(err, connected)
 }
 
+/// Backoff bounds when `quinn-proto` keeps returning an already-expired
+/// deadline (`deadline <= handled_quinn_now`) with zero transmit/receive
+/// progress (e.g. `Timer::LossDetection` masked by `Timer::Pacing` or blocked
+/// TX), consistent with `crate::quic::connection`.
+const STUCK_IDLE_BACKOFF_MIN: Duration = Duration::from_millis(1);
+const STUCK_IDLE_BACKOFF_MAX: Duration = Duration::from_millis(100);
+const STUCK_TX_BLOCKED_BACKOFF_MIN: Duration = Duration::from_millis(100);
+const STUCK_TX_BLOCKED_BACKOFF_MAX: Duration = Duration::from_secs(1);
+const MAX_STUCK_BACKOFF_SHIFT: u8 = 10;
+
 /// Drive one QUIC connection over `sock` until `handler` breaks or a fatal
 /// QUIC/TLS/UDP error terminates the session.
 ///
@@ -1095,21 +1260,49 @@ fn classify_udp_send_error(err: io::Error, connected: bool) -> Option<DnsError> 
 pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
     sock: &T::UdpSocket,
     proto: &mut DnsQuicProto,
+    timeline: Timeline,
     handler: &mut H,
 ) -> H::Output {
     let mut recv_slot = pin!(None);
     let mut send_slot = pin!(None);
-    let mut timer_slot = pin!(ArmedTimer::<T::Sleep>::new());
+    let mut timer_slot = pin!(ArmedTimer::<T::Sleep>::new(timeline));
     let mut spare_recv_buf = Some(Vec::with_capacity(UDP_RECV_BUF_LEN));
+    let mut flush_before_overflow_drain = false;
 
     poll_fn(|cx| {
-        for _ in 0..MAX_QUIC_DRIVER_PASSES {
-            let now = T::now();
+        if flush_before_overflow_drain {
+            flush_before_overflow_drain = false;
+            if let Some(fut) = send_slot.as_mut().as_pin_mut()
+                && let Poll::Ready((res, buf)) = Future::poll(fut, cx)
+            {
+                send_slot.set(None);
+                proto.recycle_tx_buf(buf);
+                if let Err(err) = res
+                    && let Some(fatal) = classify_udp_send_error(err, proto.connected)
+                {
+                    return Poll::Ready(handler.on_terminal_error(
+                        proto,
+                        fatal,
+                        timeline.at(T::now()),
+                    ));
+                }
+            }
+        }
+        let mut timeout_due = timer_slot
+            .as_mut()
+            .poll_existing(T::now, T::sleep_until, cx);
+
+        for pass in 0..MAX_QUIC_DRIVER_PASSES {
+            let now = timeline.at(T::now());
+            if timer_slot.as_mut().take_if_due(now) {
+                timeout_due = true;
+            }
             if let ControlFlow::Break(out) = handler.on_poll(proto, cx, now) {
                 return Poll::Ready(out);
             }
 
             let mut progressed = false;
+            let mut received_datagram = false;
 
             // 1. Arm and poll UDP receive.
             if recv_slot.is_none() {
@@ -1124,25 +1317,40 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                 recv_slot.set(None);
                 match res {
                     Ok(n) => {
-                        let recv_now = T::now();
+                        let recv_now = timeline.at(T::now());
                         proto.handle_datagram(recv_now, &buf[..n.min(buf.len())]);
                         buf.clear();
                         spare_recv_buf = Some(buf);
                         progressed = true;
+                        received_datagram = true;
+                        timer_slot.as_mut().reset_stuck_backoff();
                     }
                     Err(err) => {
                         buf.clear();
                         spare_recv_buf = Some(buf);
                         if let Some(fatal) = classify_udp_recv_error(err, proto.connected) {
-                            return Poll::Ready(handler.on_terminal_error(proto, fatal, T::now()));
+                            return Poll::Ready(handler.on_terminal_error(
+                                proto,
+                                fatal,
+                                timeline.at(T::now()),
+                            ));
                         }
                         progressed = true;
                     }
                 }
             }
 
-            // 2. Drive QUIC timers (loss detection, PTO, handshake & idle timeouts).
-            if poll_quic_timer::<T>(proto, timer_slot.as_mut(), cx) {
+            // 2. Drive due QUIC timers (loss detection, PTO, handshake, idle,
+            //    and previously latched overflowed-close timers).
+            let timer_now = timeline.at(T::now());
+            let (ran_timeout, raw_stuck) = proto.handle_timeout_if_due(timer_now, timeout_due);
+            timeout_due = false;
+            let stuck_timeout_quinn_now = if ran_timeout && !received_datagram {
+                raw_stuck
+            } else {
+                None
+            };
+            if ran_timeout {
                 progressed = true;
             }
 
@@ -1152,7 +1360,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
             // 4. Drain connection-level and stream-level events.
             while let Some(ev) = proto.conn.poll() {
                 progressed = true;
-                let ev_now = T::now();
+                let ev_now = timeline.at(T::now());
                 match ev {
                     Event::HandshakeDataReady => {}
                     Event::Connected => {
@@ -1179,12 +1387,21 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                 }
             }
 
+            if proto.conn.is_drained() {
+                return Poll::Ready(handler.on_terminal_error(
+                    proto,
+                    map_quic_connection_error(&ConnectionError::LocallyClosed),
+                    timeline.at(T::now()),
+                ));
+            }
+
             // 5. Flush outbound QUIC datagrams (at most one active `udp_send`
             //    at a time so completion-based runtimes retain natural
             //    backpressure and zero buffer churn).
+            let mut tx_progressed = false;
             if send_slot.is_none() {
                 proto.pump_endpoint_events();
-                if let Some(pkt) = proto.next_transmit(T::now()) {
+                if let Some(pkt) = proto.next_transmit(timeline.at(T::now())) {
                     send_slot.set(Some(T::udp_send(sock, pkt)));
                 }
             }
@@ -1196,48 +1413,107 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                 if let Err(err) = res
                     && let Some(fatal) = classify_udp_send_error(err, proto.connected)
                 {
-                    return Poll::Ready(handler.on_terminal_error(proto, fatal, T::now()));
+                    return Poll::Ready(handler.on_terminal_error(
+                        proto,
+                        fatal,
+                        timeline.at(T::now()),
+                    ));
                 }
                 progressed = true;
+                tx_progressed = true;
             }
+            let tx_blocked = send_slot.is_some();
 
             // 6. Re-arm QUIC timer AFTER `poll_transmit` so newly armed PTO /
-            //    loss-detection / idle deadlines are ALWAYS registered before
-            //    returning `Poll::Pending`.
-            if poll_quic_timer::<T>(proto, timer_slot.as_mut(), cx) {
-                progressed = true;
+            //    loss-detection / idle / overflowed-close deadlines are ALWAYS
+            //    registered before returning `Poll::Pending`, while guarding
+            //    against stuck `deadline_quinn <= handled_quinn_now` spinning.
+            let arm_now = timeline.at(T::now());
+            let timer_context = if tx_progressed {
+                TimerContext::TxProgressed
+            } else if tx_blocked {
+                TimerContext::TxBlocked {
+                    stuck_at: stuck_timeout_quinn_now,
+                }
+            } else {
+                TimerContext::Idle {
+                    stuck_at: stuck_timeout_quinn_now,
+                }
+            };
+            match arm_or_check_quic_timer::<T>(
+                proto,
+                timer_slot.as_mut(),
+                arm_now,
+                timer_context,
+                cx,
+            ) {
+                TimerAction::FireNow => {
+                    timeout_due = true;
+                    progressed = true;
+                }
+                TimerAction::YieldOnce => {
+                    flush_before_overflow_drain = true;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                TimerAction::ParkStuck => {
+                    if recv_slot.is_some() {
+                        return Poll::Pending;
+                    }
+                }
+                TimerAction::Park => {}
             }
 
             if !progressed {
                 return Poll::Pending;
             }
+            if pass + 1 == MAX_QUIC_DRIVER_PASSES {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
         }
 
-        // Cooperative yield after hitting per-poll pass budget.
-        cx.waker().wake_by_ref();
         Poll::Pending
     })
     .await
 }
 
+#[derive(Clone, Copy)]
+enum TimerContext {
+    TxProgressed,
+    TxBlocked { stuck_at: Option<Instant> },
+    Idle { stuck_at: Option<Instant> },
+}
+
+enum TimerAction {
+    FireNow,
+    YieldOnce,
+    ParkStuck,
+    Park,
+}
+
 pin_project! {
-    /// Pinned monotonic timer state paired with its target absolute deadline
-    /// so QUIC driver loops re-arm only when `poll_timeout()` changes, while
-    /// routing sleeps through [`poll_until_mono_deadline`] (bounded by
-    /// `MAX_SLEEP_SEGMENT` with early-wake protection, zero `unsafe`, and zero
-    /// heap allocation).
+    /// Pinned monotonic timer state paired with its session [`Timeline`] and
+    /// target [`MonoTime`] deadline so QUIC driver loops re-arm only when the
+    /// deadline changes, while routing sleeps through
+    /// [`poll_until_mono_deadline`] (bounded by `MAX_SLEEP_SEGMENT` with
+    /// early-wake protection, zero `unsafe`, and zero heap allocation).
     struct ArmedTimer<S> {
-        deadline: Option<Instant>,
+        timeline: Timeline,
+        deadline: Option<MonoTime>,
         #[pin]
         sleep: Option<S>,
+        stuck_shift: u8,
     }
 }
 
 impl<S: Future> ArmedTimer<S> {
-    const fn new() -> Self {
+    const fn new(timeline: Timeline) -> Self {
         Self {
+            timeline,
             deadline: None,
             sleep: None,
+            stuck_shift: 0,
         }
     }
 
@@ -1249,9 +1525,44 @@ impl<S: Future> ArmedTimer<S> {
         }
     }
 
+    fn reset_stuck_backoff(self: Pin<&mut Self>) {
+        *self.project().stuck_shift = 0;
+    }
+
+    fn poll_existing(
+        self: Pin<&mut Self>,
+        now: impl FnMut() -> Instant,
+        arm: impl FnMut(Instant) -> S,
+        cx: &mut Context<'_>,
+    ) -> bool {
+        let mut this = self.project();
+        let Some(target) = *this.deadline else {
+            return false;
+        };
+        let ready =
+            poll_until_mono_deadline(now, arm, *this.timeline, target, this.sleep.as_mut(), cx);
+        if ready.is_ready() {
+            *this.deadline = None;
+            return true;
+        }
+        false
+    }
+
+    fn take_if_due(self: Pin<&mut Self>, now: MonoTime) -> bool {
+        let mut this = self.project();
+        if this.deadline.is_some_and(|d| d <= now) {
+            *this.deadline = None;
+            if this.sleep.is_some() {
+                this.sleep.set(None);
+            }
+            return true;
+        }
+        false
+    }
+
     fn poll_deadline(
         self: Pin<&mut Self>,
-        deadline: Instant,
+        deadline: MonoTime,
         now: impl FnMut() -> Instant,
         arm: impl FnMut(Instant) -> S,
         cx: &mut Context<'_>,
@@ -1261,39 +1572,149 @@ impl<S: Future> ArmedTimer<S> {
             *this.deadline = Some(deadline);
             this.sleep.set(None);
         }
-        let ready = poll_until_mono_deadline(
-            now,
-            arm,
-            Timeline::new(deadline),
-            MonoTime::ZERO,
-            this.sleep.as_mut(),
-            cx,
-        );
+        let ready =
+            poll_until_mono_deadline(now, arm, *this.timeline, deadline, this.sleep.as_mut(), cx);
         if ready.is_ready() {
             *this.deadline = None;
         }
         ready
     }
+
+    /// Arm a backed-off wake timer for a stuck `deadline <= handled_quinn_now`
+    /// without pushing an already-armed future deadline further out on
+    /// unrelated wakeups.
+    fn arm_stuck_backoff(
+        self: Pin<&mut Self>,
+        now_mono: MonoTime,
+        min_backoff: Duration,
+        max_backoff: Duration,
+        now: impl FnMut() -> Instant,
+        arm: impl FnMut(Instant) -> S,
+        cx: &mut Context<'_>,
+    ) -> bool {
+        let mut this = self.project();
+        if let Some(existing) = *this.deadline
+            && existing > now_mono
+            && existing <= now_mono.saturating_add(max_backoff)
+        {
+            let ready = poll_until_mono_deadline(
+                now,
+                arm,
+                *this.timeline,
+                existing,
+                this.sleep.as_mut(),
+                cx,
+            );
+            if ready.is_ready() {
+                *this.deadline = None;
+                return true;
+            }
+            return false;
+        }
+        let shift = u32::from((*this.stuck_shift).min(MAX_STUCK_BACKOFF_SHIFT));
+        let factor = 1u32 << shift;
+        let backoff = min_backoff.saturating_mul(factor).min(max_backoff);
+        *this.stuck_shift = (*this.stuck_shift)
+            .saturating_add(1)
+            .min(MAX_STUCK_BACKOFF_SHIFT);
+        if now_mono == MonoTime::MAX {
+            *this.deadline = None;
+            if this.sleep.is_some() {
+                this.sleep.set(None);
+            }
+            return false;
+        }
+        let target = now_mono.saturating_add(backoff);
+        *this.deadline = Some(target);
+        this.sleep.set(None);
+        let ready =
+            poll_until_mono_deadline(now, arm, *this.timeline, target, this.sleep.as_mut(), cx);
+        if ready.is_ready() {
+            *this.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
-fn poll_quic_timer<T: DnsTransport>(
+fn arm_or_check_quic_timer<T: DnsTransport>(
     proto: &mut DnsQuicProto,
-    timer: Pin<&mut ArmedTimer<T::Sleep>>,
+    mut timer: Pin<&mut ArmedTimer<T::Sleep>>,
+    now: MonoTime,
+    context: TimerContext,
     cx: &mut Context<'_>,
-) -> bool {
-    let Some(deadline) = proto.conn.poll_timeout() else {
-        timer.clear();
-        return false;
-    };
-
-    if timer
-        .poll_deadline(deadline, T::now, T::sleep_until, cx)
-        .is_ready()
-    {
-        proto.conn.handle_timeout(T::now());
-        return true;
+) -> TimerAction {
+    match proto.poll_timeout_status(now) {
+        DnsQuicTimeout::Due {
+            deadline_quinn: None,
+            ..
+        } => {
+            timer.as_mut().clear();
+            timer.reset_stuck_backoff();
+            if matches!(context, TimerContext::TxBlocked { .. }) {
+                TimerAction::YieldOnce
+            } else {
+                TimerAction::FireNow
+            }
+        }
+        DnsQuicTimeout::Due {
+            deadline_quinn: Some(deadline_q),
+            saturated,
+        } => {
+            let stuck_bounds = match context {
+                TimerContext::TxBlocked {
+                    stuck_at: Some(handled),
+                } if deadline_q <= handled => {
+                    Some((STUCK_TX_BLOCKED_BACKOFF_MIN, STUCK_TX_BLOCKED_BACKOFF_MAX))
+                }
+                TimerContext::Idle {
+                    stuck_at: Some(handled),
+                } if deadline_q <= handled => {
+                    Some((STUCK_IDLE_BACKOFF_MIN, STUCK_IDLE_BACKOFF_MAX))
+                }
+                _ => None,
+            };
+            if let Some((min_backoff, max_backoff)) = stuck_bounds {
+                if saturated {
+                    timer.as_mut().clear();
+                    timer.reset_stuck_backoff();
+                    return TimerAction::ParkStuck;
+                }
+                return if timer.arm_stuck_backoff(
+                    now,
+                    min_backoff,
+                    max_backoff,
+                    T::now,
+                    T::sleep_until,
+                    cx,
+                ) {
+                    TimerAction::FireNow
+                } else {
+                    TimerAction::ParkStuck
+                };
+            }
+            timer.as_mut().clear();
+            timer.reset_stuck_backoff();
+            TimerAction::FireNow
+        }
+        DnsQuicTimeout::At(deadline) => {
+            timer.as_mut().reset_stuck_backoff();
+            if timer
+                .poll_deadline(deadline, T::now, T::sleep_until, cx)
+                .is_ready()
+            {
+                TimerAction::FireNow
+            } else {
+                TimerAction::Park
+            }
+        }
+        DnsQuicTimeout::None => {
+            timer.as_mut().clear();
+            timer.reset_stuck_backoff();
+            TimerAction::Park
+        }
     }
-    false
 }
 
 /// Deterministic in-memory virtual UDP + Sans-IO QUIC server harness shared by
@@ -1326,6 +1747,7 @@ pub(super) mod virtual_quic_test {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
     use super::{ArmedTimer, DnsTransport};
+    use crate::core::time::Timeline;
     use crate::dns::DnsError;
     use crate::dns::driver::tls::DnsTlsConfig;
     use crate::dns::driver::transport::FramedDnsQuery;
@@ -1401,8 +1823,12 @@ pub(super) mod virtual_quic_test {
     struct QueueState {
         c2s: VecDeque<(SocketAddr, Vec<u8>)>,
         s2c: HashMap<SocketAddr, VecDeque<Vec<u8>>>,
+        recv_errors: HashMap<SocketAddr, VecDeque<io::ErrorKind>>,
         server_waker: Option<Waker>,
         client_wakers: HashMap<SocketAddr, Waker>,
+        tx_blocked: bool,
+        tx_wakers: Vec<Waker>,
+        advance_on_blocked_send: Option<(crate::runtime::fake::FakeClock, Duration)>,
         drop_next_c2s: usize,
         next_client_port: u16,
     }
@@ -1437,7 +1863,41 @@ pub(super) mod virtual_quic_test {
             }
         }
 
-        fn alloc_client_socket(&self) -> VirtualUdpSocket {
+        pub(in crate::dns::driver) fn set_tx_blocked(&self, blocked: bool) {
+            let wakers = {
+                let mut state = self.inner.lock();
+                state.tx_blocked = blocked;
+                if blocked {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut state.tx_wakers)
+                }
+            };
+            for w in wakers {
+                w.wake();
+            }
+        }
+
+        pub(super) fn set_advance_on_blocked_send(
+            &self,
+            clock: crate::runtime::fake::FakeClock,
+            delta: Duration,
+        ) {
+            self.inner.lock().advance_on_blocked_send = Some((clock, delta));
+        }
+
+        pub(super) fn inject_recv_error(&self, to: SocketAddr, kind: io::ErrorKind) {
+            let waker = {
+                let mut state = self.inner.lock();
+                state.recv_errors.entry(to).or_default().push_back(kind);
+                state.client_wakers.remove(&to)
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+
+        pub(super) fn alloc_client_socket(&self) -> VirtualUdpSocket {
             let mut state = self.inner.lock();
             let port = state.next_client_port;
             state.next_client_port = state.next_client_port.wrapping_add(1).max(40_000);
@@ -1447,6 +1907,10 @@ pub(super) mod virtual_quic_test {
                 fabric: self.clone(),
                 local_addr,
             }
+        }
+
+        pub(super) fn take_c2s(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+            self.inner.lock().c2s.drain(..).collect()
         }
 
         fn send_c2s(&self, from: SocketAddr, pkt: Vec<u8>) {
@@ -1464,7 +1928,7 @@ pub(super) mod virtual_quic_test {
             }
         }
 
-        fn send_s2c(&self, to: SocketAddr, pkt: Vec<u8>) {
+        pub(super) fn send_s2c(&self, to: SocketAddr, pkt: Vec<u8>) {
             let waker = {
                 let mut state = self.inner.lock();
                 if let Some(q) = state.s2c.get_mut(&to) {
@@ -1483,10 +1947,17 @@ pub(super) mod virtual_quic_test {
         local_addr: SocketAddr,
     }
 
+    impl VirtualUdpSocket {
+        pub(super) fn local_addr(&self) -> SocketAddr {
+            self.local_addr
+        }
+    }
+
     impl Drop for VirtualUdpSocket {
         fn drop(&mut self) {
             let mut state = self.fabric.inner.lock();
             state.s2c.remove(&self.local_addr);
+            state.recv_errors.remove(&self.local_addr);
             state.client_wakers.remove(&self.local_addr);
         }
     }
@@ -1537,6 +2008,22 @@ pub(super) mod virtual_quic_test {
         }
 
         async fn udp_send(sock: &Self::UdpSocket, packet: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+            poll_fn(|cx| {
+                let advance = {
+                    let mut state = sock.fabric.inner.lock();
+                    if state.tx_blocked {
+                        state.tx_wakers.push(cx.waker().clone());
+                        state.advance_on_blocked_send.take()
+                    } else {
+                        return Poll::Ready(());
+                    }
+                };
+                if let Some((clock, delta)) = advance {
+                    clock.advance(delta);
+                }
+                Poll::Pending
+            })
+            .await;
             let len = packet.len();
             sock.fabric.send_c2s(sock.local_addr, packet.clone());
             (Ok(len), packet)
@@ -1551,12 +2038,17 @@ pub(super) mod virtual_quic_test {
             sock: &Self::UdpSocket,
             mut buf: Vec<u8>,
         ) -> (io::Result<usize>, Vec<u8>) {
-            let pkt = poll_fn(|cx| {
+            let outcome = poll_fn(|cx| {
                 let mut state = sock.fabric.inner.lock();
+                if let Some(errs) = state.recv_errors.get_mut(&sock.local_addr)
+                    && let Some(kind) = errs.pop_front()
+                {
+                    return Poll::Ready(Err(io::Error::from(kind)));
+                }
                 if let Some(q) = state.s2c.get_mut(&sock.local_addr)
                     && let Some(pkt) = q.pop_front()
                 {
-                    return Poll::Ready(pkt);
+                    return Poll::Ready(Ok(pkt));
                 }
                 state
                     .client_wakers
@@ -1564,10 +2056,15 @@ pub(super) mod virtual_quic_test {
                 Poll::Pending
             })
             .await;
-            buf.clear();
-            buf.extend_from_slice(&pkt);
-            let len = buf.len();
-            (Ok(len), buf)
+            match outcome {
+                Ok(pkt) => {
+                    buf.clear();
+                    buf.extend_from_slice(&pkt);
+                    let len = buf.len();
+                    (Ok(len), buf)
+                }
+                Err(err) => (Err(err), buf),
+            }
         }
 
         async fn tcp_exchange(
@@ -1789,7 +2286,8 @@ pub(super) mod virtual_quic_test {
         let mut early_replied_streams: HashSet<(ConnectionHandle, StreamId)> = HashSet::new();
         let mut response_buf = Vec::new();
         let mut tx_buf = Vec::new();
-        let mut timer_slot = pin!(ArmedTimer::<FakeSleep>::new());
+        let server_timeline = Timeline::new(FakeRuntime::now());
+        let mut timer_slot = pin!(ArmedTimer::<FakeSleep>::new(server_timeline));
 
         poll_fn::<(), _>(|cx| {
             for _ in 0..32 {
@@ -1985,7 +2483,12 @@ pub(super) mod virtual_quic_test {
                 if let Some(dl) = earliest_deadline {
                     if timer_slot
                         .as_mut()
-                        .poll_deadline(dl, FakeRuntime::now, FakeRuntime::sleep_until, cx)
+                        .poll_deadline(
+                            server_timeline.at(dl),
+                            FakeRuntime::now,
+                            FakeRuntime::sleep_until,
+                            cx,
+                        )
                         .is_ready()
                     {
                         progressed = true;
@@ -2272,7 +2775,8 @@ pub(super) mod virtual_quic_test {
         let mut early_replied_streams: HashSet<(ConnectionHandle, StreamId)> = HashSet::new();
         let mut response_buf = Vec::new();
         let mut tx_buf = Vec::new();
-        let mut timer_slot = pin!(ArmedTimer::<FakeSleep>::new());
+        let server_timeline = Timeline::new(FakeRuntime::now());
+        let mut timer_slot = pin!(ArmedTimer::<FakeSleep>::new(server_timeline));
 
         poll_fn::<(), _>(|cx| {
             for _ in 0..32 {
@@ -2590,7 +3094,12 @@ pub(super) mod virtual_quic_test {
                 if let Some(dl) = earliest_deadline {
                     if timer_slot
                         .as_mut()
-                        .poll_deadline(dl, FakeRuntime::now, FakeRuntime::sleep_until, cx)
+                        .poll_deadline(
+                            server_timeline.at(dl),
+                            FakeRuntime::now,
+                            FakeRuntime::sleep_until,
+                            cx,
+                        )
                         .is_ready()
                     {
                         progressed = true;
@@ -2612,7 +3121,11 @@ pub(super) mod virtual_quic_test {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    use std::task::Wake;
     use std::task::Waker;
 
     use quinn_proto::{ApplicationClose, ConnectionClose, TransportError, TransportErrorCode};
@@ -2622,9 +3135,10 @@ mod tests {
         any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
     ))]
     use super::virtual_quic_test::{
-        VirtualDoqAction, VirtualServerStats, VirtualUdpFabric, VirtualUdpTransport,
-        build_virtual_quic_tls, install_virtual_fabric, run_virtual_doq_server,
+        VirtualDoqAction, VirtualServerStats, install_virtual_fabric, run_virtual_doq_server,
     };
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    use super::virtual_quic_test::{VirtualUdpFabric, VirtualUdpTransport, build_virtual_quic_tls};
     use super::*;
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     use crate::dns::driver::tls::DnsTlsConfig;
@@ -2840,13 +3354,160 @@ mod tests {
     }
 
     #[test]
-    fn armed_timer_segments_beyond_max_sleep_segment_and_handles_early_wake() {
-        // 1. Far-future deadline > MAX_SLEEP_SEGMENT segments cleanly without
+    fn armed_timer_mono_time_past_future_rearm_segmentation_and_early_wake() {
+        // 1. Past deadline resolves immediately with zero timer arms.
+        FakeRuntime::enter(|rt| {
+            let timeline = Timeline::new(FakeRuntime::now());
+            let arm_count = AtomicUsize::new(0);
+            let mut timer = pin!(ArmedTimer::new(timeline));
+            let mut cx = Context::from_waker(Waker::noop());
+
+            assert!(
+                timer
+                    .as_mut()
+                    .poll_deadline(
+                        MonoTime::ZERO.minus(Duration::from_secs(1)),
+                        FakeRuntime::now,
+                        |dl| {
+                            arm_count.fetch_add(1, Ordering::SeqCst);
+                            FakeRuntime::sleep_until(dl)
+                        },
+                        &mut cx,
+                    )
+                    .is_ready()
+            );
+            assert!(
+                timer
+                    .as_mut()
+                    .poll_deadline(
+                        MonoTime::ZERO,
+                        FakeRuntime::now,
+                        |dl| {
+                            arm_count.fetch_add(1, Ordering::SeqCst);
+                            FakeRuntime::sleep_until(dl)
+                        },
+                        &mut cx,
+                    )
+                    .is_ready()
+            );
+            assert_eq!(arm_count.load(Ordering::SeqCst), 0);
+            assert_eq!(rt.clock().next_deadline(), None);
+        });
+
+        // 2. Future deadline + re-arming to later and earlier MonoTime targets.
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            let timeline = Timeline::new(start);
+            let arm_count = AtomicUsize::new(0);
+            let mut timer = pin!(ArmedTimer::new(timeline));
+            let mut cx = Context::from_waker(Waker::noop());
+
+            let d1 = MonoTime::ZERO.plus(Duration::from_secs(10));
+            assert!(
+                timer
+                    .as_mut()
+                    .poll_deadline(
+                        d1,
+                        FakeRuntime::now,
+                        |dl| {
+                            arm_count.fetch_add(1, Ordering::SeqCst);
+                            FakeRuntime::sleep_until(dl)
+                        },
+                        &mut cx,
+                    )
+                    .is_pending()
+            );
+            assert_eq!(arm_count.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                rt.clock().next_deadline(),
+                Some(start + Duration::from_secs(10))
+            );
+
+            // Polling with the same deadline must NOT re-arm.
+            assert!(
+                timer
+                    .as_mut()
+                    .poll_deadline(
+                        d1,
+                        FakeRuntime::now,
+                        |dl| {
+                            arm_count.fetch_add(1, Ordering::SeqCst);
+                            FakeRuntime::sleep_until(dl)
+                        },
+                        &mut cx,
+                    )
+                    .is_pending()
+            );
+            assert_eq!(arm_count.load(Ordering::SeqCst), 1);
+
+            // Re-arming to an earlier deadline replaces the sleep immediately.
+            let d2 = MonoTime::ZERO.plus(Duration::from_secs(4));
+            assert!(
+                timer
+                    .as_mut()
+                    .poll_deadline(
+                        d2,
+                        FakeRuntime::now,
+                        |dl| {
+                            arm_count.fetch_add(1, Ordering::SeqCst);
+                            FakeRuntime::sleep_until(dl)
+                        },
+                        &mut cx,
+                    )
+                    .is_pending()
+            );
+            assert_eq!(arm_count.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                rt.clock().next_deadline(),
+                Some(start + Duration::from_secs(4))
+            );
+
+            // Re-arming to a later deadline replaces the sleep again.
+            let d3 = MonoTime::ZERO.plus(Duration::from_secs(7));
+            assert!(
+                timer
+                    .as_mut()
+                    .poll_deadline(
+                        d3,
+                        FakeRuntime::now,
+                        |dl| {
+                            arm_count.fetch_add(1, Ordering::SeqCst);
+                            FakeRuntime::sleep_until(dl)
+                        },
+                        &mut cx,
+                    )
+                    .is_pending()
+            );
+            assert_eq!(arm_count.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                rt.clock().next_deadline(),
+                Some(start + Duration::from_secs(7))
+            );
+
+            rt.advance(Duration::from_secs(4));
+            assert!(
+                timer
+                    .as_mut()
+                    .poll_deadline(d3, FakeRuntime::now, FakeRuntime::sleep_until, &mut cx)
+                    .is_pending(),
+                "re-armed timer must not fire at superseded earlier deadline"
+            );
+            rt.advance(Duration::from_secs(3));
+            assert!(
+                timer
+                    .as_mut()
+                    .poll_deadline(d3, FakeRuntime::now, FakeRuntime::sleep_until, &mut cx)
+                    .is_ready()
+            );
+        });
+
+        // 3. Far-future deadline > MAX_SLEEP_SEGMENT segments cleanly without
         //    firing prematurely.
         FakeRuntime::enter(|rt| {
             let start = FakeRuntime::now();
-            let target = start + MAX_SLEEP_SEGMENT + Duration::from_secs(30);
-            let mut timer = pin!(ArmedTimer::new());
+            let timeline = Timeline::new(start);
+            let target = MonoTime::ZERO.plus(MAX_SLEEP_SEGMENT + Duration::from_secs(30));
+            let mut timer = pin!(ArmedTimer::new(timeline));
             let mut cx = Context::from_waker(Waker::noop());
 
             assert!(
@@ -2865,7 +3526,10 @@ mod tests {
                     .is_pending(),
                 "ArmedTimer must not fire after only one MAX_SLEEP_SEGMENT"
             );
-            assert_eq!(rt.clock().next_deadline(), Some(target));
+            assert_eq!(
+                rt.clock().next_deadline(),
+                Some(start + MAX_SLEEP_SEGMENT + Duration::from_secs(30))
+            );
 
             rt.advance(Duration::from_secs(30));
             assert!(
@@ -2876,12 +3540,12 @@ mod tests {
             );
         });
 
-        // 2. Early-waking mock sleep future re-arms once and cooperatively
+        // 4. Early-waking mock sleep future re-arms once and cooperatively
         //    yields instead of prematurely firing or busy-spinning.
         FakeRuntime::enter(|rt| {
-            let start = FakeRuntime::now();
-            let target = start + Duration::from_secs(5);
-            let mut timer = pin!(ArmedTimer::<std::future::Ready<()>>::new());
+            let timeline = Timeline::new(FakeRuntime::now());
+            let target = MonoTime::ZERO.plus(Duration::from_secs(5));
+            let mut timer = pin!(ArmedTimer::<std::future::Ready<()>>::new(timeline));
             let arm_count = AtomicUsize::new(0);
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -2916,6 +3580,43 @@ mod tests {
                         &mut cx,
                     )
                     .is_ready()
+            );
+        });
+
+        // 5. `arm_stuck_backoff` clamps to `MonoTime::MAX` when within `backoff`
+        //    of `MonoTime::MAX` instead of parking timerless, and parks timerless
+        //    only once `now_mono == MonoTime::MAX`.
+        FakeRuntime::enter(|_rt| {
+            let timeline = Timeline::new(FakeRuntime::now());
+            let mut timer = pin!(ArmedTimer::new(timeline));
+            let mut cx = Context::from_waker(Waker::noop());
+
+            let near_max = MonoTime::MAX.minus(Duration::from_millis(50));
+            assert!(!timer.as_mut().arm_stuck_backoff(
+                near_max,
+                Duration::from_millis(100),
+                Duration::from_secs(1),
+                FakeRuntime::now,
+                FakeRuntime::sleep_until,
+                &mut cx,
+            ));
+            assert_eq!(
+                timer.deadline,
+                Some(MonoTime::MAX),
+                "stuck backoff within backoff of MonoTime::MAX must clamp to MonoTime::MAX instead of parking timerless"
+            );
+
+            assert!(!timer.as_mut().arm_stuck_backoff(
+                MonoTime::MAX,
+                Duration::from_millis(100),
+                Duration::from_secs(1),
+                FakeRuntime::now,
+                FakeRuntime::sleep_until,
+                &mut cx,
+            ));
+            assert_eq!(
+                timer.deadline, None,
+                "stuck backoff at MonoTime::MAX must park timerless"
             );
         });
     }
@@ -2964,6 +3665,7 @@ mod tests {
                 b"doq",
             )
             .unwrap();
+            let timeline = Timeline::new(FakeRuntime::now());
             let connect_res = Arc::new(parking_lot::Mutex::new(None));
             let connect_res_bg = Arc::clone(&connect_res);
             FakeRuntime::spawn_send(async move {
@@ -2971,6 +3673,7 @@ mod tests {
                     "127.0.0.1:853".parse().unwrap(),
                     "virtual.doq.test",
                     client_cfg,
+                    timeline,
                 )
                 .await
                 .unwrap();
@@ -3008,7 +3711,7 @@ mod tests {
             // `last_server_activity`.
             let activity_before = est.proto.last_server_activity;
             rt.advance(Duration::from_secs(2));
-            let later = FakeRuntime::now();
+            let later = est.timeline.at(FakeRuntime::now());
             est.proto
                 .handle_datagram(later, &[0x40, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
             assert_eq!(
@@ -3037,11 +3740,13 @@ mod tests {
                 b"doq",
             )
             .unwrap();
+            let timeline = Timeline::new(FakeLocalRuntime::now());
             let est = rt.block_on(async move {
                 connect_dns_quic::<VirtualUdpTransport>(
                     "127.0.0.1:853".parse().unwrap(),
                     "virtual.doq.test",
                     client_cfg,
+                    timeline,
                 )
                 .await
                 .unwrap()
@@ -3104,6 +3809,7 @@ mod tests {
                     "127.0.0.1:853".parse().unwrap(),
                     "virtual.doq.test",
                     client_cfg,
+                    Timeline::new(FakeRuntime::now()),
                 ))
                 .err()
                 .expect("server selecting incompatible ALPN `h2` must fail with AlpnMismatch");
@@ -3162,11 +3868,813 @@ mod tests {
                     "127.0.0.1:853".parse().unwrap(),
                     "virtual.doq.test",
                     client_cfg,
+                    Timeline::new(FakeRuntime::now()),
                 ))
                 .err()
                 .expect("server omitting ALPN must fail with AlpnMismatch");
             rt.run_until_stalled();
             assert_eq!(err.tls_kind(), Some(DnsTlsKind::AlpnMismatch));
         });
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[derive(Default)]
+    struct FlagWaker(AtomicBool);
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    fn pump_proto_handshake(
+        proto: &mut DnsQuicProto,
+        server_ep: &mut Endpoint,
+        server_bridge: QuinnInstantBridge,
+        client_addr: SocketAddr,
+        now: MonoTime,
+    ) -> Option<(ConnectionHandle, Connection)> {
+        let mut server_conn: Option<(ConnectionHandle, Connection)> = None;
+        let mut resp_buf = Vec::new();
+        let mut server_tx_buf = Vec::new();
+        let mut t = now;
+
+        for _ in 0..32 {
+            let mut moved = false;
+            proto.pump_endpoint_events();
+            while let Some(pkt) = proto.next_transmit(t) {
+                moved = true;
+                resp_buf.clear();
+                let server_now = server_bridge.to_quinn(t);
+                match server_ep.handle(
+                    server_now,
+                    client_addr,
+                    None,
+                    None,
+                    BytesMut::from(pkt.as_slice()),
+                    &mut resp_buf,
+                ) {
+                    Some(DatagramEvent::NewConnection(incoming)) => {
+                        resp_buf.clear();
+                        let (ch, conn) = server_ep
+                            .accept(incoming, server_now, &mut resp_buf, None)
+                            .unwrap();
+                        if !resp_buf.is_empty() {
+                            proto.handle_datagram(t, &resp_buf);
+                        }
+                        server_conn = Some((ch, conn));
+                    }
+                    Some(DatagramEvent::ConnectionEvent(_, ev)) => {
+                        if let Some((_, sc)) = server_conn.as_mut() {
+                            sc.handle_event(ev);
+                        }
+                    }
+                    Some(DatagramEvent::Response(tx)) => {
+                        let end = tx.size.min(resp_buf.len());
+                        if end > 0 {
+                            proto.handle_datagram(t, &resp_buf[..end]);
+                        }
+                    }
+                    None => {}
+                }
+                proto.recycle_tx_buf(pkt);
+            }
+
+            if let Some((ch, sc)) = server_conn.as_mut() {
+                while let Some(ev) = sc.poll_endpoint_events() {
+                    if let Some(cev) = server_ep.handle_event(*ch, ev) {
+                        sc.handle_event(cev);
+                    }
+                }
+                while let Some(_ev) = sc.poll() {}
+                loop {
+                    server_tx_buf.clear();
+                    let Some(tx) =
+                        sc.poll_transmit(server_bridge.to_quinn(t), 1, &mut server_tx_buf)
+                    else {
+                        break;
+                    };
+                    let end = tx.size.min(server_tx_buf.len());
+                    if end > 0 {
+                        moved = true;
+                        proto.handle_datagram(t, &server_tx_buf[..end]);
+                    }
+                }
+            }
+
+            proto.pump_endpoint_events();
+            while let Some(ev) = proto.conn.poll() {
+                moved = true;
+                if matches!(ev, Event::Connected) {
+                    proto.connected = true;
+                }
+            }
+            if proto.is_connected() && !moved {
+                break;
+            }
+            if !moved {
+                t = t.saturating_add(Duration::from_millis(5));
+                proto.handle_timeout(t);
+            }
+        }
+        server_conn
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    fn test_quic_client_tls_and_alpn(
+        dns_tls: &DnsTlsConfig,
+    ) -> (Arc<rustls::ClientConfig>, &'static [u8], &'static str) {
+        #[cfg(feature = "doq")]
+        {
+            (dns_tls.doq_client_config(), b"doq", "virtual.doq.test")
+        }
+        #[cfg(all(not(feature = "doq"), feature = "doh3"))]
+        {
+            (dns_tls.doh3_client_config(), b"h3", "virtual.doh3.test")
+        }
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn dns_quic_proto_far_future_origin_multi_century_jump_and_saturated_local_close() {
+        let client_addr: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let server_addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+
+        // 1. Handshake succeeds from a 500-year far-future `MonoTime` origin,
+        //    and a multi-century jump straight to `MonoTime::MAX` triggers
+        //    `ConnectionError::TimedOut` cleanly without panicking or livelocking.
+        {
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq", b"h3"]);
+            let (rustls_cfg, alpn, server_name) = test_quic_client_tls_and_alpn(&client_tls);
+            let client_cfg = build_dns_quic_client_config(
+                rustls_cfg,
+                dns_quic_transport_config(Duration::from_secs(30), 0),
+                alpn,
+            )
+            .unwrap();
+
+            let far_future = MonoTime::ZERO.plus(Duration::from_secs(500 * 365 * 86_400));
+            let mut proto =
+                DnsQuicProto::new_client(far_future, server_addr, server_name, client_cfg).unwrap();
+            let mut server_ep = Endpoint::new(
+                Arc::new(EndpointConfig::default()),
+                Some(Arc::new(server_cfg)),
+                false,
+                Some([17u8; 32]),
+            );
+            let server_bridge = QuinnInstantBridge::new(far_future);
+            let _server_conn = pump_proto_handshake(
+                &mut proto,
+                &mut server_ep,
+                server_bridge,
+                client_addr,
+                far_future,
+            );
+            assert!(
+                proto.is_connected(),
+                "DNS QUIC handshake must succeed from a 500-year far-future MonoTime origin"
+            );
+            assert_eq!(proto.negotiated_alpn().as_deref(), Some(alpn));
+            assert!(proto.last_server_activity >= far_future);
+
+            // Jump straight to `MonoTime::MAX`: due idle timer fires cleanly.
+            assert_eq!(proto.poll_timeout(MonoTime::MAX), Some(MonoTime::MAX));
+            proto.handle_timeout(MonoTime::MAX);
+            proto.pump_endpoint_events();
+            let mut saw_timed_out = false;
+            while let Some(ev) = proto.conn.poll() {
+                if matches!(
+                    ev,
+                    Event::ConnectionLost {
+                        reason: ConnectionError::TimedOut
+                    }
+                ) {
+                    saw_timed_out = true;
+                }
+            }
+            assert!(
+                saw_timed_out,
+                "multi-century jump to MonoTime::MAX must fire idle timeout cleanly"
+            );
+            assert_eq!(
+                proto.poll_timeout(MonoTime::MAX),
+                None,
+                "drained timed-out connection must report no pending timer"
+            );
+        }
+
+        // 2. Open connection starting 5s before `MonoTime::MAX`: unreachable
+        //    future timers past `MonoTime::MAX` return `None` from
+        //    `poll_timeout`, and local close at `MonoTime::MAX` transmits
+        //    `CONNECTION_CLOSE`, latches `overflowed_close`, and drains cleanly.
+        {
+            let (client_tls, _server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq", b"h3"]);
+            let (rustls_cfg, alpn, server_name) = test_quic_client_tls_and_alpn(&client_tls);
+            let client_cfg = build_dns_quic_client_config(
+                rustls_cfg,
+                dns_quic_transport_config(Duration::from_secs(30), 0),
+                alpn,
+            )
+            .unwrap();
+
+            let near_max = MonoTime::MAX.minus(Duration::from_secs(5));
+            let mut proto =
+                DnsQuicProto::new_client(near_max, server_addr, server_name, client_cfg).unwrap();
+            assert!(proto.next_transmit(near_max).is_some());
+
+            // Advance to `MonoTime::MAX` and drain any due handshake PTOs.
+            for _ in 0..8 {
+                if proto.poll_timeout(MonoTime::MAX) != Some(MonoTime::MAX) {
+                    break;
+                }
+                proto.handle_timeout(MonoTime::MAX);
+                while let Some(pkt) = proto.next_transmit(MonoTime::MAX) {
+                    proto.recycle_tx_buf(pkt);
+                }
+            }
+            assert_eq!(
+                proto.poll_timeout(MonoTime::MAX),
+                None,
+                "unreachable open-connection deadline past MonoTime::MAX must return None"
+            );
+
+            // Local close at `MonoTime::MAX` emits `CONNECTION_CLOSE`, latches
+            // `overflowed_close` at `MonoTime::MAX`, and drains cleanly.
+            proto.close_local(MonoTime::MAX, VarInt::from_u32(0), b"max-close");
+            assert!(
+                proto.next_transmit(MonoTime::MAX).is_some(),
+                "local close at MonoTime::MAX must emit CONNECTION_CLOSE before draining"
+            );
+            assert_eq!(proto.poll_timeout(MonoTime::MAX), Some(MonoTime::MAX));
+            proto.handle_timeout(MonoTime::MAX);
+            assert!(
+                proto.conn.is_drained(),
+                "local close at MonoTime::MAX must drain cleanly via overflowed_close"
+            );
+        }
+
+        // 3. Saturated connection with `max_idle_timeout(None)` jumping past
+        //    `bridge.max_delta()`: open connection parks cleanly (`None`), and
+        //    local close transmits `CONNECTION_CLOSE`, waits its latched
+        //    `3 * PTO` drain duration on `MonoTime`, and drains deterministically.
+        {
+            let (client_tls, mut server_cfg) = build_virtual_quic_tls(None, &[b"doq", b"h3"]);
+            let (rustls_cfg, alpn, server_name) = test_quic_client_tls_and_alpn(&client_tls);
+            let make_transport = || {
+                let mut transport = TransportConfig::default();
+                transport.initial_rtt(Duration::from_millis(10));
+                transport.keep_alive_interval(None);
+                transport.max_idle_timeout(None);
+                transport
+            };
+            server_cfg.transport_config(Arc::new(make_transport()));
+
+            let client_cfg =
+                build_dns_quic_client_config(rustls_cfg, make_transport(), alpn).unwrap();
+
+            let mut proto =
+                DnsQuicProto::new_client(MonoTime::ZERO, server_addr, server_name, client_cfg)
+                    .unwrap();
+            let mut server_ep = Endpoint::new(
+                Arc::new(EndpointConfig::default()),
+                Some(Arc::new(server_cfg)),
+                false,
+                Some([23u8; 32]),
+            );
+            let server_bridge = QuinnInstantBridge::new(MonoTime::ZERO);
+            let _server_conn = pump_proto_handshake(
+                &mut proto,
+                &mut server_ep,
+                server_bridge,
+                client_addr,
+                MonoTime::ZERO,
+            );
+            assert!(proto.is_connected());
+
+            let sat_now = MonoTime::ZERO
+                .saturating_add(proto.bridge.max_delta())
+                .saturating_add(Duration::from_secs(60));
+            assert!(
+                proto.bridge.to_quinn_checked(sat_now).1,
+                "sat_now must exceed QuinnInstantBridge::max_delta()"
+            );
+            assert!(!proto.conn.is_drained());
+            // Drain any pre-saturation timers (e.g. handshake KeyDiscard / PTO)
+            // and their outbound packets; once only post-saturation future
+            // timers remain, an open connection returns `None` cleanly without
+            // panicking or spinning.
+            for _ in 0..8 {
+                if proto.poll_timeout(sat_now) != Some(sat_now) {
+                    break;
+                }
+                proto.handle_timeout(sat_now);
+                while let Some(pkt) = proto.next_transmit(sat_now) {
+                    proto.recycle_tx_buf(pkt);
+                }
+            }
+            assert!(!proto.conn.is_drained());
+            assert_eq!(proto.poll_timeout(sat_now), None);
+
+            proto.close_local(sat_now, VarInt::from_u32(0), b"sat-close");
+            assert!(
+                proto.next_transmit(sat_now).is_some(),
+                "local close past saturation must transmit CONNECTION_CLOSE"
+            );
+            let drain_target = proto
+                .poll_timeout(sat_now)
+                .expect("closed saturated connection must latch Timer::Close onto MonoTime");
+            assert!(
+                drain_target > sat_now,
+                "saturated Timer::Close must wait 3*PTO after sat_now"
+            );
+
+            // Firing before `drain_target` must not drain prematurely.
+            proto.handle_timeout(sat_now);
+            assert!(!proto.conn.is_drained());
+
+            // Reaching `drain_target` drains cleanly.
+            proto.handle_timeout(drain_target);
+            assert!(
+                proto.conn.is_drained(),
+                "latched overflowed_close past saturation must drain deterministically"
+            );
+        }
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn drive_dns_quic_blocked_tx_stuck_pto_backs_off_and_fires_idle_timeout() {
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let sock = fabric.alloc_client_socket();
+            let client_addr = sock.local_addr();
+            let server_addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq", b"h3"]);
+            let (rustls_cfg, alpn, server_name) = test_quic_client_tls_and_alpn(&client_tls);
+
+            let mut transport = dns_quic_transport_config(Duration::from_secs(30), 0);
+            transport.initial_rtt(Duration::from_millis(10));
+            let client_cfg = build_dns_quic_client_config(rustls_cfg, transport, alpn).unwrap();
+            let timeline = Timeline::new(FakeRuntime::now());
+            let mut proto =
+                DnsQuicProto::new_client(MonoTime::ZERO, server_addr, server_name, client_cfg)
+                    .unwrap();
+            let mut server_ep = Endpoint::new(
+                Arc::new(EndpointConfig::default()),
+                Some(Arc::new(server_cfg)),
+                false,
+                Some([29u8; 32]),
+            );
+            let server_bridge = QuinnInstantBridge::new(MonoTime::ZERO);
+            let _server_conn = pump_proto_handshake(
+                &mut proto,
+                &mut server_ep,
+                server_bridge,
+                client_addr,
+                MonoTime::ZERO,
+            )
+            .expect("handshake must establish server connection");
+            assert!(proto.is_connected());
+
+            // Open a stream, emit an unacked packet dropped on the wire, then
+            // block outbound TX and write a second chunk so `send_slot` stays
+            // pending while `Timer::LossDetection <= quinn_now` masks `Timer::Idle`.
+            let sid = proto.conn.streams().open(quinn_proto::Dir::Bi).unwrap();
+            assert!(proto.conn.send_stream(sid).write(b"unacked").is_ok());
+            while let Some(pkt) = proto.next_transmit(MonoTime::ZERO) {
+                proto.recycle_tx_buf(pkt);
+            }
+
+            fabric.set_tx_blocked(true);
+            assert!(proto.conn.send_stream(sid).write(b"blocked").is_ok());
+
+            let mut handler = TerminalCaptureHandler;
+            let mut driver = pin!(drive_dns_quic::<VirtualUdpTransport, _>(
+                &sock,
+                &mut proto,
+                timeline,
+                &mut handler,
+            ));
+
+            let wakes = Arc::new(FlagWaker::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut wake_cx = Context::from_waker(&waker);
+
+            // Initial poll queues `b"blocked"` into blocked `send_slot` and parks.
+            assert!(driver.as_mut().poll(&mut wake_cx).is_pending());
+            assert!(!wakes.0.swap(false, Ordering::AcqRel));
+
+            // Advance 1s (past PTO): driver handles PTO once, arms backed-off
+            // watchdog, and parks cleanly with ZERO self-wakes.
+            rt.advance(Duration::from_secs(1));
+            wakes.0.store(false, Ordering::Release);
+            assert!(driver.as_mut().poll(&mut wake_cx).is_pending());
+            assert!(
+                !wakes.0.load(Ordering::Acquire),
+                "blocked TX with stuck PTO must park cleanly without self-waking"
+            );
+
+            // Unrelated early wakeup at +50ms must not push out the +100ms timer.
+            rt.advance(Duration::from_millis(50));
+            assert!(!wakes.0.load(Ordering::Acquire));
+            assert!(driver.as_mut().poll(&mut wake_cx).is_pending());
+            assert!(!wakes.0.load(Ordering::Acquire));
+
+            // Reaching +100ms wakes the driver via its armed backoff timer and
+            // doubles the exponential backoff step to +200ms.
+            rt.advance(Duration::from_millis(50));
+            assert!(
+                wakes.0.swap(false, Ordering::AcqRel),
+                "100ms backed-off watchdog must wake drive_dns_quic"
+            );
+            assert!(driver.as_mut().poll(&mut wake_cx).is_pending());
+            assert!(!wakes.0.load(Ordering::Acquire));
+
+            // Second exponential backoff step: no wake at +100ms, wake at +200ms.
+            rt.advance(Duration::from_millis(100));
+            assert!(
+                !wakes.0.load(Ordering::Acquire),
+                "second backoff step (200ms) must not wake early at +100ms"
+            );
+            rt.advance(Duration::from_millis(100));
+            assert!(
+                wakes.0.swap(false, Ordering::AcqRel),
+                "second backoff step must wake drive_dns_quic at +200ms"
+            );
+            assert!(driver.as_mut().poll(&mut wake_cx).is_pending());
+            assert!(!wakes.0.load(Ordering::Acquire));
+
+            // Advance past the 30s idle timeout while TX remains blocked:
+            // watchdog wakes the driver and fires `Timer::Idle` cleanly.
+            rt.advance(Duration::from_secs(35));
+            assert!(wakes.0.swap(false, Ordering::AcqRel));
+            match driver.as_mut().poll(&mut wake_cx) {
+                Poll::Ready(err) => {
+                    assert_eq!(
+                        err.quic_kind(),
+                        Some(DnsQuicKind::TimedOut),
+                        "expected TimedOut once idle timeout elapses under blocked TX, got {err:?}"
+                    );
+                }
+                Poll::Pending => {
+                    panic!("drive_dns_quic must exit with TimedOut after idle timeout")
+                }
+            }
+        });
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    struct TerminalCaptureHandler;
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    impl QuicSessionHandler for TerminalCaptureHandler {
+        type Output = DnsError;
+
+        fn on_poll(
+            &mut self,
+            _proto: &mut DnsQuicProto,
+            _cx: &mut Context<'_>,
+            _now: MonoTime,
+        ) -> ControlFlow<Self::Output> {
+            ControlFlow::Continue(())
+        }
+
+        fn on_stream_event(
+            &mut self,
+            _proto: &mut DnsQuicProto,
+            _event: StreamEvent,
+            _now: MonoTime,
+        ) -> ControlFlow<Self::Output> {
+            ControlFlow::Continue(())
+        }
+
+        fn on_terminal_error(
+            &mut self,
+            _proto: &mut DnsQuicProto,
+            error: DnsError,
+            _now: MonoTime,
+        ) -> Self::Output {
+            error
+        }
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn drive_dns_quic_non_fatal_recv_error_under_stuck_pto_rearms_recv_normal_and_saturated() {
+        for saturated in [false, true] {
+            FakeRuntime::enter(|rt| {
+                let fabric = VirtualUdpFabric::new();
+                let sock = fabric.alloc_client_socket();
+                let client_addr = sock.local_addr();
+                let server_addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+
+                let idle = if saturated {
+                    None
+                } else {
+                    Some(Duration::from_secs(30))
+                };
+                let (client_tls, mut server_cfg) = build_virtual_quic_tls(idle, &[b"doq", b"h3"]);
+                let (rustls_cfg, alpn, server_name) = test_quic_client_tls_and_alpn(&client_tls);
+                let make_transport = || {
+                    let mut transport = TransportConfig::default();
+                    transport.initial_rtt(Duration::from_millis(10));
+                    transport.keep_alive_interval(None);
+                    transport.max_idle_timeout(
+                        idle.and_then(|d| quinn_proto::IdleTimeout::try_from(d).ok()),
+                    );
+                    transport
+                };
+                server_cfg.transport_config(Arc::new(make_transport()));
+                let client_cfg =
+                    build_dns_quic_client_config(rustls_cfg, make_transport(), alpn).unwrap();
+
+                let timeline = Timeline::new(FakeRuntime::now());
+                let mut proto =
+                    DnsQuicProto::new_client(MonoTime::ZERO, server_addr, server_name, client_cfg)
+                        .unwrap();
+                let mut server_ep = Endpoint::new(
+                    Arc::new(EndpointConfig::default()),
+                    Some(Arc::new(server_cfg)),
+                    false,
+                    Some([31u8; 32]),
+                );
+                let server_bridge = QuinnInstantBridge::new(MonoTime::ZERO);
+                let (_ch, mut server_conn) = pump_proto_handshake(
+                    &mut proto,
+                    &mut server_ep,
+                    server_bridge,
+                    client_addr,
+                    MonoTime::ZERO,
+                )
+                .expect("handshake must establish server connection");
+                assert!(proto.is_connected());
+
+                // Emit one unacked stream packet (dropped on the wire), then
+                // block outbound TX and write another chunk so `send_slot`
+                // stays pending under stuck PTO.
+                let sid = proto.conn.streams().open(quinn_proto::Dir::Bi).unwrap();
+                assert!(proto.conn.send_stream(sid).write(b"unacked").is_ok());
+                while let Some(pkt) = proto.next_transmit(MonoTime::ZERO) {
+                    proto.recycle_tx_buf(pkt);
+                }
+                fabric.set_tx_blocked(true);
+                assert!(proto.conn.send_stream(sid).write(b"blocked").is_ok());
+
+                let mut handler = TerminalCaptureHandler;
+                let mut driver = pin!(drive_dns_quic::<VirtualUdpTransport, _>(
+                    &sock,
+                    &mut proto,
+                    timeline,
+                    &mut handler,
+                ));
+
+                let wakes = Arc::new(FlagWaker::default());
+                let waker = Waker::from(Arc::clone(&wakes));
+                let mut wake_cx = Context::from_waker(&waker);
+
+                // Initial poll queues `b"blocked"` into blocked `send_slot` and parks.
+                assert!(driver.as_mut().poll(&mut wake_cx).is_pending());
+                assert!(!wakes.0.swap(false, Ordering::AcqRel));
+
+                // Advance past PTO (normal) or past bridge saturation (saturated).
+                if saturated {
+                    let sat_jump = QuinnInstantBridge::new(MonoTime::ZERO)
+                        .max_delta()
+                        .saturating_add(Duration::from_secs(60));
+                    rt.advance(sat_jump);
+                } else {
+                    rt.advance(Duration::from_secs(1));
+                }
+                wakes.0.store(false, Ordering::Release);
+                assert!(driver.as_mut().poll(&mut wake_cx).is_pending());
+                assert!(
+                    !wakes.0.load(Ordering::Acquire),
+                    "stuck PTO (saturated={saturated}) must park without self-waking"
+                );
+
+                // Inject a non-fatal connected-socket recv error (`ConnectionRefused`)
+                // while parked on stuck PTO: `drive_dns_quic` MUST re-arm `recv_slot`
+                // before returning `Poll::Pending`.
+                if !saturated {
+                    rt.advance(Duration::from_millis(10));
+                }
+                fabric.inject_recv_error(client_addr, io::ErrorKind::ConnectionRefused);
+                assert!(wakes.0.swap(false, Ordering::AcqRel));
+                assert!(driver.as_mut().poll(&mut wake_cx).is_pending());
+                assert!(
+                    !wakes.0.load(Ordering::Acquire),
+                    "non-fatal recv error under stuck PTO (saturated={saturated}) must re-arm recv and park cleanly"
+                );
+
+                // Immediately deliver a real server `CONNECTION_CLOSE(DOQ_NO_ERROR)`
+                // datagram with ZERO clock advance: must wake `drive_dns_quic`
+                // immediately (no 100ms deafness in normal mode, no permanent
+                // deadlock in saturated mode!).
+                let server_now = server_bridge.to_quinn(timeline.at(FakeRuntime::now()));
+                server_conn.close(
+                    server_now,
+                    VarInt::from_u32(DnsQuicKind::DOQ_NO_ERROR as u32),
+                    Bytes::from_static(b"server-close"),
+                );
+                let mut tx_buf = Vec::new();
+                let tx = server_conn
+                    .poll_transmit(server_now, 1, &mut tx_buf)
+                    .expect("server must emit CONNECTION_CLOSE");
+                fabric.send_s2c(client_addr, tx_buf[..tx.size].to_vec());
+
+                assert!(
+                    wakes.0.swap(false, Ordering::AcqRel),
+                    "server datagram after non-fatal recv error (saturated={saturated}) must wake recv_slot immediately"
+                );
+                match driver.as_mut().poll(&mut wake_cx) {
+                    Poll::Ready(err) => {
+                        assert_eq!(
+                            err.quic_kind(),
+                            Some(DnsQuicKind::ApplicationClose {
+                                code: DnsQuicKind::DOQ_NO_ERROR,
+                            }),
+                            "expected server ApplicationClose(DOQ_NO_ERROR), got {err:?}"
+                        );
+                    }
+                    Poll::Pending => {
+                        panic!("drive_dns_quic must process server CONNECTION_CLOSE immediately")
+                    }
+                }
+            });
+        }
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn drive_dns_quic_yield_once_flushes_unblocked_send_or_drains_blocked_send() {
+        for unblock_before_poll_2 in [true, false] {
+            FakeRuntime::enter(|rt| {
+                let fabric = VirtualUdpFabric::new();
+                let sock = fabric.alloc_client_socket();
+                let client_addr = sock.local_addr();
+                let server_addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+
+                let (client_tls, mut server_cfg) = build_virtual_quic_tls(None, &[b"doq", b"h3"]);
+                let (rustls_cfg, alpn, server_name) = test_quic_client_tls_and_alpn(&client_tls);
+                let make_transport = || {
+                    let mut transport = TransportConfig::default();
+                    transport.initial_rtt(Duration::from_millis(10));
+                    transport.keep_alive_interval(None);
+                    transport.max_idle_timeout(None);
+                    transport
+                };
+                server_cfg.transport_config(Arc::new(make_transport()));
+                let client_cfg =
+                    build_dns_quic_client_config(rustls_cfg, make_transport(), alpn).unwrap();
+
+                let timeline = Timeline::new(FakeRuntime::now());
+                let mut proto =
+                    DnsQuicProto::new_client(MonoTime::ZERO, server_addr, server_name, client_cfg)
+                        .unwrap();
+                let mut server_ep = Endpoint::new(
+                    Arc::new(EndpointConfig::default()),
+                    Some(Arc::new(server_cfg)),
+                    false,
+                    Some([37u8; 32]),
+                );
+                let server_bridge = QuinnInstantBridge::new(MonoTime::ZERO);
+                let (_ch, mut server_conn) = pump_proto_handshake(
+                    &mut proto,
+                    &mut server_ep,
+                    server_bridge,
+                    client_addr,
+                    MonoTime::ZERO,
+                )
+                .expect("handshake must establish server connection");
+                assert!(proto.is_connected());
+
+                // Jump past bridge saturation and drain any pre-saturation timers.
+                let sat_jump = proto
+                    .bridge
+                    .max_delta()
+                    .saturating_add(Duration::from_secs(60));
+                rt.advance(sat_jump);
+                let sat_now = timeline.at(FakeRuntime::now());
+                for _ in 0..8 {
+                    if proto.poll_timeout(sat_now) != Some(sat_now) {
+                        break;
+                    }
+                    proto.handle_timeout(sat_now);
+                    while let Some(pkt) = proto.next_transmit(sat_now) {
+                        proto.recycle_tx_buf(pkt);
+                    }
+                }
+                assert!(!proto.conn.is_drained());
+
+                // Block TX and locally close: Poll 1a queues `CONNECTION_CLOSE`
+                // into blocked `send_slot` and latches `overflowed_close` at
+                // `drain_target = sat_now + 3*PTO`.
+                fabric.set_tx_blocked(true);
+                proto.close_local(
+                    sat_now,
+                    VarInt::from_u32(DnsQuicKind::DOQ_NO_ERROR as u32),
+                    b"yield-once",
+                );
+
+                {
+                    let mut handler = TerminalCaptureHandler;
+                    let mut driver = pin!(drive_dns_quic::<VirtualUdpTransport, _>(
+                        &sock,
+                        &mut proto,
+                        timeline,
+                        &mut handler,
+                    ));
+
+                    let wakes = Arc::new(FlagWaker::default());
+                    let waker = Waker::from(Arc::clone(&wakes));
+                    let mut wake_cx = Context::from_waker(&waker);
+
+                    assert!(driver.as_mut().poll(&mut wake_cx).is_pending());
+                    assert!(!wakes.0.swap(false, Ordering::AcqRel));
+                    assert!(fabric.take_c2s().is_empty());
+
+                    // Advance clock past `3*PTO` during blocked `send_slot` poll so
+                    // Step 6 observes `Due { deadline_quinn: None }` under `TxBlocked`
+                    // and returns `TimerAction::YieldOnce` (scheduling Poll 2).
+                    fabric.set_advance_on_blocked_send(rt.clock(), Duration::from_secs(5));
+                    assert!(
+                        driver.as_mut().poll(&mut wake_cx).is_pending(),
+                        "TimerAction::YieldOnce must yield once before draining overflowed_close"
+                    );
+                    assert!(
+                        wakes.0.swap(false, Ordering::AcqRel),
+                        "TimerAction::YieldOnce must schedule a wakeup for Poll 2"
+                    );
+
+                    if unblock_before_poll_2 {
+                        fabric.set_tx_blocked(false);
+                    }
+
+                    // Poll 2: if unblocked, flushes `CONNECTION_CLOSE` BEFORE firing
+                    // `overflowed_close`; if still blocked, drains cleanly on Poll 2.
+                    match driver.as_mut().poll(&mut wake_cx) {
+                        Poll::Ready(err) => {
+                            assert_eq!(err.quic_kind(), Some(DnsQuicKind::Closed));
+                        }
+                        Poll::Pending => {
+                            panic!("Poll 2 after YieldOnce must drain deterministically")
+                        }
+                    }
+                }
+                assert!(proto.conn.is_drained());
+
+                let sent = fabric.take_c2s();
+                if unblock_before_poll_2 {
+                    assert!(
+                        !sent.is_empty(),
+                        "unblocked send_slot before Poll 2 must transmit CONNECTION_CLOSE"
+                    );
+                    let server_now = server_bridge.to_quinn(timeline.at(FakeRuntime::now()));
+                    let mut resp = Vec::new();
+                    let mut saw_app_close = false;
+                    for (from, pkt) in sent {
+                        if let Some(DatagramEvent::ConnectionEvent(_, ev)) = server_ep.handle(
+                            server_now,
+                            from,
+                            None,
+                            None,
+                            BytesMut::from(pkt.as_slice()),
+                            &mut resp,
+                        ) {
+                            server_conn.handle_event(ev);
+                        }
+                        while let Some(ev) = server_conn.poll() {
+                            if matches!(
+                                ev,
+                                Event::ConnectionLost {
+                                    reason: ConnectionError::ApplicationClosed(close)
+                                } if close.error_code == VarInt::from_u32(DnsQuicKind::DOQ_NO_ERROR as u32)
+                            ) {
+                                saw_app_close = true;
+                            }
+                        }
+                    }
+                    assert!(
+                        saw_app_close,
+                        "server must decode client's flushed CONNECTION_CLOSE(DOQ_NO_ERROR)"
+                    );
+                } else {
+                    assert!(
+                        sent.is_empty(),
+                        "still-blocked socket must drain cleanly on Poll 2 with zero sent packets"
+                    );
+                }
+            });
+        }
     }
 }
