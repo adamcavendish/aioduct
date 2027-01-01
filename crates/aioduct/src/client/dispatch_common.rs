@@ -35,12 +35,10 @@ use crate::pool::{
     RetryPeers,
 };
 #[cfg(feature = "rustls")]
-use crate::pool::{AliasRoute, RejectedAlias, TcpAdmission};
+use crate::pool::{AliasRoute, TcpAdmission};
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::{FirstByte, TimeoutBodyMode, UploadProgress};
-#[cfg(feature = "rustls")]
-use crate::tls::RustlsConnector;
 
 use super::connect_protocol::ConnectProtocolMode;
 use super::connection_lifecycle::{
@@ -269,6 +267,77 @@ fn should_measure_tcp_for_conn<B>(core: &HttpEngineCore<B>, conn: &PooledConnect
     }
 }
 
+#[inline]
+fn record_pooled_checkout<B: 'static>(
+    core: &HttpEngineCore<B>,
+    conn: &PooledConnection<B>,
+    key: &PoolKey,
+    attempt_observer: Option<&AttemptObserver>,
+) -> bool {
+    let coalesced = conn.is_coalesced_for(key);
+    if coalesced {
+        core.pool.record_checkout_coalesced_hit();
+        if let Some(observer) = attempt_observer
+            && observer.acquisition_enabled()
+        {
+            observer.pool_lookup(PoolLookupResult::Coalesced);
+        }
+    } else {
+        core.pool.record_checkout_hit();
+    }
+    coalesced
+}
+
+#[cfg(feature = "rustls")]
+#[allow(clippy::too_many_arguments)]
+async fn acquire_alias_inner<R: RuntimeCompletion, B: 'static>(
+    core: &HttpEngineCore<B>,
+    original_uri: &Uri,
+    authority_host: &str,
+    authority_port: u16,
+    route: AliasRoute<'_>,
+    bounded: bool,
+    deadline: &mut ConnectionDeadline,
+    attempt_observer: Option<&AttemptObserver>,
+    resolved: &mut Option<Result<Vec<SocketAddr>, AioductError>>,
+) -> Result<Option<TcpAdmission<B>>, AioductError> {
+    #[cfg(feature = "http3")]
+    let key = route.target;
+    let lookup_deadline = *deadline;
+    let lookup = async move {
+        let mut dns =
+            attempt_observer.and_then(|o| o.acquisition_scope(ConnectionAcquisitionPhase::Dns));
+        let resolve_deadline = lookup_deadline.acquisition_deadline();
+        let answer = lookup_deadline
+            .run::<R, _, _>(async {
+                #[cfg(feature = "http3")]
+                if let Some((host, port)) = &key.h3_endpoint {
+                    return core
+                        .resolve_h3_authority::<R>(host, *port, resolve_deadline)
+                        .await;
+                }
+                core.resolve_all_authority_on::<R>(authority_host, authority_port, resolve_deadline)
+                    .await
+            })
+            .await;
+        if let Some(dns) = &mut dns {
+            dns.result(&answer);
+        }
+        answer
+    };
+    super::dispatch::alias::acquire::<R, B>(
+        core,
+        original_uri,
+        route,
+        bounded,
+        deadline,
+        attempt_observer,
+        lookup,
+        resolved,
+    )
+    .await
+}
+
 /// Mode-specific transport hooks shared across pooled, fresh, and HTTP/3
 /// dispatch paths.
 ///
@@ -279,26 +348,9 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
 {
     type SendGuard;
 
-    fn record_pooled_checkout(
-        core: &HttpEngineCore<Self::BoxBody>,
-        conn: &PooledConnection<Self::BoxBody>,
-        key: &PoolKey,
-        attempt_observer: Option<&AttemptObserver>,
-    ) -> bool;
-
     fn begin_send(conn: &PooledConnection<Self::BoxBody>) -> Self::SendGuard;
 
     fn finish_send_ok(guard: &mut Self::SendGuard);
-
-    #[cfg(feature = "rustls")]
-    fn checkout_verified_alias(
-        core: &HttpEngineCore<Self::BoxBody>,
-        key: &PoolKey,
-        addrs: &[SocketAddr],
-        alternate: bool,
-        excluded: Option<&RejectedAlias>,
-        tls: &RustlsConnector,
-    ) -> Option<PooledConnection<Self::BoxBody>>;
 
     #[cfg(feature = "rustls")]
     type AcquireAliasFuture<'a>: Future<Output = Result<Option<TcpAdmission<Self::BoxBody>>, AioductError>>
@@ -492,45 +544,10 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
     type SendGuard = ();
 
     #[inline]
-    fn record_pooled_checkout(
-        core: &HttpEngineCore<Self::BoxBody>,
-        conn: &PooledConnection<Self::BoxBody>,
-        key: &PoolKey,
-        attempt_observer: Option<&AttemptObserver>,
-    ) -> bool {
-        let coalesced = conn.is_coalesced_for(key);
-        if coalesced {
-            core.pool.record_checkout_coalesced_hit();
-            if let Some(observer) = attempt_observer
-                && observer.acquisition_enabled()
-            {
-                observer.pool_lookup(PoolLookupResult::Coalesced);
-            }
-        } else {
-            core.pool.record_checkout_hit();
-        }
-        coalesced
-    }
-
-    #[inline]
     fn begin_send(_conn: &PooledConnection<Self::BoxBody>) -> Self::SendGuard {}
 
     #[inline]
     fn finish_send_ok(_guard: &mut Self::SendGuard) {}
-
-    #[cfg(feature = "rustls")]
-    #[inline]
-    fn checkout_verified_alias(
-        core: &HttpEngineCore<Self::BoxBody>,
-        key: &PoolKey,
-        addrs: &[SocketAddr],
-        alternate: bool,
-        excluded: Option<&RejectedAlias>,
-        tls: &RustlsConnector,
-    ) -> Option<PooledConnection<Self::BoxBody>> {
-        core.pool
-            .checkout_verified_alias(key, addrs, alternate, excluded, tls)
-    }
 
     #[cfg(feature = "rustls")]
     type AcquireAliasFuture<'a>
@@ -556,47 +573,17 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
         attempt_observer: Option<&'a AttemptObserver>,
         resolved: &'a mut Option<Result<Vec<SocketAddr>, AioductError>>,
     ) -> Self::AcquireAliasFuture<'a> {
-        Box::pin(async move {
-            #[cfg(feature = "http3")]
-            let key = route.target;
-            let lookup_deadline = *deadline;
-            let lookup = async move {
-                let mut dns = attempt_observer
-                    .and_then(|o| o.acquisition_scope(ConnectionAcquisitionPhase::Dns));
-                let resolve_deadline = lookup_deadline.acquisition_deadline();
-                let answer = lookup_deadline
-                    .run::<R, _, _>(async {
-                        #[cfg(feature = "http3")]
-                        if let Some((host, port)) = &key.h3_endpoint {
-                            return core
-                                .resolve_h3_authority::<R>(host, *port, resolve_deadline)
-                                .await;
-                        }
-                        core.resolve_all_authority_on::<R>(
-                            authority_host,
-                            authority_port,
-                            resolve_deadline,
-                        )
-                        .await
-                    })
-                    .await;
-                if let Some(dns) = &mut dns {
-                    dns.result(&answer);
-                }
-                answer
-            };
-            super::dispatch::alias::acquire::<R>(
-                core,
-                original_uri,
-                route,
-                bounded,
-                deadline,
-                attempt_observer,
-                lookup,
-                resolved,
-            )
-            .await
-        })
+        Box::pin(acquire_alias_inner::<R, Self::BoxBody>(
+            core,
+            original_uri,
+            authority_host,
+            authority_port,
+            route,
+            bounded,
+            deadline,
+            attempt_observer,
+            resolved,
+        ))
     }
 
     #[inline]
@@ -731,17 +718,6 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
     type SendGuard = LocalH1SendGuard;
 
     #[inline]
-    fn record_pooled_checkout(
-        core: &HttpEngineCore<Self::BoxBody>,
-        _conn: &PooledConnection<Self::BoxBody>,
-        _key: &PoolKey,
-        _attempt_observer: Option<&AttemptObserver>,
-    ) -> bool {
-        core.pool.record_checkout_hit();
-        false
-    }
-
-    #[inline]
     fn begin_send(conn: &PooledConnection<Self::BoxBody>) -> Self::SendGuard {
         let handoff = conn.local_h1_handoff.as_ref().map(|handoff| {
             handoff.request_started();
@@ -756,37 +732,36 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
     }
 
     #[cfg(feature = "rustls")]
-    #[inline]
-    fn checkout_verified_alias(
-        _core: &HttpEngineCore<Self::BoxBody>,
-        _key: &PoolKey,
-        _addrs: &[SocketAddr],
-        _alternate: bool,
-        _excluded: Option<&RejectedAlias>,
-        _tls: &RustlsConnector,
-    ) -> Option<PooledConnection<Self::BoxBody>> {
-        None
-    }
-
-    #[cfg(feature = "rustls")]
     type AcquireAliasFuture<'a>
-        = std::future::Ready<Result<Option<TcpAdmission<Self::BoxBody>>, AioductError>>
+        = std::pin::Pin<
+        Box<dyn Future<Output = Result<Option<TcpAdmission<Self::BoxBody>>, AioductError>> + 'a>,
+    >
     where
         Self: 'a;
 
     #[cfg(feature = "rustls")]
     fn acquire_alias<'a>(
-        _core: &'a HttpEngineCore<Self::BoxBody>,
-        _original_uri: &'a Uri,
-        _authority_host: &'a str,
-        _authority_port: u16,
-        _route: AliasRoute<'a>,
-        _bounded: bool,
-        _deadline: &'a mut ConnectionDeadline,
-        _attempt_observer: Option<&'a AttemptObserver>,
-        _resolved: &'a mut Option<Result<Vec<SocketAddr>, AioductError>>,
+        core: &'a HttpEngineCore<Self::BoxBody>,
+        original_uri: &'a Uri,
+        authority_host: &'a str,
+        authority_port: u16,
+        route: AliasRoute<'a>,
+        bounded: bool,
+        deadline: &'a mut ConnectionDeadline,
+        attempt_observer: Option<&'a AttemptObserver>,
+        resolved: &'a mut Option<Result<Vec<SocketAddr>, AioductError>>,
     ) -> Self::AcquireAliasFuture<'a> {
-        std::future::ready(Ok(None))
+        Box::pin(acquire_alias_inner::<R, Self::BoxBody>(
+            core,
+            original_uri,
+            authority_host,
+            authority_port,
+            route,
+            bounded,
+            deadline,
+            attempt_observer,
+            resolved,
+        ))
     }
 
     #[inline]
@@ -1195,7 +1170,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             capture_cache_request_time,
         } = context;
 
-        let coalesced = M::record_pooled_checkout(&self.core, &conn, &pool_key, attempt_observer);
+        let coalesced = record_pooled_checkout(&self.core, &conn, &pool_key, attempt_observer);
         // A writable sender from a prior-knowledge dial is not evidence of a
         // valid peer preface. Check the requesting hint, not the owner's key.
         let adaptive_h2_reuse = pool_key.protocol == ProtocolHint::AdaptiveH2c

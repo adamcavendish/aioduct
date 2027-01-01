@@ -841,6 +841,19 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self
     }
 
+    /// Enable or disable HTTP/2 and HTTP/3 connection coalescing across HTTPS
+    /// origins that share a resolved IP address and a certificate valid for
+    /// both hosts (default: `true`, RFC 9113 §9.1.1 / RFC 9114 §3.3).
+    ///
+    /// Applies only to direct HTTPS requests using a verifying TLS connector
+    /// (disabled automatically when `danger_accept_invalid_certs` or
+    /// `danger_accept_invalid_hostnames` is set, or when proxying / client-side
+    /// load balancing / `force_addr` is active).
+    pub fn connection_coalescing(mut self, enabled: bool) -> Self {
+        self.inner.connection_coalescing = enabled;
+        self
+    }
+
     /// Mark a header as sensitive so it is stripped on cross-origin redirects.
     ///
     /// The standard headers `Authorization`, `Cookie`, and `Proxy-Authorization`

@@ -66,8 +66,6 @@ pub(crate) trait BuildEngineMode<R: RuntimeCompletion>: ExecutionMode {
     #[cfg(unix)]
     fn resolve_unix_socket(unix_socket: Option<PathBuf>) -> Option<PathBuf>;
 
-    fn resolve_connection_coalescing(enabled: bool) -> bool;
-
     #[cfg(all(feature = "http3", feature = "rustls"))]
     fn build_h3_endpoint(
         inputs: H3BuildInputs<'_>,
@@ -88,11 +86,6 @@ impl<R: RuntimePoll> BuildEngineMode<R> for SendMode {
     #[inline]
     fn resolve_unix_socket(unix_socket: Option<PathBuf>) -> Option<PathBuf> {
         unix_socket
-    }
-
-    #[inline]
-    fn resolve_connection_coalescing(enabled: bool) -> bool {
-        enabled
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -132,11 +125,6 @@ impl<R: RuntimeLocal> BuildEngineMode<R> for LocalMode {
     #[inline]
     fn resolve_unix_socket(_unix_socket: Option<PathBuf>) -> Option<PathBuf> {
         None
-    }
-
-    #[inline]
-    fn resolve_connection_coalescing(_enabled: bool) -> bool {
-        false
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -770,7 +758,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
                 hsts,
                 adaptive_h2c: self.adaptive_h2c,
                 h2c_probe_cache,
-                connection_coalescing: M::resolve_connection_coalescing(self.connection_coalescing),
+                connection_coalescing: self.connection_coalescing,
                 sensitive_headers: self.sensitive_headers,
                 #[cfg(feature = "rustls")]
                 tls,

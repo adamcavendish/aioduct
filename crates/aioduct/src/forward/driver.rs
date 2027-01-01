@@ -92,6 +92,8 @@ where
     let mut resp = execution?;
     resp.extensions_mut()
         .remove::<crate::client::AltSvcMisdirected>();
+    resp.extensions_mut()
+        .remove::<std::sync::Arc<crate::pool::RejectedAlias>>();
     #[cfg(all(feature = "http3", feature = "rustls"))]
     {
         resp.extensions_mut()

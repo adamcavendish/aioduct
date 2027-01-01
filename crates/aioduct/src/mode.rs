@@ -119,20 +119,14 @@ assert_send::<aioduct::ChunkDownload<(), (), aioduct::NoopObserver, aioduct::Loc
 fn assert_send<T: Send>() {}
 assert_send::<aioduct::ForwardBuilder<'static, (), (), (), aioduct::NoopObserver, aioduct::LocalMode>>();
 ```
-
-`SendMode`-only capabilities on [`HttpEngineBuilder`](crate::HttpEngineBuilder)
-and [`HttpEngine`](crate::HttpEngine) are rejected at compile time for `LocalMode`:
-
-```compile_fail,E0599
-fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
-    let _ = b.connection_coalescing(true);
-}
-```
 "#
 )]
 #[cfg_attr(
     all(unix, not(target_arch = "wasm32")),
     doc = r#"
+`SendMode`-only capabilities on [`HttpEngineBuilder`](crate::HttpEngineBuilder)
+are rejected at compile time for `LocalMode`:
+
 ```compile_fail,E0599
 fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
     let _ = b.unix_socket("/tmp/test.sock");
@@ -1977,6 +1971,10 @@ mod tests {
             };
             let _ = b;
         };
-        let _ = check;
+        let check_local = |b: crate::HttpEngineBuilder<(), (), crate::NoopObserver, LocalMode>| {
+            let b = b.connection_coalescing(true);
+            let _ = b;
+        };
+        let _ = (check, check_local);
     }
 }

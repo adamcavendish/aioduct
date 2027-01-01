@@ -14,11 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
 use aioduct::RetryConfig;
 use aioduct::dns::{DnsConfig, LookupSource, NameServer};
-#[cfg(any(feature = "tokio", feature = "smol"))]
-use aioduct::runtime::{ConnectorSend, RuntimePoll};
 use aioduct::tls::{Certificate, RustlsConnector};
 use aioduct::{
     ConnectionAcquisitionEvent, ConnectionAcquisitionPhase, EngineMode, Http3Config, HttpEngine,
@@ -1450,11 +1447,12 @@ where
     .unwrap();
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-fn check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let b_attempts = Arc::new(AtomicUsize::new(0));
     let b_attempts_srv = Arc::clone(&b_attempts);
     let (h3_addr, h3_cert, h3_count) = peers().block_on(async {
@@ -1512,7 +1510,7 @@ fn check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly<
 
     R::block_on(async {
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(h3_cert.to_vec())]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .connection_coalescing(true)
@@ -2181,6 +2179,16 @@ mod contract {
                             $mode,
                         >();
                     }
+
+                    #[test]
+                    fn coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly() {
+                        check_context();
+                        super::super::super::check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly::<
+                            $runtime,
+                            $module::TcpConnector,
+                            $mode,
+                        >();
+                    }
                 }
             }
         };
@@ -2192,29 +2200,4 @@ mod contract {
     dns_http3_suite!(smol, SmolRuntime, smol_rt, SendMode, true);
     #[cfg(feature = "compio")]
     dns_http3_suite!(compio, CompioRuntime, compio_rt, LocalMode, true);
-}
-
-#[cfg(any(feature = "tokio", feature = "smol"))]
-mod send_mode_coalescing {
-    #[cfg(feature = "tokio")]
-    #[test]
-    fn tokio_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly() {
-        super::check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly::<
-            aioduct::runtime::TokioRuntime,
-            aioduct::runtime::tokio_rt::TcpConnector,
-        >();
-    }
-
-    #[cfg(feature = "smol")]
-    #[test]
-    fn smol_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly() {
-        assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "smol coalesced H3 test must execute outside any Tokio runtime context"
-        );
-        super::check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly::<
-            aioduct::runtime::SmolRuntime,
-            aioduct::runtime::smol_rt::TcpConnector,
-        >();
-    }
 }

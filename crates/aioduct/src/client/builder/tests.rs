@@ -296,7 +296,7 @@ fn builder_and_engine_preserve_send_and_accept_local_modes() {
         )
         .build_inner()
         .expect("LocalMode build_inner");
-    assert!(!local_direct.inner.core.connection_coalescing);
+    assert!(local_direct.inner.core.connection_coalescing);
 }
 
 // ── 2. Validation and error precedence parity ────────────────────────────────
@@ -790,7 +790,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             assert!(compio_shared.inner.h3_endpoint.is_some());
             assert!(compio_shared.inner.core.h3_enabled);
             assert!(compio_shared.inner.core.prefer_h3);
-            assert!(!compio_shared.inner.core.connection_coalescing);
+            assert!(compio_shared.inner.core.connection_coalescing);
 
             // Exclusive CompioClient alt_svc_h3 build and convenience constructors.
             let compio_alt = crate::CompioClient::builder()
@@ -834,10 +834,10 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
         }
     }
 
-    // LocalMode: defaults start with builder.connection_coalescing == true,
-    // yet LocalMode::build_inner MUST force connection_coalescing == false and
-    // unix_socket == None (before build_resolver so load balancing still succeeds),
-    // while preserving HTTP/3 settings configured via the unified builder API.
+    // LocalMode: connection_coalescing defaults to true and can be toggled to
+    // false via the unified builder API, while unix_socket is still normalized
+    // to None (before build_resolver so load balancing still succeeds), and
+    // HTTP/3 settings are preserved.
     let local_builder =
         HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
             LocalNoopConnector::default(),
@@ -845,7 +845,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
         .client_side_load_balancing(ClientSideLoadBalancingConfig::default());
     assert!(
         local_builder.inner.connection_coalescing,
-        "builder struct default starts true before LocalMode normalization"
+        "LocalMode builder defaults connection_coalescing to true"
     );
     #[cfg(unix)]
     let local_builder = {
@@ -858,7 +858,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
     let local_engine = local_builder
         .build()
         .expect("LocalMode must normalize unix_socket before resolver validation");
-    assert!(!local_engine.inner.core.connection_coalescing);
+    assert!(local_engine.inner.core.connection_coalescing);
     assert!(local_engine.inner.core.client_side_load_balancing);
     assert!(local_engine.inner.discovery.is_some());
     #[cfg(unix)]
@@ -869,6 +869,15 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
         assert!(local_engine.inner.core.h3_enabled);
         assert!(local_engine.inner.core.prefer_h3);
     }
+
+    let local_no_coalescing =
+        HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+            LocalNoopConnector::default(),
+        )
+        .connection_coalescing(false)
+        .build()
+        .expect("LocalMode connection_coalescing(false) build");
+    assert!(!local_no_coalescing.inner.core.connection_coalescing);
 }
 
 // ── 4. Shared core assembly, reuse pool config & virtual clock binding ───────

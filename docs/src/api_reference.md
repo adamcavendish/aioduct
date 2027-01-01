@@ -39,8 +39,7 @@ let client = TokioClient::builder()
 ```
 
 Tokio, smol, and compio share the same native client builder surface, with
-`SendMode`-only capabilities (`unix_socket`, `connection_coalescing`, and
-HTTP/3 options) restricted to `SendMode` builders at compile time. Blocking
+`unix_socket` restricted to `SendMode` builders at compile time. Blocking
 clients wrap an already-configured async or local client, so pool, timeout,
 TLS, proxy, retry, and HTTP/2 keep-alive settings are preserved by the wrapper.
 The [WASI guest](wasi_p2.md) delegates pooling, DNS, proxy routing, and TLS
@@ -96,11 +95,12 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `system_proxy()`        | —           | Read proxy from HTTP_PROXY/HTTPS_PROXY/NO_PROXY env vars |
 | `proxy_settings(ProxySettings)` | None | Fine-grained HTTP/HTTPS proxy with bypass rules |
 | `http2(Http2Config)`    | None   | Configure HTTP/2 parameters (window sizes, keepalive, frame size); validated at `build()` (`InvalidConfig` / `ZeroLimit`) |
-| `http3(bool)`           | false  | Enable HTTP/3 over QUIC (`http3` + `rustls` on `SendMode` builders) |
+| `http3(bool)`           | false  | Enable HTTP/3 over QUIC (`http3` + `rustls`) |
 | `http3_config(Http3Config)` | None | Configure HTTP/3 and QUIC transport parameters (enables HTTP/3; validated at `build()`) |
-| `h3_udp_socket_factory(Arc<dyn H3UdpSocketFactory>)` | None | Supply custom shared/exclusive UDP sockets for HTTP/3 (`http3` + `rustls` on `SendMode` builders; see [HTTP/3](http3.md)) |
+| `h3_udp_socket_factory(Arc<dyn H3UdpSocketFactory>)` | None | Supply custom shared/exclusive UDP sockets for HTTP/3 (`http3` + `rustls`; see [HTTP/3](http3.md)) |
 | `adaptive_h2c(bool)` | false | [Probe for HTTP/2](request_dispatch.md#adaptive-cleartext-http2) on ordinary cleartext TCP requests, with HTTP/1.1 fallback |
 | `h2c_probe_ttl(Duration)` | 5 min | Cache adaptive h2c results for requests and forwards; does not enable probing |
+| `connection_coalescing(bool)` | true | Reuse direct HTTP/2 and HTTP/3 connections across HTTPS origins sharing a resolved IP and valid SAN certificate |
 | `auto_tune(AutoTuneConfig)` | Off | Use HTTP/1.1 for known request bodies at or above the configured threshold |
 | `automatic_content_digest(bool)` | false | Insert SHA-256 `Content-Digest` for buffered native request bodies before automatic signing |
 | `message_signature(config, signer)` | None | Sync automatic RFC 9421 request signing for finalized native requests |

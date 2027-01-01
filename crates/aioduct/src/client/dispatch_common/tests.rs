@@ -2164,15 +2164,23 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
 }
 
 #[test]
-fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner() {
-    FakeRuntime::enter(|rt| {
+fn dispatch_pooled_connection_tracks_coalesced_421_and_auto_h1_owner_in_both_modes() {
+    fn run_mode<R, M, S>(rt: &FakeHandle, wrap_stream: impl Fn(ScriptedHttpStream) -> S)
+    where
+        R: RuntimeCompletion,
+        S: Read + Write + Unpin + 'static,
+        M: DispatchTransportMode<R>
+            + EngineMode<R, ScriptedConnector, RecordingObserver>
+            + EngineMode<R, ScriptedConnector, NoopObserver>
+            + ConnectProtocolMode<R, S>,
+    {
         // 1. Coalesced checkout hit + 421 Misdirected Request -> records coalesced hit,
         //    emits PoolLookupResult::Coalesced, and inserts RejectedAlias extension.
         {
             let uri = Uri::from_static("http://alias.test/coalesced");
             let observer = RecordingObserver::new();
             let engine = build_engine(
-                HttpEngineBuilder::<FakeRuntime, _, _, SendMode>::new(ScriptedConnector::new([]))
+                HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
                     .observer(observer.clone()),
             );
             let timeouts = engine_timeouts(&engine);
@@ -2181,13 +2189,13 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
             let alias_key = http_pool_key("alias.test:80", ProtocolHint::Http1);
             let mut conn = rt
                 .block_on(engine.connect_h1_with_observation(
-                    ScriptedHttpStream::new([
+                    wrap_stream(ScriptedHttpStream::new([
                         ReadStep::WaitForWritten(b"\r\n\r\n"),
                         ReadStep::Bytes(Bytes::from_static(
                             b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
                         )),
                         ReadStep::Pending,
-                    ]),
+                    ])),
                     None,
                     TaskGroup::default(),
                 ))
@@ -2199,7 +2207,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                 .block_on(engine.dispatch_pooled_connection(
                     alias_key,
                     conn,
-                    make_get_request::<SendMode>("/coalesced", "alias.test"),
+                    make_get_request::<M>("/coalesced", "alias.test"),
                     PooledDispatchContext {
                         original_uri: &uri,
                         host: "alias.test",
@@ -2248,7 +2256,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
         //    whereas non-matching conn.key (None) stays under h1_key.
         {
             let uri = Uri::from_static("http://fallback.test/h1");
-            let engine = build_engine(HttpEngineBuilder::<FakeRuntime, _, _, SendMode>::new(
+            let engine = build_engine(HttpEngineBuilder::<R, _, _, M>::new(
                 ScriptedConnector::new([]),
             ));
             let timeouts = engine_timeouts(&engine);
@@ -2256,13 +2264,13 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
             let auto_owner = http_pool_key("fallback.test:80", ProtocolHint::Auto);
             let mut conn = rt
                 .block_on(engine.connect_h1_with_observation(
-                    ScriptedHttpStream::new([
+                    wrap_stream(ScriptedHttpStream::new([
                         ReadStep::WaitForWritten(b"\r\n\r\n"),
                         ReadStep::Bytes(Bytes::from_static(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
                         )),
                         ReadStep::Pending,
-                    ]),
+                    ])),
                     None,
                     TaskGroup::default(),
                 ))
@@ -2274,7 +2282,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                 .block_on(engine.dispatch_pooled_connection(
                     h1_key.clone(),
                     conn,
-                    make_get_request::<SendMode>("/h1", "fallback.test"),
+                    make_get_request::<M>("/h1", "fallback.test"),
                     PooledDispatchContext {
                         original_uri: &uri,
                         host: "fallback.test",
@@ -2315,13 +2323,13 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
             // Mismatch case (conn.key == None): must NOT overwrite pool_key with auto_owner.
             let unowned_conn = rt
                 .block_on(engine.connect_h1_with_observation(
-                    ScriptedHttpStream::new([
+                    wrap_stream(ScriptedHttpStream::new([
                         ReadStep::WaitForWritten(b"\r\n\r\n"),
                         ReadStep::Bytes(Bytes::from_static(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
                         )),
                         ReadStep::Pending,
-                    ]),
+                    ])),
                     None,
                     TaskGroup::default(),
                 ))
@@ -2332,7 +2340,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                 .block_on(engine.dispatch_pooled_connection(
                     h1_key.clone(),
                     unowned_conn,
-                    make_get_request::<SendMode>("/h1-unowned", "fallback.test"),
+                    make_get_request::<M>("/h1-unowned", "fallback.test"),
                     PooledDispatchContext {
                         original_uri: &uri,
                         host: "fallback.test",
@@ -2373,7 +2381,10 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                 "unowned connection must return to h1_key"
             );
         }
-    });
+    }
+
+    FakeRuntime::enter(|rt| run_mode::<FakeRuntime, SendMode, _>(rt, |s| s));
+    FakeLocalRuntime::enter(|rt| run_mode::<FakeLocalRuntime, LocalMode, _>(rt, LocalStream::new));
 }
 
 // ── 6. establish_direct_or_proxy_tcp dual-mode tests ──────────────────────────

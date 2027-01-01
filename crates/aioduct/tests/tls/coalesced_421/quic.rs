@@ -1,11 +1,13 @@
 use std::io;
 
 use super::{
-    A, Arc, B, Bytes, Duration, HttpEngine, HttpEngineBuilder, Peer, StatusCode, TcpConnector,
-    TokioRuntime, Trace, Version, assert_alias_occupancy, cancel_after_submission, get, h2_peer,
-    one_shot, pause_b_dns_after, recovery, refund_while_signing, reply, retry, tls,
+    A, Arc, B, Bytes, Duration, HttpEngine, HttpEngineBuilder, Peer, SendMode, StatusCode,
+    TcpConnector, TokioRuntime, Trace, Version, assert_alias_occupancy, cancel_after_submission,
+    get, h2_peer, one_shot, pause_b_dns_after, recovery, refund_while_signing, reply, retry, tls,
     verify_tls_policy, zero_wait_alias,
 };
+#[cfg(feature = "compio")]
+use aioduct::RuntimeCompletion as _;
 use bytes::Buf;
 
 const MAPPED: &str = "[::ffff:127.0.0.1]";
@@ -124,7 +126,22 @@ async fn peer_with_flow_control(
 
 #[tokio::test]
 async fn h3_zero_wait_alias_dns() {
-    zero_wait_alias::<TokioRuntime, TcpConnector>(&peer(false).await).await;
+    zero_wait_alias::<TokioRuntime, TcpConnector, SendMode>(&peer(false).await).await;
+}
+
+#[cfg(feature = "compio")]
+#[tokio::test]
+async fn compio_h3_zero_wait_alias_dns() {
+    let peer = peer(false).await;
+    super::run_compio_off_tokio(move || {
+        aioduct::runtime::CompioRuntime::block_on(zero_wait_alias::<
+            aioduct::runtime::CompioRuntime,
+            aioduct::runtime::compio_rt::TcpConnector,
+            aioduct::LocalMode,
+        >(&peer))
+        .unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -321,7 +338,24 @@ async fn h3_alias_exchange_counts_on_the_physical_owner() {
 #[tokio::test]
 async fn shared_and_exclusive_h3_recover_on_a_different_connection() {
     for capped in [false, true] {
-        recovery::<TokioRuntime, TcpConnector>(&peer(false).await, capped).await;
+        recovery::<TokioRuntime, TcpConnector, SendMode>(&peer(false).await, capped).await;
+    }
+}
+
+#[cfg(feature = "compio")]
+#[tokio::test]
+async fn compio_shared_and_exclusive_h3_recover_on_a_different_connection() {
+    for capped in [false, true] {
+        let peer = peer(false).await;
+        super::run_compio_off_tokio(move || {
+            aioduct::runtime::CompioRuntime::block_on(recovery::<
+                aioduct::runtime::CompioRuntime,
+                aioduct::runtime::compio_rt::TcpConnector,
+                aioduct::LocalMode,
+            >(&peer, capped))
+            .unwrap();
+        })
+        .await;
     }
 }
 

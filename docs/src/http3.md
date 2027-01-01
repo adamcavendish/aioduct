@@ -769,8 +769,7 @@ and cannot be repeated after cleanup.
   Tokio endpoints still require an active Tokio runtime context at build time;
   `CompioClient` validates and binds its OS UDP socket eagerly in `.build()`
   and attaches it lazily on the first dial inside the active Compio runtime
-  (including `BlockingCompioClient`). Cross-origin HTTP/3 connection coalescing
-  is currently `SendMode`-only (`tokio` / `smol`); `CompioClient` (`LocalMode`)
-  uses exact-origin HTTP/3 pooling. Forwarded HTTP/3 requests require a
+  (including `BlockingCompioClient`). Both `SendMode` and `LocalMode` support
+  cross-origin HTTP/3 connection coalescing. Forwarded HTTP/3 requests require a
   configured QUIC endpoint on either mode.
 - **rustls required today** — future TLS backend work may change the available combinations, but current HTTP/3 support composes with rustls provider features.
