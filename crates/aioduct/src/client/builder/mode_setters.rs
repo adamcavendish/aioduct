@@ -26,17 +26,6 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
         self
     }
 
-    /// Enable or disable HTTP/2 and HTTP/3 connection coalescing (default: enabled).
-    ///
-    /// A direct [`SendMode`] connection can serve another HTTPS origin after
-    /// its peer certificate chain validates for that origin and its remote
-    /// address matches DNS. HTTP/3 also checks the selected alternative service.
-    /// A coalesced 421 excludes the rejected origin on that connection.
-    pub fn connection_coalescing(mut self, enabled: bool) -> Self {
-        self.inner.connection_coalescing = enabled;
-        self
-    }
-
     /// Enable async automatic RFC 9421 request signing for [`SendMode`] requests.
     ///
     /// The signer runs after default headers, cookies, cache validators,

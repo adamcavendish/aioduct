@@ -1,18 +1,17 @@
-//! One DNS future follows a Send request through fast checkout, FIFO waiting
+//! One DNS future follows a request through fast checkout, FIFO waiting
 //! and dial admission for this route.
 use super::super::{ConnectionDeadline, HttpEngineCore};
-use crate::body::BoxBodySend;
 use crate::error::AioductError;
 use crate::observer::AttemptObserver;
 use crate::pool::{AliasAdmission, AliasResolution, AliasRoute, TcpAdmission};
-use crate::runtime::RuntimePoll;
+use crate::runtime::RuntimeCompletion;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::task::Poll;
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::client) async fn acquire<R: RuntimePoll>(
-    core: &HttpEngineCore<BoxBodySend>,
+pub(in crate::client) async fn acquire<R: RuntimeCompletion, B: 'static>(
+    core: &HttpEngineCore<B>,
     original_uri: &http::Uri,
     route: AliasRoute<'_>,
     bounded: bool,
@@ -20,7 +19,7 @@ pub(in crate::client) async fn acquire<R: RuntimePoll>(
     observer: Option<&AttemptObserver>,
     lookup: impl Future<Output = Result<Vec<SocketAddr>, AioductError>>,
     resolved: &mut Option<Result<Vec<SocketAddr>, AioductError>>,
-) -> Result<Option<TcpAdmission<BoxBodySend>>, AioductError> {
+) -> Result<Option<TcpAdmission<B>>, AioductError> {
     let pool = &core.pool;
     let mut lookup = std::pin::pin!(lookup);
     let checkout = |addrs: &[SocketAddr]| {

@@ -10,19 +10,30 @@ use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use aioduct::tls::RustlsConnector;
 use aioduct::{
-    Certificate, CompioClient, H3UdpSender, H3UdpSocket, H3UdpSocketFactory, Http3Config,
-    Multipart, Part, RetryConfig, UdpRecvMeta, UdpTransmit,
+    Certificate, CompioClient, ConnectionAcquisitionEvent, H3UdpSender, H3UdpSocket,
+    H3UdpSocketFactory, Http3Config, Interest, Multipart, NoopConnectionObservation, Observer,
+    Part, PoolLookupResult, RequestInfo, RequestObservation, RetryConfig, RetryDecision,
+    RetryOutcome, UdpRecvMeta, UdpTransmit,
 };
-use aioduct_test_server::h3::{h3_server_streaming, h3_server_with};
+use aioduct_test_server::ConnectionCounter;
+use aioduct_test_server::h3::quic::{
+    Endpoint, EndpointConfig, HandshakeData, QuicServerConfig, ServerConfig, TokioServerRuntime,
+    TransportConfig,
+};
+use aioduct_test_server::h3::{
+    ServerConnection as H3ServerConnection, h3_server_streaming, h3_server_with,
+};
 use aioduct_test_server::peer_runtime as peers;
-use aioduct_test_server::tls::tls_server_with;
+use aioduct_test_server::tls::{
+    crypto_provider, generate_self_signed, install_crypto_provider, tls_server_with,
+};
 use bytes::{Buf as _, Bytes};
 use futures_util::future::join_all;
 use http::header::{ALT_SVC, HeaderName, HeaderValue};
@@ -780,4 +791,409 @@ fn compio_blocking_client_http3_reuses_quic_connection_and_alt_svc_upgrades() {
     assert_eq!(s2.version(), Version::HTTP_3);
     assert_eq!(s2.text().unwrap(), "blocking-h3:/upgraded");
     assert_eq!(tcp_counter.requests(), 1);
+}
+
+struct H3PoolLookupObserver {
+    lookups: Arc<Mutex<Vec<PoolLookupResult>>>,
+}
+
+impl H3PoolLookupObserver {
+    fn new() -> (Self, Arc<Mutex<Vec<PoolLookupResult>>>) {
+        let lookups = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                lookups: Arc::clone(&lookups),
+            },
+            lookups,
+        )
+    }
+}
+
+struct H3PoolLookupAttempt {
+    lookups: Arc<Mutex<Vec<PoolLookupResult>>>,
+}
+
+impl RequestObservation for H3PoolLookupAttempt {
+    fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
+        if let ConnectionAcquisitionEvent::PoolLookup { result, .. } = event {
+            self.lookups.lock().unwrap().push(*result);
+        }
+    }
+}
+
+impl Observer for H3PoolLookupObserver {
+    type Context = ();
+    type Observation = H3PoolLookupAttempt;
+    type ConnectionObservation = NoopConnectionObservation;
+
+    fn begin(
+        &self,
+        _info: RequestInfo<'_>,
+        _: Option<Self::Context>,
+    ) -> (Interest, Self::Observation) {
+        (
+            Interest::CONNECTION_ACQUISITION,
+            H3PoolLookupAttempt {
+                lookups: Arc::clone(&self.lookups),
+            },
+        )
+    }
+
+    fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+        (Interest::EMPTY, NoopConnectionObservation)
+    }
+}
+
+async fn multi_san_h3_server(
+    domains: &[&str],
+    reject_mismatched_sni: bool,
+) -> (
+    SocketAddr,
+    rustls::pki_types::CertificateDer<'static>,
+    ConnectionCounter,
+) {
+    install_crypto_provider();
+    let cert = generate_self_signed(domains);
+    let cert_der = cert.cert_der.clone();
+
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert_der], cert.key_der)
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+    tls_cfg.max_early_data_size = 0;
+
+    let mut transport = TransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(10));
+    let mut server_cfg =
+        ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls_cfg).unwrap()));
+    server_cfg.transport_config(Arc::new(transport));
+
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let endpoint = Endpoint::new(
+        EndpointConfig::default(),
+        Some(server_cfg),
+        socket,
+        Arc::new(TokioServerRuntime),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let counter = ConnectionCounter::new();
+    let conn_ids = Arc::new(AtomicUsize::new(0));
+    let counter_srv = counter.clone();
+
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let counter_srv = counter_srv.clone();
+            let conn_ids = Arc::clone(&conn_ids);
+            counter_srv.inc_connections();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else {
+                    return;
+                };
+                let conn_id = conn_ids.fetch_add(1, Ordering::SeqCst) + 1;
+                let sni = conn
+                    .handshake_data()
+                    .and_then(|d| d.downcast::<HandshakeData>().ok())
+                    .and_then(|d| d.server_name)
+                    .unwrap_or_default();
+                let Ok(mut h3_conn) = H3ServerConnection::new(conn).await else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    let counter_srv = counter_srv.clone();
+                    let sni = sni.clone();
+                    counter_srv.inc_requests();
+                    tokio::spawn(async move {
+                        let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        let mut body = Vec::new();
+                        while let Some(mut chunk) = stream.recv_data().await.unwrap_or(None) {
+                            body.extend_from_slice(chunk.chunk());
+                            chunk.advance(chunk.remaining());
+                        }
+                        let host = req.uri().host().unwrap_or_default().to_owned();
+                        let status = if reject_mismatched_sni && sni != host {
+                            StatusCode::MISDIRECTED_REQUEST
+                        } else {
+                            StatusCode::OK
+                        };
+                        let reply = if status == StatusCode::MISDIRECTED_REQUEST {
+                            Bytes::from_static(b"h3-misdirected")
+                        } else {
+                            Bytes::from(format!(
+                                "conn={conn_id};host={host};body={}",
+                                String::from_utf8_lossy(&body)
+                            ))
+                        };
+                        let _ = stream
+                            .send_response(Response::builder().status(status).body(()).unwrap())
+                            .await;
+                        let _ = stream.send_data(reply).await;
+                        let _ = stream.finish().await;
+                    });
+                }
+            });
+        }
+    });
+
+    (addr, cert_der, counter)
+}
+
+#[test]
+fn compio_h3_connection_coalescing_reuses_san_handles_421_and_non_send_one_shot() {
+    let (accept_addr, accept_cert, accept_counter) = peers().block_on(multi_san_h3_server(
+        &["coal-a.example", "coal-b.example"],
+        false,
+    ));
+    let (strict_addr, strict_cert, strict_counter) = peers().block_on(multi_san_h3_server(
+        &["coal-a.example", "coal-b.example"],
+        true,
+    ));
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        // 1. Default CompioClient coalesces HTTP/3 across SAN-covered origins.
+        let (observer, lookups) = H3PoolLookupObserver::new();
+        let client = CompioClient::builder()
+            .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
+                accept_cert.to_vec(),
+            )]))
+            .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![accept_addr]) })
+            .http3(true)
+            .http3_config(loopback_quic_config())
+            .observer(observer)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let ra = client
+            .get(&format!("https://coal-a.example:{}/a", accept_addr.port()))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ra.version(), Version::HTTP_3);
+        assert_eq!(ra.text().await.unwrap(), "conn=1;host=coal-a.example;body=");
+
+        let rb = client
+            .get(&format!("https://coal-b.example:{}/b", accept_addr.port()))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rb.version(), Version::HTTP_3);
+        assert_eq!(rb.text().await.unwrap(), "conn=1;host=coal-b.example;body=");
+        assert_eq!(accept_counter.connections(), 1);
+        assert_eq!(client.pool_stats().checkout_coalesced_hits, 1);
+        assert!(
+            lookups
+                .lock()
+                .unwrap()
+                .contains(&PoolLookupResult::Coalesced),
+            "CompioClient H3 coalescing must emit PoolLookupResult::Coalesced"
+        );
+
+        // 2. Explicit opt-out opens separate QUIC connections per origin.
+        let no_coalesce = CompioClient::builder()
+            .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
+                accept_cert.to_vec(),
+            )]))
+            .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![accept_addr]) })
+            .http3(true)
+            .connection_coalescing(false)
+            .http3_config(loopback_quic_config())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let r1 = no_coalesce
+            .get(&format!(
+                "https://coal-a.example:{}/no-coal-a",
+                accept_addr.port()
+            ))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.text().await.unwrap(), "conn=2;host=coal-a.example;body=");
+
+        let r2 = no_coalesce
+            .get(&format!(
+                "https://coal-b.example:{}/no-coal-b",
+                accept_addr.port()
+            ))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.text().await.unwrap(), "conn=3;host=coal-b.example;body=");
+        assert_eq!(accept_counter.connections(), 3);
+        assert_eq!(no_coalesce.pool_stats().checkout_coalesced_hits, 0);
+
+        // 3. Coalesced H3 421: buffered POST retries onto a dedicated QUIC connection
+        //    while keeping the owner connection healthy for coal-a.example.
+        let retry_421 = RetryConfig::default()
+            .max_retries(2)
+            .initial_backoff(Duration::ZERO)
+            .classify(|ctx| match ctx.outcome() {
+                RetryOutcome::Status(StatusCode::MISDIRECTED_REQUEST) => RetryDecision::Retry,
+                _ => RetryDecision::UseDefault,
+            });
+        let retry_client = CompioClient::builder()
+            .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
+                strict_cert.to_vec(),
+            )]))
+            .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![strict_addr]) })
+            .http3(true)
+            .http3_config(loopback_quic_config())
+            .retry(retry_421.clone())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let warm = retry_client
+            .get(&format!(
+                "https://coal-a.example:{}/warm",
+                strict_addr.port()
+            ))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(warm.version(), Version::HTTP_3);
+        assert_eq!(
+            warm.text().await.unwrap(),
+            "conn=1;host=coal-a.example;body="
+        );
+
+        let post = retry_client
+            .post(&format!(
+                "https://coal-b.example:{}/upload",
+                strict_addr.port()
+            ))
+            .unwrap()
+            .body("compio-h3-post")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), StatusCode::OK);
+        assert_eq!(post.version(), Version::HTTP_3);
+        assert_eq!(
+            post.text().await.unwrap(),
+            "conn=2;host=coal-b.example;body=compio-h3-post"
+        );
+        assert_eq!(strict_counter.connections(), 2);
+        assert_eq!(retry_client.pool_stats().checkout_coalesced_hits, 1);
+
+        // 4. !Send one-shot StreamingBody<LocalMode> receiving coalesced H3 421
+        //    is never replayed, returns the 421 response, and still excludes the alias.
+        let oneshot_client = CompioClient::builder()
+            .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
+                strict_cert.to_vec(),
+            )]))
+            .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![strict_addr]) })
+            .http3(true)
+            .http3_config(loopback_quic_config())
+            .retry(retry_421)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let seed = oneshot_client
+            .get(&format!(
+                "https://coal-a.example:{}/seed",
+                strict_addr.port()
+            ))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            seed.text().await.unwrap(),
+            "conn=3;host=coal-a.example;body="
+        );
+
+        let polls = Rc::new(Cell::new(0));
+        let mut frames = VecDeque::new();
+        frames.push_back(Frame::data(Bytes::from_static(b"non-send-oneshot")));
+        let body = aioduct::body::StreamingBody::local(LocalFrameBody {
+            frames,
+            polls: Rc::clone(&polls),
+        });
+        let resp_421 = oneshot_client
+            .post(&format!(
+                "https://coal-b.example:{}/oneshot",
+                strict_addr.port()
+            ))
+            .unwrap()
+            .body_stream(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_421.status(), StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(resp_421.version(), Version::HTTP_3);
+        assert_eq!(resp_421.text().await.unwrap(), "h3-misdirected");
+        assert!(polls.get() >= 2);
+        assert_eq!(strict_counter.connections(), 3);
+
+        // Subsequent coal-b.example request sees the alias exclusion and opens conn 4.
+        let after = oneshot_client
+            .get(&format!(
+                "https://coal-b.example:{}/after",
+                strict_addr.port()
+            ))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::OK);
+        assert_eq!(
+            after.text().await.unwrap(),
+            "conn=4;host=coal-b.example;body="
+        );
+        assert_eq!(strict_counter.connections(), 4);
+    });
+
+    // 5. BlockingCompioClient inherits HTTP/3 SAN coalescing.
+    #[cfg(feature = "blocking")]
+    {
+        let before_conns = accept_counter.connections();
+        let inner = CompioClient::builder()
+            .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
+                accept_cert.to_vec(),
+            )]))
+            .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![accept_addr]) })
+            .http3(true)
+            .http3_config(loopback_quic_config())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let blocking = aioduct::BlockingCompioClient::new(inner).unwrap();
+
+        let r1 = blocking
+            .get(&format!(
+                "https://coal-a.example:{}/blk-a",
+                accept_addr.port()
+            ))
+            .unwrap()
+            .send()
+            .unwrap();
+        assert_eq!(r1.version(), Version::HTTP_3);
+        assert_eq!(r1.text().unwrap(), "conn=4;host=coal-a.example;body=");
+
+        let r2 = blocking
+            .get(&format!(
+                "https://coal-b.example:{}/blk-b",
+                accept_addr.port()
+            ))
+            .unwrap()
+            .send()
+            .unwrap();
+        assert_eq!(r2.version(), Version::HTTP_3);
+        assert_eq!(r2.text().unwrap(), "conn=4;host=coal-b.example;body=");
+        assert_eq!(accept_counter.connections(), before_conns + 1);
+    }
 }

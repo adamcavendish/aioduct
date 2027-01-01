@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use aioduct::hsts::HstsStore;
 use aioduct::tls::{Certificate, Identity, RustlsConnector, TlsVersion};
-use aioduct::{AddressFamily, AioductError, RuntimeCompletion};
+use aioduct::{
+    AddressFamily, AioductError, ConnectionAcquisitionEvent, Interest, NoopConnectionObservation,
+    Observer, PoolLookupResult, RequestInfo, RequestObservation, RetryConfig, RuntimeCompletion,
+};
 use aioduct_test_server::TokioExec;
 use aioduct_test_server::h1::H1Server;
 use aioduct_test_server::tls::{crypto_provider, install_crypto_provider};
@@ -575,6 +578,192 @@ fn assert_downgrade_stripped_sensitive_headers(
     );
 }
 
+struct PoolLookupRecorder {
+    lookups: Arc<Mutex<Vec<PoolLookupResult>>>,
+}
+
+impl PoolLookupRecorder {
+    fn new() -> (Self, Arc<Mutex<Vec<PoolLookupResult>>>) {
+        let lookups = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                lookups: Arc::clone(&lookups),
+            },
+            lookups,
+        )
+    }
+}
+
+struct PoolLookupAttempt {
+    lookups: Arc<Mutex<Vec<PoolLookupResult>>>,
+}
+
+impl RequestObservation for PoolLookupAttempt {
+    fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
+        if let ConnectionAcquisitionEvent::PoolLookup { result, .. } = event {
+            self.lookups.lock().unwrap().push(*result);
+        }
+    }
+}
+
+impl Observer for PoolLookupRecorder {
+    type Context = ();
+    type Observation = PoolLookupAttempt;
+    type ConnectionObservation = NoopConnectionObservation;
+
+    fn begin(
+        &self,
+        _info: RequestInfo<'_>,
+        _: Option<Self::Context>,
+    ) -> (Interest, Self::Observation) {
+        (
+            Interest::CONNECTION_ACQUISITION,
+            PoolLookupAttempt {
+                lookups: Arc::clone(&self.lookups),
+            },
+        )
+    }
+
+    fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+        (Interest::EMPTY, NoopConnectionObservation)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CoalescedH2Seen {
+    connection: usize,
+    host: String,
+    body: Bytes,
+    status: StatusCode,
+}
+
+struct CoalescingH2Fixture {
+    addr: SocketAddr,
+    ca_cert_der: Vec<u8>,
+    seen: Arc<Mutex<Vec<CoalescedH2Seen>>>,
+    connection_count: Arc<AtomicUsize>,
+    _thread: LoopbackThread,
+}
+
+impl CoalescingH2Fixture {
+    fn spawn(domains: &[&str], reject_mismatched_sni: bool) -> Self {
+        install_crypto_provider();
+        let domains: Vec<String> = domains.iter().map(|s| (*s).to_owned()).collect();
+        let cert = rcgen::generate_simple_self_signed(domains).unwrap();
+        let ca_cert_der = cert.cert.der().to_vec();
+        let leaf_cert_der = CertificateDer::from(ca_cert_der.clone());
+        let leaf_key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_cert_der], leaf_key_der)
+            .unwrap();
+        server_config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let connection_count = Arc::new(AtomicUsize::new(0));
+        let seen_srv = Arc::clone(&seen);
+        let conn_count_srv = Arc::clone(&connection_count);
+
+        let (thread, addr) = LoopbackThread::spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = match listener.accept().await {
+                        Ok(pair) => pair,
+                        Err(_) => return,
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let acceptor = acceptor.clone();
+                    let seen_srv = Arc::clone(&seen_srv);
+                    let conn_count_srv = Arc::clone(&conn_count_srv);
+                    tokio::spawn(async move {
+                        let Ok(tls_stream) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let conn_id = conn_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let sni = tls_stream
+                            .get_ref()
+                            .1
+                            .server_name()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let io = aioduct_test_server::TokioIo::new(tls_stream);
+                        let service = hyper::service::service_fn(
+                            move |req: hyper::Request<hyper::body::Incoming>| {
+                                let seen_srv = Arc::clone(&seen_srv);
+                                let sni = sni.clone();
+                                async move {
+                                    let (parts, body) = req.into_parts();
+                                    let host = parts.uri.host().unwrap_or_default().to_owned();
+                                    let body_bytes = body.collect().await.unwrap().to_bytes();
+                                    let status = if reject_mismatched_sni && sni != host {
+                                        StatusCode::MISDIRECTED_REQUEST
+                                    } else {
+                                        StatusCode::OK
+                                    };
+                                    seen_srv.lock().unwrap().push(CoalescedH2Seen {
+                                        connection: conn_id,
+                                        host: host.clone(),
+                                        body: body_bytes.clone(),
+                                        status,
+                                    });
+                                    let reply = if status == StatusCode::MISDIRECTED_REQUEST {
+                                        Bytes::from_static(b"misdirected")
+                                    } else {
+                                        Bytes::from(format!(
+                                            "conn={conn_id};host={host};body={}",
+                                            String::from_utf8_lossy(&body_bytes)
+                                        ))
+                                    };
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .body(Full::new(reply))
+                                            .unwrap(),
+                                    )
+                                }
+                            },
+                        );
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExec)
+                            .serve_connection(io, service)
+                            .await;
+                    });
+                }
+            });
+            addr
+        });
+
+        Self {
+            addr,
+            ca_cert_der,
+            seen,
+            connection_count,
+            _thread: thread,
+        }
+    }
+
+    fn url(&self, host: &str, path: &str) -> String {
+        format!("https://{host}:{}{path}", self.addr.port())
+    }
+
+    fn ca_certificate(&self) -> Certificate {
+        Certificate::from_der(self.ca_cert_der.clone())
+    }
+
+    fn connection_count(&self) -> usize {
+        self.connection_count.load(Ordering::SeqCst)
+    }
+
+    fn seen(&self) -> Vec<CoalescedH2Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 macro_rules! tls_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
@@ -595,7 +784,8 @@ macro_rules! tls_contract {
                 use tokio::sync::oneshot;
 
                 use super::super::super::{
-                    AddressFamily, HstsStore, HttpLandingFixture, LoopbackThread,
+                    AddressFamily, CoalescingH2Fixture, HstsStore, HttpLandingFixture,
+                    LoopbackThread, PoolLookupRecorder, PoolLookupResult, RetryConfig,
                     RuntimeCompletion, TlsOriginFixture, TlsVersion, UnknownAlpnPeer, X_TRACE,
                     assert_downgrade_stripped_sensitive_headers, assert_untrusted_ca_error,
                 };
@@ -1045,6 +1235,221 @@ macro_rules! tls_contract {
 
                     assert_eq!(origin.connection_count(), 1);
                     assert_eq!(origin.request_count(), 2);
+                }
+
+                #[test]
+                fn http2_connection_coalescing_reuses_san_and_respects_disable() {
+                    let origin =
+                        CoalescingH2Fixture::spawn(&["coal-a.example", "coal-b.example"], false);
+                    let addr = origin.addr;
+
+                    $runtime::block_on(async {
+                        let (observer, lookups) = PoolLookupRecorder::new();
+                        let client = Client::builder()
+                            .add_root_certificates(&[origin.ca_certificate()])
+                            .resolver(
+                                move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) },
+                            )
+                            .observer(observer)
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let ra = client
+                            .get(&origin.url("coal-a.example", "/first"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(ra.status(), StatusCode::OK);
+                        assert_eq!(ra.version(), Version::HTTP_2);
+                        assert_eq!(ra.text().await.unwrap(), "conn=1;host=coal-a.example;body=");
+
+                        let rb = client
+                            .get(&origin.url("coal-b.example", "/second"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(rb.status(), StatusCode::OK);
+                        assert_eq!(rb.version(), Version::HTTP_2);
+                        assert_eq!(rb.text().await.unwrap(), "conn=1;host=coal-b.example;body=");
+
+                        assert_eq!(origin.connection_count(), 1);
+                        assert_eq!(client.pool_stats().checkout_coalesced_hits, 1);
+                        assert!(
+                            lookups
+                                .lock()
+                                .unwrap()
+                                .contains(&PoolLookupResult::Coalesced),
+                            "observer must record PoolLookupResult::Coalesced"
+                        );
+
+                        // Explicit opt-out opens separate connections per origin.
+                        let no_coalesce = Client::builder()
+                            .add_root_certificates(&[origin.ca_certificate()])
+                            .resolver(
+                                move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) },
+                            )
+                            .connection_coalescing(false)
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let rc = no_coalesce
+                            .get(&origin.url("coal-a.example", "/separate-a"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(rc.text().await.unwrap(), "conn=2;host=coal-a.example;body=");
+
+                        let rd = no_coalesce
+                            .get(&origin.url("coal-b.example", "/separate-b"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(rd.text().await.unwrap(), "conn=3;host=coal-b.example;body=");
+
+                        assert_eq!(origin.connection_count(), 3);
+                        assert_eq!(no_coalesce.pool_stats().checkout_coalesced_hits, 0);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn http2_coalesced_421_excludes_alias_and_retries_buffered_post() {
+                    let origin =
+                        CoalescingH2Fixture::spawn(&["coal-a.example", "coal-b.example"], true);
+                    let addr = origin.addr;
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .add_root_certificates(&[origin.ca_certificate()])
+                            .resolver(
+                                move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) },
+                            )
+                            .retry(
+                                RetryConfig::default()
+                                    .max_retries(2)
+                                    .initial_backoff(Duration::ZERO),
+                            )
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let warm = client
+                            .get(&origin.url("coal-a.example", "/warm"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(warm.status(), StatusCode::OK);
+                        assert_eq!(warm.version(), Version::HTTP_2);
+                        assert_eq!(
+                            warm.text().await.unwrap(),
+                            "conn=1;host=coal-a.example;body="
+                        );
+
+                        // Buffered POST hits conn 1 via SAN coalescing, receives 421,
+                        // and retries cleanly on a dedicated connection for coal-b.example.
+                        let post = client
+                            .post(&origin.url("coal-b.example", "/upload"))
+                            .unwrap()
+                            .body("coalesced-post-body")
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(post.status(), StatusCode::OK);
+                        assert_eq!(post.version(), Version::HTTP_2);
+                        assert_eq!(
+                            post.text().await.unwrap(),
+                            "conn=2;host=coal-b.example;body=coalesced-post-body"
+                        );
+
+                        // Follow-up requests keep coal-b on conn 2 and coal-a on conn 1.
+                        let b_again = client
+                            .get(&origin.url("coal-b.example", "/after"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            b_again.text().await.unwrap(),
+                            "conn=2;host=coal-b.example;body="
+                        );
+
+                        let a_again = client
+                            .get(&origin.url("coal-a.example", "/still-healthy"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            a_again.text().await.unwrap(),
+                            "conn=1;host=coal-a.example;body="
+                        );
+
+                        assert_eq!(origin.connection_count(), 2);
+                        assert_eq!(client.pool_stats().checkout_coalesced_hits, 1);
+
+                        let wire = origin.seen();
+                        assert_eq!(wire.len(), 5, "{wire:?}");
+                        assert_eq!(wire[0].connection, 1);
+                        assert_eq!(wire[1].connection, 1);
+                        assert_eq!(wire[1].host, "coal-b.example");
+                        assert_eq!(wire[1].status, StatusCode::MISDIRECTED_REQUEST);
+                        assert_eq!(wire[1].body, Bytes::from_static(b"coalesced-post-body"));
+                        assert_eq!(wire[2].connection, 2);
+                        assert_eq!(wire[2].host, "coal-b.example");
+                        assert_eq!(wire[2].status, StatusCode::OK);
+                        assert_eq!(wire[2].body, Bytes::from_static(b"coalesced-post-body"));
+                        assert_eq!(wire[3].connection, 2);
+                        assert_eq!(wire[4].connection, 1);
+
+                        // Without retry configured, 421 is returned directly with its body
+                        // while still excluding the alias for subsequent requests.
+                        let no_retry = Client::builder()
+                            .add_root_certificates(&[origin.ca_certificate()])
+                            .resolver(
+                                move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) },
+                            )
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let ra = no_retry
+                            .get(&origin.url("coal-a.example", "/no-retry-warm"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(ra.status(), StatusCode::OK);
+                        let _ = ra.bytes().await.unwrap();
+
+                        let rb_421 = no_retry
+                            .get(&origin.url("coal-b.example", "/no-retry-421"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(rb_421.status(), StatusCode::MISDIRECTED_REQUEST);
+                        assert_eq!(rb_421.text().await.unwrap(), "misdirected");
+
+                        let rb_ok = no_retry
+                            .get(&origin.url("coal-b.example", "/no-retry-ok"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(rb_ok.status(), StatusCode::OK);
+                        assert_eq!(
+                            rb_ok.text().await.unwrap(),
+                            "conn=4;host=coal-b.example;body="
+                        );
+                    })
+                    .unwrap();
                 }
             }
         }

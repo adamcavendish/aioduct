@@ -513,8 +513,7 @@ where
         }
         if self.reuse
             && let Some(tls) = self.alias_tls
-            && let Some(conn) = M::checkout_verified_alias(
-                &self.engine.core,
+            && let Some(conn) = self.engine.core.pool.checkout_verified_alias(
                 self.cand_key,
                 &addrs,
                 false,

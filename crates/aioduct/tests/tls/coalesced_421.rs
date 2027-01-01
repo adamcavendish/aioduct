@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 use aioduct::{
-    ConnectorSend, HttpEngine, HttpEngineBuilder, RetryConfig, RetryDecision, RetryOutcome,
-    RuntimePoll,
+    ConnectorSend, EngineMode, HttpEngine, HttpEngineBuilder, NoopObserver, RetryConfig,
+    RetryDecision, RetryOutcome, RuntimeCompletion, RuntimePoll, SendMode,
 };
 use bytes::Bytes;
 use http::{StatusCode, Version};
@@ -45,9 +45,11 @@ impl Drop for Peer {
 }
 
 impl Peer {
-    fn builder<R: RuntimePoll, C: ConnectorSend + Default>(&self) -> HttpEngineBuilder<R, C> {
+    fn builder_mode<R: RuntimeCompletion, C: Default, M: EngineMode<R, C, NoopObserver>>(
+        &self,
+    ) -> HttpEngineBuilder<R, C, NoopObserver, M> {
         let addr = self.addr;
-        let builder = HttpEngine::<R, C>::builder()
+        let builder = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(aioduct::tls::RustlsConnector::with_extra_roots(
                 std::slice::from_ref(&self.root),
             ))
@@ -58,6 +60,10 @@ impl Peer {
             return builder.http3(true);
         }
         builder
+    }
+
+    fn builder<R: RuntimePoll, C: ConnectorSend + Default>(&self) -> HttpEngineBuilder<R, C> {
+        self.builder_mode::<R, C, SendMode>()
     }
 
     fn url(&self, host: &str, path: &str) -> String {
@@ -232,9 +238,9 @@ async fn h2_peer_responding(
     }
 }
 
-async fn get<R: RuntimePoll, C: ConnectorSend>(
+async fn get<R: RuntimeCompletion, C, M: EngineMode<R, C, NoopObserver>>(
     peer: &Peer,
-    client: &HttpEngine<R, C>,
+    client: &HttpEngine<R, C, NoopObserver, M>,
     host: &str,
     path: &str,
 ) -> StatusCode {
@@ -314,8 +320,11 @@ async fn h2_alias_exchange_counts_on_the_physical_owner() {
 //# the request, whether or not the request method is idempotent, over a
 //# different connection, such as a fresh connection specific to the
 //# target resource's origin, or via an alternative service [ALTSVC].
-async fn recovery<R: RuntimePoll, C: ConnectorSend + Default>(peer: &Peer, capped: bool) {
-    let builder = peer.builder::<R, C>();
+async fn recovery<R: RuntimeCompletion, C: Default, M: EngineMode<R, C, NoopObserver>>(
+    peer: &Peer,
+    capped: bool,
+) {
+    let builder = peer.builder_mode::<R, C, M>();
     let builder = if capped {
         builder
             .pool_max_connections_per_key(1)
@@ -361,7 +370,7 @@ async fn recovery<R: RuntimePoll, C: ConnectorSend + Default>(peer: &Peer, cappe
 
 #[tokio::test]
 async fn tokio_h2_recovers_on_a_different_connection() {
-    recovery::<TokioRuntime, TcpConnector>(&h2_peer(false).await, true).await;
+    recovery::<TokioRuntime, TcpConnector, SendMode>(&h2_peer(false).await, true).await;
 }
 
 #[cfg(feature = "smol")]
@@ -372,10 +381,44 @@ async fn smol_h2_recovers_on_a_different_connection() {
         smol::block_on(recovery::<
             aioduct::runtime::SmolRuntime,
             aioduct::runtime::smol_rt::TcpConnector,
+            SendMode,
         >(&peer, false))
     })
     .await
     .unwrap();
+}
+
+#[cfg(feature = "compio")]
+async fn run_compio_off_tokio(f: impl FnOnce() + Send + 'static) {
+    let handle = std::thread::spawn(move || {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "Compio coalescing test must run outside any ambient Tokio runtime"
+        );
+        f();
+    });
+    tokio::task::spawn_blocking(move || {
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "compio")]
+#[tokio::test]
+async fn compio_h2_recovers_on_a_different_connection() {
+    let peer = h2_peer(false).await;
+    run_compio_off_tokio(move || {
+        aioduct::runtime::CompioRuntime::block_on(recovery::<
+            aioduct::runtime::CompioRuntime,
+            aioduct::runtime::compio_rt::TcpConnector,
+            aioduct::LocalMode,
+        >(&peer, true))
+        .unwrap();
+    })
+    .await;
 }
 
 //= references/rfc/rfc9110.txt#section-15.5.20
@@ -601,7 +644,7 @@ async fn retry_after_is_bounded_by_the_original_deadline() {
 
 #[tokio::test]
 async fn ready_h2_rejection_body_preserves_the_owner_connection() {
-    recovery::<TokioRuntime, TcpConnector>(&h2_peer(true).await, true).await;
+    recovery::<TokioRuntime, TcpConnector, SendMode>(&h2_peer(true).await, true).await;
 }
 
 #[tokio::test]
@@ -855,14 +898,18 @@ async fn alias_checkout_respects_an_older_waiter_for_its_target() {
     drop(held);
 }
 
-async fn queued_alias_on_release<R: RuntimePoll, C: ConnectorSend + Default>(
+async fn queued_alias_on_release<
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+>(
     peer: &Peer,
     expire_alias: bool,
 ) {
     use futures_util::FutureExt;
 
     let client = peer
-        .builder::<R, C>()
+        .builder_mode::<R, C, M>()
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
@@ -935,7 +982,8 @@ async fn queued_alias_on_release<R: RuntimePoll, C: ConnectorSend + Default>(
 
 #[tokio::test]
 async fn tokio_h2_wakes_older_alias_on_owner_release() {
-    queued_alias_on_release::<TokioRuntime, TcpConnector>(&h2_peer(false).await, false).await;
+    queued_alias_on_release::<TokioRuntime, TcpConnector, SendMode>(&h2_peer(false).await, false)
+        .await;
 }
 
 #[cfg(feature = "smol")]
@@ -946,15 +994,32 @@ async fn smol_h2_wakes_older_alias_on_owner_release() {
         smol::block_on(queued_alias_on_release::<
             aioduct::runtime::SmolRuntime,
             aioduct::runtime::smol_rt::TcpConnector,
+            SendMode,
         >(&peer, false))
     })
     .await
     .unwrap();
 }
 
+#[cfg(feature = "compio")]
+#[tokio::test]
+async fn compio_h2_wakes_older_alias_on_owner_release() {
+    let peer = h2_peer(false).await;
+    run_compio_off_tokio(move || {
+        aioduct::runtime::CompioRuntime::block_on(queued_alias_on_release::<
+            aioduct::runtime::CompioRuntime,
+            aioduct::runtime::compio_rt::TcpConnector,
+            aioduct::LocalMode,
+        >(&peer, false))
+        .unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn tokio_h2_expired_alias_wakes_parked_owner() {
-    queued_alias_on_release::<TokioRuntime, TcpConnector>(&h2_peer(false).await, true).await;
+    queued_alias_on_release::<TokioRuntime, TcpConnector, SendMode>(&h2_peer(false).await, true)
+        .await;
 }
 
 #[cfg(feature = "smol")]
@@ -965,10 +1030,26 @@ async fn smol_h2_expired_alias_wakes_parked_owner() {
         smol::block_on(queued_alias_on_release::<
             aioduct::runtime::SmolRuntime,
             aioduct::runtime::smol_rt::TcpConnector,
+            SendMode,
         >(&peer, true))
     })
     .await
     .unwrap();
+}
+
+#[cfg(feature = "compio")]
+#[tokio::test]
+async fn compio_h2_expired_alias_wakes_parked_owner() {
+    let peer = h2_peer(false).await;
+    run_compio_off_tokio(move || {
+        aioduct::runtime::CompioRuntime::block_on(queued_alias_on_release::<
+            aioduct::runtime::CompioRuntime,
+            aioduct::runtime::compio_rt::TcpConnector,
+            aioduct::LocalMode,
+        >(&peer, true))
+        .unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1105,10 +1186,12 @@ fn pause_b_dns_after(
     (resolver, observed, release)
 }
 
-async fn zero_wait_alias<R: RuntimePoll, C: ConnectorSend + Default>(peer: &Peer) {
+async fn zero_wait_alias<R: RuntimeCompletion, C: Default, M: EngineMode<R, C, NoopObserver>>(
+    peer: &Peer,
+) {
     let (resolver, starts, dns) = pause_b_dns_after(peer.addr, 1);
     let client = peer
-        .builder::<R, C>()
+        .builder_mode::<R, C, M>()
         .resolver(resolver)
         .pool_max_connections_per_key(1)
         .pool_connection_wait_timeout(Duration::ZERO)
@@ -1167,7 +1250,7 @@ async fn zero_wait_alias<R: RuntimePoll, C: ConnectorSend + Default>(peer: &Peer
 
 #[tokio::test]
 async fn tokio_h2_zero_wait_alias_dns() {
-    zero_wait_alias::<TokioRuntime, TcpConnector>(&h2_peer(false).await).await;
+    zero_wait_alias::<TokioRuntime, TcpConnector, SendMode>(&h2_peer(false).await).await;
 }
 
 #[cfg(feature = "smol")]
@@ -1178,10 +1261,26 @@ async fn smol_h2_zero_wait_alias_dns() {
         smol::block_on(zero_wait_alias::<
             aioduct::runtime::SmolRuntime,
             aioduct::runtime::smol_rt::TcpConnector,
+            SendMode,
         >(&peer))
     })
     .await
     .unwrap();
+}
+
+#[cfg(feature = "compio")]
+#[tokio::test]
+async fn compio_h2_zero_wait_alias_dns() {
+    let peer = h2_peer(false).await;
+    run_compio_off_tokio(move || {
+        aioduct::runtime::CompioRuntime::block_on(zero_wait_alias::<
+            aioduct::runtime::CompioRuntime,
+            aioduct::runtime::compio_rt::TcpConnector,
+            aioduct::LocalMode,
+        >(&peer))
+        .unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]

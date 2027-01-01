@@ -512,7 +512,7 @@ for host in &stats.hosts {
 | Field                          | Type             | Meaning                                                                 |
 |--------------------------------|------------------|-------------------------------------------------------------------------|
 | `checkout_hits`                | `u64`            | Checkouts that found an idle connection in the pool                      |
-| `checkout_coalesced_hits`      | `u64`            | Checkouts reused via SAN-based coalescing (always 0 on local engines)   |
+| `checkout_coalesced_hits`      | `u64`            | Checkouts reused via SAN-based coalescing                               |
 | `checkout_misses`              | `u64`            | Requests that exhausted all pool paths and required a fresh connection   |
 | `stale_reuse_retries`          | `u64`            | Connections detected as stale mid-request and transparently retried      |
 | `idle_timeout_evictions`       | `u64`            | Connections evicted due to idle timeout expiry                           |
@@ -542,7 +542,7 @@ The CLI surfaces these stats directly: `aioduct http -v` shows a pool summary, a
 
 ## Connection Coalescing
 
-The native Send client can reuse a direct HTTP/2 or HTTP/3 connection for another HTTPS origin. This is enabled by default. The pool tries the target's own connection first.
+Native clients (`TokioClient`, `SmolClient`, and `CompioClient`, including their blocking wrappers) can reuse a direct HTTP/2 or HTTP/3 connection for another HTTPS origin. This is enabled by default. The pool tries the target's own connection first.
 
 For cross-origin checkout, the pool finds candidates by DNS or IP subject alternative name (SAN). The target must resolve to the connected IP address and port. Aioduct then verifies the stored peer chain for the target hostname or IP, using the connection's managed rustls WebPKI verifier, trust roots, revocation policy and current time. Verification runs outside the pool lock. Before assigning a stream, the pool rechecks that the same connection is eligible and has capacity. The physical connection and its streams remain charged to its original owner. [RFC 9113 §9.1.1](https://www.rfc-editor.org/rfc/rfc9113#section-9.1.1) · [RFC 9114 §3.3](https://www.rfc-editor.org/rfc/rfc9114#section-3.3)
 

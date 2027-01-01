@@ -354,9 +354,6 @@ pub(crate) trait ConnectProtocolMode<R: RuntimeCompletion, S>: ExecutionMode
 where
     S: Read + Write + Unpin + 'static,
 {
-    #[cfg(feature = "rustls")]
-    const CAPTURE_PEER_CHAIN: bool;
-
     fn handshake_h1_with_observation(
         stream: S,
         observation: Option<ConnectionObservationOwner>,
@@ -389,9 +386,6 @@ where
     R: RuntimePoll,
     S: Read + Write + Send + Unpin + 'static,
 {
-    #[cfg(feature = "rustls")]
-    const CAPTURE_PEER_CHAIN: bool = true;
-
     #[inline]
     fn handshake_h1_with_observation(
         stream: S,
@@ -440,10 +434,6 @@ where
     R: RuntimeLocal,
     S: Read + Write + Unpin + 'static,
 {
-    // LocalMode does not perform HTTP/2 connection coalescing.
-    #[cfg(feature = "rustls")]
-    const CAPTURE_PEER_CHAIN: bool = false;
-
     #[inline]
     fn handshake_h1_with_observation(
         stream: S,
@@ -717,11 +707,8 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
 
         let tls_duration = R::now().saturating_duration_since(tls_start);
 
-        let peer_chain_capture = if M::CAPTURE_PEER_CHAIN {
-            peer_chain_capture_policy(self.core.connection_coalescing, self.core.tls.as_deref())
-        } else {
-            PeerChainCapture::Skip
-        };
+        let peer_chain_capture =
+            peer_chain_capture_policy(self.core.connection_coalescing, self.core.tls.as_deref());
         let completed = finish_tls_handshake_observed(
             &tls_stream,
             host,
@@ -2377,7 +2364,6 @@ mod tests {
                 wrap: impl Fn(MemoryDuplex) -> S,
                 spawn_tls_peer: impl Fn(MemoryDuplex, Arc<ServerConfig>, Duration),
                 spawn_raw_peer: impl Fn(MemoryDuplex, &'static [u8]),
-                expect_peer_chain_for_h2: bool,
                 expect_local_handoff_for_h1: bool,
             ) where
                 R: RuntimeCompletion,
@@ -2395,12 +2381,13 @@ mod tests {
                     .tls(connector)
                     .build()
                     .unwrap();
-                // Force coalescing on in `engine.core` (bypassing `LocalMode`'s builder default)
-                // to prove `LocalMode` skips `peer_chain` via `CAPTURE_PEER_CHAIN`.
-                engine.inner.core.connection_coalescing = true;
-                assert!(engine.inner.core.connection_coalescing);
+                assert!(
+                    engine.inner.core.connection_coalescing,
+                    "both SendMode and LocalMode default connection_coalescing to true"
+                );
 
-                // 1. Negotiated H2: virtual clock duration, ALPN dispatch, and mode peer_chain policy.
+                // 1a. Negotiated H2 with coalescing enabled: virtual clock duration, ALPN
+                //     dispatch, and peer_chain capture in both SendMode and LocalMode.
                 let h2_delay = Duration::from_millis(37);
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_tls_peer(server_io, fixture.server_config(&[b"h2"]), h2_delay);
@@ -2434,7 +2421,7 @@ mod tests {
                 assert_eq!(callback_dur, Some(h2_delay));
                 assert_eq!(pooled.tls_handshake_duration, Some(h2_delay));
                 assert!(pooled.tls_info.is_some());
-                assert_eq!(pooled.peer_chain.is_some(), expect_peer_chain_for_h2);
+                assert!(pooled.peer_chain.is_some());
                 {
                     let recorded = events.lock().unwrap();
                     assert_eq!(recorded.len(), 4, "unexpected events: {recorded:?}");
@@ -2450,6 +2437,34 @@ mod tests {
                 group.close();
                 rt.block_on(group.drained());
                 drop(pooled);
+
+                // 1b. Negotiated H2 with coalescing disabled skips peer_chain capture in both modes.
+                events.lock().unwrap().clear();
+                engine.inner.core.connection_coalescing = false;
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_tls_peer(server_io, fixture.server_config(&[b"h2"]), Duration::ZERO);
+                let obs = engine.inner.begin_connection_observation();
+                let group = TaskGroup::default();
+                let pooled = rt
+                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
+                        wrap(client_io),
+                        "localhost",
+                        ProtocolHint::Auto,
+                        obs,
+                        group.clone(),
+                        |_, _| {},
+                    ))
+                    .expect("TLS+H2 handshake with coalescing disabled should succeed");
+                assert!(matches!(pooled.conn, HttpConnection::H2(_)));
+                assert!(pooled.tls_info.is_some());
+                assert!(
+                    pooled.peer_chain.is_none(),
+                    "disabling connection_coalescing must skip peer_chain capture"
+                );
+                group.close();
+                rt.block_on(group.drained());
+                drop(pooled);
+                engine.inner.core.connection_coalescing = true;
 
                 // 2. Negotiated HTTP/1.1 with `Interest::CONNECTION_LIFECYCLE`: exercises
                 //    `ObservedIo<TlsStream<S>>`, virtual clock duration, H1 handoff, and teardown.
@@ -2722,7 +2737,6 @@ mod tests {
                             while io.read_chunk(&mut buf).await.unwrap_or(0) > 0 {}
                         });
                     },
-                    true,
                     false,
                 );
                 rt.run_until_stalled();
@@ -2746,7 +2760,6 @@ mod tests {
                             while io.read_chunk(&mut buf).await.unwrap_or(0) > 0 {}
                         });
                     },
-                    false,
                     true,
                 );
                 rt.run_until_stalled();

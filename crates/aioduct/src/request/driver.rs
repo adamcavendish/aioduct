@@ -177,6 +177,10 @@ impl<'a, R: RuntimeCompletion, C, M: ExecutionMode> RequestParts<'a, R, C, M> {
                     .response
                     .extensions_mut()
                     .remove::<crate::client::AltSvcMisdirected>();
+                pending
+                    .response
+                    .extensions_mut()
+                    .remove::<std::sync::Arc<crate::pool::RejectedAlias>>();
                 if let Some(observation) = &observation {
                     observation.observe_headers(pending.info());
                     pending.response = observation.count_original_data(pending.response);
