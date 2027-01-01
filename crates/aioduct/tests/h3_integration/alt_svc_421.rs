@@ -91,7 +91,7 @@ async fn peers(scenario: Advertisement) -> Peers {
 fn builder<R: RuntimePoll, C: ConnectorSend + Default>() -> HttpEngineBuilder<R, C> {
     HttpEngine::<R, C>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .http3_config(super::loopback_quic_config())
         .retry(RetryConfig::default().max_retries(0))
         .timeout(Duration::from_secs(5))
@@ -590,7 +590,7 @@ async fn check_alt_svc_sends_alt_used_and_omits_on_tcp_direct_h3_and_fallback<
     //    internal markers before returning to the caller.
     let alt_client = HttpEngine::<R, C>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .http3_config(super::loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()
@@ -644,7 +644,7 @@ async fn check_alt_svc_sends_alt_used_and_omits_on_tcp_direct_h3_and_fallback<
     // Direct non-Alt-Svc HTTP/3 request must NOT send Alt-Used.
     let direct_h3_client = HttpEngine::<R, C>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()

@@ -340,7 +340,7 @@ async fn h3_omits_automatic_host() {
         .tls(aioduct::tls::RustlsConnector::new(make_client_config(
             &cert,
         )))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

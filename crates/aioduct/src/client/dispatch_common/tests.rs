@@ -4494,7 +4494,9 @@ fn service_binding_tier1_waits_for_disposal_before_tier2_under_cap_one() {
     use std::net::Ipv6Addr;
 
     use super::service_binding::{ServiceBindingTcpAttempt, ServiceBindingTcpContext};
-    use crate::client::service_binding::{Http3Mode, client_alpn_support, plan_https_candidates};
+    use crate::client::service_binding::{
+        ServiceBindingHttp3Mode, client_alpn_support, plan_https_candidates,
+    };
     use crate::error::PoolLimitKind;
     use crate::{ServiceBindingAnswer, ServiceEndpoint};
 
@@ -4550,7 +4552,7 @@ fn service_binding_tier1_waits_for_disposal_before_tier2_under_cap_one() {
 
         let support = client_alpn_support(
             ProtocolHint::Auto,
-            Http3Mode::Disabled,
+            ServiceBindingHttp3Mode::Disabled,
             &[b"h2".to_vec(), b"http/1.1".to_vec()],
         );
         let candidates = plan_https_candidates(&answer, 443, support, false);

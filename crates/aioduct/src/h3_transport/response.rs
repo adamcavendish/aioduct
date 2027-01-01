@@ -455,10 +455,13 @@ pub(super) fn closed_error(cause: Cause) -> AioductError {
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
+type ReceivedResponseHead = (http::Response<()>, crate::QuicConnectionStats);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
 struct ReceiveBody {
     lifecycle: Arc<super::lifecycle::Lifecycle>,
     stream: H3RequestRecvStream,
-    response: Option<futures_channel::oneshot::Sender<Result<http::Response<()>, AioductError>>>,
+    response: Option<futures_channel::oneshot::Sender<Result<ReceivedResponseHead, AioductError>>>,
     write_progress: WriteProgress,
     upload: Option<UploadControlGuard>,
     peeked: Option<Result<ResponseEvent, AioductError>>,
@@ -588,6 +591,7 @@ impl ReceiveBody {
                     self.write_progress.mark_saw_interim();
                 }
                 Ok(Some(ResponseEvent::Head(head))) => {
+                    let quic_stats = self.stream.quic_stats();
                     // For zero-body responses (HEAD, 204, 205, 304, Content-Length: 0),
                     // opportunistically observe an already-buffered clean FIN so
                     // `is_end_stream()` is immediately true and dropping the
@@ -602,7 +606,7 @@ impl ReceiveBody {
                         }
                     }
                     if let Some(sender) = self.response.take() {
-                        let _ = sender.send(Ok(head));
+                        let _ = sender.send(Ok((head, quic_stats)));
                     }
                     return Poll::Ready(true);
                 }
@@ -690,7 +694,7 @@ impl Drop for ReceiveBody {
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) struct Receiving {
     body: Option<ResponseBody<ReceiveBody>>,
-    headers: futures_channel::oneshot::Receiver<Result<http::Response<()>, AioductError>>,
+    headers: futures_channel::oneshot::Receiver<Result<ReceivedResponseHead, AioductError>>,
     url: http::Uri,
 }
 
@@ -726,6 +730,7 @@ impl Receiving {
     pub(super) fn finish<M: crate::mode::ExecutionMode>(
         &mut self,
         response: http::Response<()>,
+        quic_stats: crate::QuicConnectionStats,
         started: Option<crate::core::time::MonoTime>,
         clock: crate::clock::MonoClock,
     ) -> Result<Response<crate::response::ResponseBody<M>>, AioductError> {
@@ -740,6 +745,7 @@ impl Receiving {
             http::Response::from_parts(parts, M::box_send_body(body)),
             self.url.clone(),
         );
+        response.set_quic_stats(Some(quic_stats));
         crate::alt_svc::RequestTime::record(started, clock, &mut response);
         Ok(response)
     }
@@ -756,6 +762,7 @@ impl Receiving {
 pub(super) fn register_post_headers_response<M: crate::mode::ExecutionMode>(
     mut stream: H3RequestRecvStream,
     response: http::Response<()>,
+    quic_stats: crate::QuicConnectionStats,
     url: http::Uri,
     lifecycle: &Arc<super::lifecycle::Lifecycle>,
     connection_owner: super::ownership::Sender,
@@ -795,13 +802,14 @@ pub(super) fn register_post_headers_response<M: crate::mode::ExecutionMode>(
         http::Response::from_parts(parts, M::box_send_body(body)),
         url,
     );
+    response.set_quic_stats(Some(quic_stats));
     crate::alt_svc::RequestTime::record(started, clock, &mut response);
     response
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl Future for Receiving {
-    type Output = Result<http::Response<()>, AioductError>;
+    type Output = Result<ReceivedResponseHead, AioductError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let headers = match Pin::new(&mut self.headers).poll(cx) {

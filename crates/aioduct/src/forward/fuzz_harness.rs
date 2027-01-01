@@ -577,7 +577,7 @@ pub fn check_forward_dispatch_pipeline(
     let h3_policy = if !allow_h3 {
         super::ForwardH3Policy::Disabled
     } else if has_hook {
-        super::ForwardH3Policy::Preferred
+        super::ForwardH3Policy::Strict
     } else {
         super::ForwardH3Policy::Enabled
     };

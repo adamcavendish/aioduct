@@ -439,7 +439,7 @@ async fn forward_hook_can_select_exact_http3() {
     .await;
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .build()
         .unwrap();
 

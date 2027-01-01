@@ -27,8 +27,7 @@ pub(crate) fn matches_dpdk_target(dest: SocketAddr, cidrs: &[Ipv4Cidr]) -> bool 
     cidrs.iter().any(|cidr| cidr.contains(ip4))
 }
 
-fn bind_kernel_udp(ip: IpAddr) -> io::Result<Box<dyn H3UdpSocket>> {
-    let addr = SocketAddr::new(ip, 0);
+fn bind_kernel_udp(addr: SocketAddr) -> io::Result<Box<dyn H3UdpSocket>> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
@@ -272,14 +271,16 @@ impl HybridH3SocketFactory {
 }
 
 impl H3UdpSocketFactory for HybridH3SocketFactory {
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
+    fn bind_shared(&self, local: SocketAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
         if local.is_ipv6() {
             return bind_kernel_udp(local).map(Arc::from);
         }
-        self.check_local(local)?;
-        let dpdk = Arc::new(self.worker.bind_udp(None)?);
-        let kernel_ip = resolve_kernel_bind_ip(local, self.kernel_local_v4);
-        let kernel: Arc<dyn H3UdpSocket> = Arc::from(bind_kernel_udp(kernel_ip)?);
+        self.check_local(local.ip())?;
+        let port = local.port();
+        let dpdk = Arc::new(self.worker.bind_udp((port != 0).then_some(port))?);
+        let kernel_ip = resolve_kernel_bind_ip(local.ip(), self.kernel_local_v4);
+        let kernel: Arc<dyn H3UdpSocket> =
+            Arc::from(bind_kernel_udp(SocketAddr::new(kernel_ip, port))?);
         self.dpdk_shared_binds.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(HybridUdpSocket::new(
             dpdk,
@@ -300,7 +301,7 @@ impl H3UdpSocketFactory for HybridH3SocketFactory {
             Ok(Box::new(dpdk))
         } else {
             let bind_ip = resolve_kernel_bind_ip(local, self.kernel_local_v4);
-            let kernel = bind_kernel_udp(bind_ip)?;
+            let kernel = bind_kernel_udp(SocketAddr::new(bind_ip, 0))?;
             self.kernel_exclusive_binds.fetch_add(1, Ordering::Relaxed);
             Ok(kernel)
         }

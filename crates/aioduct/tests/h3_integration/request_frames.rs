@@ -19,7 +19,7 @@ where
 {
     HttpEngine::<R, C>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()
@@ -603,10 +603,10 @@ async fn h3_default_max_field_section_size_rejects_oversized_response_headers_an
         .await;
 
     let ca = aioduct::tls::Certificate::from_der(cert_der.to_vec());
-    // Also verifies `.add_root_certificates(&[ca]).http3(true)` works without `.tls(...)`.
+    // Also verifies `.add_root_certificates(&[ca]).http3(aioduct::Http3Mode::Strict)` works without `.tls(...)`.
     let default_client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(std::slice::from_ref(&ca))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -624,7 +624,7 @@ async fn h3_default_max_field_section_size_rejects_oversized_response_headers_an
 
     let larger_client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[ca])
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(aioduct::Http3Config::new().max_field_section_size(64 * 1024))
         .timeout(Duration::from_secs(5))
         .build()

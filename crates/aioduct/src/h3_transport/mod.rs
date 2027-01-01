@@ -579,8 +579,10 @@ mod transport_impl {
 
     fn validate_udp_bind_options(
         bind: &UdpBindOptions<'_>,
+        finite: bool,
         has_socket_factory: bool,
     ) -> Result<(), AioductError> {
+        crate::http3::validate_h3_local_port(bind.port, finite)?;
         #[cfg(target_os = "linux")]
         if let Some(iface) = bind.interface {
             if iface.is_empty() || iface.as_bytes().contains(&0) {
@@ -599,7 +601,7 @@ mod transport_impl {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = (bind, has_socket_factory);
+        let _ = has_socket_factory;
         Ok(())
     }
 
@@ -692,7 +694,7 @@ mod transport_impl {
             socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
             zero_rtt: bool,
         ) -> Result<Self, AioductError> {
-            validate_udp_bind_options(&bind, socket_factory.is_some())?;
+            validate_udp_bind_options(&bind, finite, socket_factory.is_some())?;
             let max_field_section_size = h3_config.map_or(
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
                 crate::http3::Http3Config::resolved_max_field_section_size,
@@ -815,7 +817,7 @@ mod transport_impl {
             socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
             zero_rtt: bool,
         ) -> Result<Self, AioductError> {
-            validate_udp_bind_options(&bind, socket_factory.is_some())?;
+            validate_udp_bind_options(&bind, finite, socket_factory.is_some())?;
             let max_field_section_size = h3_config.map_or(
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
                 crate::http3::Http3Config::resolved_max_field_section_size,
@@ -890,13 +892,20 @@ mod transport_impl {
     /// A managed or opportunistic alternative can fall back to TCP on
     /// connectivity or local address-family unavailability, while TLS
     /// certificate, identity, ALPN, config, and protocol errors fail closed.
+    ///
+    /// Includes `NoEndpointsReason::AddressFamilyMismatch` so a UDP-only family
+    /// restriction (such as an IPv4-only custom UDP socket factory or host
+    /// lacking IPv6 UDP) falls back cleanly to TCP; if the client's own
+    /// `AddressFamily` excludes the resolved addresses, TCP fallback still
+    /// fails with `AddressFamilyMismatch`.
     pub(crate) fn permits_tcp_fallback(error: &AioductError) -> bool {
         let error = error.unwrap_context();
         matches!(
             error,
             AioductError::ConnectTimeout
                 | AioductError::NoAvailableEndpoints {
-                    reason: NoEndpointsReason::AllIsolated,
+                    reason: NoEndpointsReason::AllIsolated
+                        | NoEndpointsReason::AddressFamilyMismatch,
                 }
         ) || handshake::is_candidate_retryable(error)
     }
@@ -2067,7 +2076,10 @@ mod transport_impl {
         #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn shared_endpoints_bind_at_build_and_clones_share_both_sockets() {
-            let client = crate::TokioClient::builder().http3(true).build().unwrap();
+            let client = crate::TokioClient::builder()
+                .http3(crate::Http3Mode::Strict)
+                .build()
+                .unwrap();
             let cloned = client.clone();
             assert!(Arc::ptr_eq(&cloned.inner, &client.inner));
             let Some(Endpoints::Shared(endpoints)) = client.inner.h3_endpoint.as_ref() else {
@@ -2781,7 +2793,7 @@ mod transport_impl {
                 let client = crate::SmolClient::builder()
                     .resolve("localhost", addr)
                     .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-                    .http3(true)
+                    .http3(crate::Http3Mode::Strict)
                     .timeout(Duration::from_secs(5))
                     .build()
                     .unwrap();

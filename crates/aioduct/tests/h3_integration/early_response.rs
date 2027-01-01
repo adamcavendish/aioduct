@@ -39,7 +39,7 @@ impl Drop for PendingBody {
 fn client(write_timeout: Option<Duration>) -> HttpEngine<TokioRuntime, TcpConnector> {
     let mut builder = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .timeout(Duration::from_secs(5));
     if let Some(write_timeout) = write_timeout {
@@ -51,7 +51,7 @@ fn client(write_timeout: Option<Duration>) -> HttpEngine<TokioRuntime, TcpConnec
 fn no_reuse_client() -> HttpEngine<TokioRuntime, TcpConnector> {
     HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(super::loopback_quic_config())
         .no_connection_reuse()
         .timeout(Duration::from_secs(5))
@@ -256,7 +256,7 @@ async fn h3_request_timeout_cancels_pending_upload() {
     });
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .timeout(Duration::from_millis(100))
         .build()
         .unwrap();
@@ -422,7 +422,7 @@ async fn informational_heads_precede_the_final_h3_response() {
         .tls(aioduct::tls::RustlsConnector::with_extra_roots(&[
             aioduct::tls::Certificate::from_der(cert.to_vec()),
         ]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .timeout(Duration::from_secs(4))
         .build()
         .unwrap();
@@ -490,7 +490,7 @@ async fn informational_h3_heads_leave_the_first_byte_deadline_armed() {
             aioduct::tls::Certificate::from_der(cert.to_vec()),
         ]))
         .resolve("localhost", addr)
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .timeout(Duration::from_secs(3))
         .build()
         .unwrap();

@@ -22,7 +22,7 @@ use crate::h3_proto::error::H3ErrorCode;
 use crate::h3_proto::frame::encode_data_header;
 use crate::h3_proto::stream::ResponseEvent;
 use crate::mode::ExecutionMode;
-use crate::quic::StoppedRejection;
+use crate::quic::{QuicConnectionStats, StoppedRejection};
 use crate::response::{Response, ResponseBody};
 
 #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
@@ -38,6 +38,7 @@ use super::request::{
 use super::response::{MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_FRAMES, register_post_headers_response};
 
 type Cause = HttpProtocolError;
+type ConnectResponseHead = (HttpResponse<()>, QuicConnectionStats);
 
 /// Maximum payload bytes framed into a single outgoing HTTP/3 `DATA` frame
 /// from [`H3UpgradeIo::poll_write`] so QUIC flow control and stream
@@ -202,7 +203,7 @@ struct UpgradeState {
     write_error: Option<AioductError>,
     cause: Option<Cause>,
     awaiting_headers: bool,
-    buffered_head: Option<HttpResponse<()>>,
+    buffered_head: Option<ConnectResponseHead>,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
 }
@@ -281,14 +282,15 @@ fn retire_stopped_watcher(parts: &mut UpgradeOwnerParts) -> Option<StoppedWatche
 fn drain_buffered_head_on_stop(
     parts: &mut UpgradeOwnerParts,
     write_progress: &WriteProgress,
-) -> Option<Result<HttpResponse<()>, AioductError>> {
+) -> Option<Result<ConnectResponseHead, AioductError>> {
     loop {
         match parts.recv.try_poll_next_event() {
             Poll::Ready(Ok(Some(ResponseEvent::Interim(_)))) => {
                 write_progress.mark_saw_interim();
             }
             Poll::Ready(Ok(Some(ResponseEvent::Head(head)))) => {
-                return Some(Ok(head));
+                let quic_stats = parts.recv.quic_stats();
+                return Some(Ok((head, quic_stats)));
             }
             Poll::Ready(Err(err)) => {
                 return Some(Err(err));
@@ -340,7 +342,7 @@ impl UpgradeRecord {
             record: self,
             armed: true,
         };
-        let mut buffered_head: Option<HttpResponse<()>> = None;
+        let mut buffered_head: Option<ConnectResponseHead> = None;
         let mut read_chunks = VecDeque::new();
         let mut non_2xx_frames = VecDeque::new();
         let mut non_2xx_eof = false;
@@ -362,7 +364,7 @@ impl UpgradeRecord {
                     Poll::Ready(Ok(Some(ResponseEvent::Head(head)))) if !saw_head => {
                         saw_head = true;
                         is_tunnel = parts.recv.is_tunnel_active();
-                        buffered_head = Some(head);
+                        buffered_head = Some((head, parts.recv.quic_stats()));
                     }
                     Poll::Ready(Ok(Some(ResponseEvent::Data(bytes)))) if saw_head => {
                         let next_bytes = snapshot_bytes.saturating_add(bytes.len());
@@ -602,14 +604,14 @@ impl ConnectPending {
         }
     }
 
-    pub(super) async fn await_headers(&mut self) -> Result<HttpResponse<()>, AioductError> {
+    pub(super) async fn await_headers(&mut self) -> Result<ConnectResponseHead, AioductError> {
         std::future::poll_fn(|cx| self.poll_headers(cx)).await
     }
 
     fn poll_headers(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<HttpResponse<()>, AioductError>> {
+    ) -> Poll<Result<ConnectResponseHead, AioductError>> {
         let waker = cx.waker().clone();
         let (owner, old_waker, immediate) = {
             let mut state = self.record.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -654,7 +656,7 @@ impl ConnectPending {
 
         let mut stopped_write_error: Option<AioductError> = None;
         let mut dropped_stopped: Option<StoppedWatcher> = None;
-        let outcome: Poll<Result<HttpResponse<()>, AioductError>> = if let Some(parts) =
+        let outcome: Poll<Result<ConnectResponseHead, AioductError>> = if let Some(parts) =
             owner.parts.as_mut()
         {
             loop {
@@ -663,7 +665,8 @@ impl ConnectPending {
                         self.write_progress.mark_saw_interim();
                     }
                     Poll::Ready(Ok(Some(ResponseEvent::Head(head)))) => {
-                        break Poll::Ready(Ok(head));
+                        let quic_stats = parts.recv.quic_stats();
+                        break Poll::Ready(Ok((head, quic_stats)));
                     }
                     Poll::Ready(Ok(Some(ResponseEvent::Data(_) | ResponseEvent::Trailers(_)))) => {
                         break Poll::Ready(Err(prefer_driver_error(
@@ -802,17 +805,17 @@ impl ConnectPending {
         drop(dropped_stopped);
 
         enum CommitAction {
-            Return(Poll<Result<HttpResponse<()>, AioductError>>),
+            Return(Poll<Result<ConnectResponseHead, AioductError>>),
             Snapshot {
                 owner: UpgradeOwner,
                 cause: Cause,
                 ctx: SnapshotContext,
-                outcome: Poll<Result<HttpResponse<()>, AioductError>>,
+                outcome: Poll<Result<ConnectResponseHead, AioductError>>,
             },
             DropOwnerAndReturn(
                 UpgradeOwner,
                 Option<Cause>,
-                Poll<Result<HttpResponse<()>, AioductError>>,
+                Poll<Result<ConnectResponseHead, AioductError>>,
             ),
         }
 
@@ -950,6 +953,7 @@ impl ConnectPending {
     pub(super) fn into_non_2xx_response<M: ExecutionMode>(
         mut self,
         head: HttpResponse<()>,
+        quic_stats: QuicConnectionStats,
         url: Uri,
         started: Option<MonoTime>,
         clock: MonoClock,
@@ -1017,6 +1021,7 @@ impl ConnectPending {
             let response = register_post_headers_response::<M>(
                 recv,
                 head,
+                quic_stats,
                 url,
                 &self.lifecycle,
                 connection_owner,
@@ -1043,6 +1048,7 @@ impl ConnectPending {
         };
         let mut response =
             Response::from_boxed(HttpResponse::from_parts(parts, M::box_send_body(body)), url);
+        response.set_quic_stats(Some(quic_stats));
         crate::alt_svc::RequestTime::record(started, clock, &mut response);
         response
     }

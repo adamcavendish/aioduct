@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use aioduct::{TokioClient, body::StreamingBody};
+use aioduct::{Http3Mode, TokioClient, body::StreamingBody};
 use bytes::{Buf as _, Bytes};
 
 fn h3_client(write_timeout: Duration) -> Result<TokioClient, aioduct::AioductError> {
     TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(Http3Mode::Strict)
         .write_timeout(write_timeout)
         .timeout(Duration::from_secs(5))
         .build()

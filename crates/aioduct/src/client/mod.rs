@@ -260,9 +260,7 @@ pub(crate) struct HttpEngineCore<B> {
     #[cfg(feature = "rustls")]
     pub(crate) tls: Option<crate::tls::RustlsConnector>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(crate) h3_enabled: bool,
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(crate) prefer_h3: bool,
+    pub(crate) h3_mode: crate::http3::Http3Mode,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) alt_svc_cache: crate::alt_svc::AltSvcCache,
 }
@@ -409,7 +407,7 @@ impl<R, C: Default, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObse
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    /// Create a client configured for HTTP/3 with rustls.
+    /// Create a client configured for strict HTTP/3 ([`Http3Mode::Strict`](crate::Http3Mode::Strict)) with rustls.
     ///
     /// Shared OS UDP sockets bind eagerly and attach lazily to the active
     /// runtime on the first HTTP/3 dial, so this constructor works outside an
@@ -481,12 +479,14 @@ impl<R, C, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObserver, M> 
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    /// Create a client configured for HTTP/3 with rustls and a specific connector.
+    /// Create a client configured for strict HTTP/3 with rustls and a specific connector.
     pub fn with_http3_connector(connector: C) -> Result<Self, AioductError>
     where
         M: EngineMode<R, C, crate::observer::NoopObserver>,
     {
-        Self::builder_with_connector(connector).http3(true).build()
+        Self::builder_with_connector(connector)
+            .http3(crate::http3::Http3Mode::Strict)
+            .build()
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -496,7 +496,7 @@ impl<R, C, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObserver, M> 
         M: EngineMode<R, C, crate::observer::NoopObserver>,
     {
         Self::builder_with_connector(connector)
-            .alt_svc_h3(true)
+            .http3(crate::http3::Http3Mode::AltSvc)
             .build()
     }
 }

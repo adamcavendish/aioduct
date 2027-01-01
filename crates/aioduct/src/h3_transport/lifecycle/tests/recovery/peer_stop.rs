@@ -451,7 +451,7 @@ async fn client_does_not_auto_replay_post_after_interim_1xx_and_h3_request_rejec
 
     let client = crate::TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .timeout(Duration::from_secs(5))
         .build()

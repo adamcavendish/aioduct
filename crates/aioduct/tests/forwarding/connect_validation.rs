@@ -604,7 +604,7 @@ async fn forward_ordinary_connect_rejects_http3_when_disabled_or_cleartext_befor
     // 2. HTTP/3-enabled client rejects cleartext http:// ordinary CONNECT forced to HTTP/3 before I/O.
     let h3_client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .build()
         .unwrap();
     let cleartext_req = Request::builder()

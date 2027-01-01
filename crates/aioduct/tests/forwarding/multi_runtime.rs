@@ -2015,7 +2015,7 @@ macro_rules! forwarding_contract {
                         $runtime::block_on(async {
                             let client = Client::builder()
                                 .tls(RustlsConnector::new(make_client_config(&cert)))
-                                .http3(true)
+                                .http3(aioduct::Http3Mode::Strict)
                                 .resolve("localhost", addr)
                                 .timeout(Duration::from_secs(5))
                                 .build()

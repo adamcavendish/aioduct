@@ -79,7 +79,7 @@ async fn tokio_managed_h3_rotates_and_reuses_for_explicit_and_preferred_requests
         second.reset();
         let client = TokioClient::builder()
             .tls(tls.clone())
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .client_side_load_balancing(Default::default())
             .resolve_to_addrs("localhost", &[a, b])
             .pool_max_connections_per_key(cap)
@@ -113,7 +113,7 @@ async fn tokio_managed_h3_races_a_silent_preferred_address_before_submitting_onc
         .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
             cert.to_vec(),
         )]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .client_side_load_balancing(Default::default())
         .resolve_to_addrs("localhost", &[a, sink.local_addr().unwrap()])
@@ -157,7 +157,7 @@ async fn tokio_managed_h3_forward_uses_upstream_tls_and_fresh_transport_for_stre
         .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
             cert.to_vec(),
         )]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .client_side_load_balancing(Default::default())
         .resolve("localhost", addr)
         .timeout(Duration::from_secs(5))
@@ -231,7 +231,7 @@ async fn tokio_managed_h3_ignores_foreign_advertisements_and_selects_a_later_dir
             tcp_cert,
             Certificate::from_der(cert.to_vec()),
         ]))
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .client_side_load_balancing(Default::default())
         .resolve("localhost", addr)
         .resolve("other.test", addr)
@@ -278,7 +278,7 @@ async fn tokio_managed_h3_certificate_failure_does_not_retry_over_tcp() {
     let client = TokioClient::builder()
         .tls(RustlsConnector::with_extra_roots(&[tcp_cert]))
         .client_side_load_balancing(Default::default())
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .resolve("localhost", addr)
         .timeout(Duration::from_secs(5))
         .build()
@@ -335,7 +335,7 @@ async fn tokio_managed_h3_connect_timeout_falls_back_on_the_tcp_key_only_for_aut
     let client = TokioClient::builder()
         .tls(RustlsConnector::with_extra_roots(&[cert]))
         .client_side_load_balancing(Default::default())
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .http3_config(loopback_quic_config())
         .resolve("localhost", addr)
         .pool_max_connections_per_key(1)
@@ -416,7 +416,7 @@ async fn tokio_managed_h3_recovery_publishes_one_sender_before_waking_followers(
     let client = TokioClient::builder()
         .tls(RustlsConnector::danger_accept_invalid_certs())
         .client_side_load_balancing(Default::default())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .resolve("localhost", addr)
         .timeout(Duration::from_secs(5))
@@ -490,7 +490,7 @@ async fn tokio_managed_h3_setup_timeout_before_control_stream_falls_back_once() 
                 Certificate::from_der(cert.to_vec()),
             ]))
             .client_side_load_balancing(Default::default())
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .pool_connection_wait_timeout(Duration::from_secs(3))
             .pool_max_connections_per_key(cap)
             .http3_config(
@@ -574,7 +574,7 @@ async fn tokio_managed_h3_only_auto_connect_timeout_can_leave_the_queue_for_tcp(
             Certificate::from_der(cert.to_vec()),
         ]))
         .client_side_load_balancing(Default::default())
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_millis(800))
@@ -652,19 +652,18 @@ async fn tokio_managed_h3_respects_explicit_tcp_versions_and_upgrade() {
     .await;
     let (tcp_cert, tcp) = advertise(listener, &[b"h2", b"http/1.1"]).await;
     let tls = RustlsConnector::with_extra_roots(&[tcp_cert, Certificate::from_der(cert.to_vec())]);
-    for prefer in [false, true] {
+    for mode in [aioduct::Http3Mode::AltSvc, aioduct::Http3Mode::Strict] {
         let client = TokioClient::builder()
             .tls(tls.clone())
             .client_side_load_balancing(Default::default())
-            .http3(prefer)
-            .alt_svc_h3(true)
+            .http3(mode)
             .resolve("localhost", addr)
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
         let url = format!("https://localhost:{}/", addr.port());
         let get = || client.get(&url).unwrap();
-        if !prefer {
+        if mode == aioduct::Http3Mode::AltSvc {
             get().send().await.unwrap().bytes().await.unwrap();
         }
         for (request, expected) in [
@@ -700,7 +699,7 @@ async fn tokio_managed_h3_421_rejects_the_advertised_route_even_on_a_warm_direct
             Certificate::from_der(cert.to_vec()),
         ]))
         .client_side_load_balancing(Default::default())
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .resolve("localhost", addr)
         .timeout(Duration::from_secs(5))
         .retry(RetryConfig::default().max_retries(0))
@@ -750,7 +749,7 @@ async fn tokio_managed_h3_route_loss_wakes_a_silent_handshake() {
             .tls(RustlsConnector::with_extra_roots(&[cert]))
             .http3_config(loopback_quic_config())
             .client_side_load_balancing(Default::default())
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .resolve("localhost", addr)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(4))
@@ -845,7 +844,7 @@ async fn tokio_managed_h3_version_fallback_can_borrow_only_the_origins_idle_h1()
             Certificate::from_der(cert.to_vec()),
         ]))
         .client_side_load_balancing(Default::default())
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .pool_max_connections_per_key(1)
         .pool_connection_wait_timeout(Duration::ZERO)
         .resolve("localhost", addr)
@@ -908,7 +907,7 @@ async fn tokio_managed_h3_rechecks_the_advertisement_before_a_queued_dial() {
             Certificate::from_der(cert.to_vec()),
         ]))
         .client_side_load_balancing(Default::default())
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .http3_config(loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
@@ -970,7 +969,7 @@ async fn tokio_managed_h3_cross_origin_redirect_drops_the_pin_and_reselects_the_
     .await;
     let client = TokioClient::builder()
         .danger_accept_invalid_certs()
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .client_side_load_balancing(Default::default())
         .resolve_to_addrs("target.test", &[a, b])
         .timeout(Duration::from_secs(5))

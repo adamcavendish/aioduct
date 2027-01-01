@@ -33,14 +33,14 @@ impl CountingUdpFactory {
         }
     }
 
-    fn wrap_os_udp(local: IpAddr) -> io::Result<Box<dyn H3UdpSocket>> {
-        let socket = UdpSocket::bind(SocketAddr::new(local, 0))?;
+    fn wrap_os_udp(addr: SocketAddr) -> io::Result<Box<dyn H3UdpSocket>> {
+        let socket = UdpSocket::bind(addr)?;
         wrap_h3_udp_socket::<TokioRuntime>(socket)
     }
 }
 
 impl H3UdpSocketFactory for CountingUdpFactory {
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
+    fn bind_shared(&self, local: SocketAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
         if self.ipv4_only && local.is_ipv6() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -61,7 +61,7 @@ impl H3UdpSocketFactory for CountingUdpFactory {
         if self.reject_bind {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
-        Self::wrap_os_udp(local)
+        Self::wrap_os_udp(SocketAddr::new(local, 0))
     }
 }
 
@@ -76,7 +76,7 @@ async fn custom_udp_socket_factory_shared_mode_serves_requests() {
     let factory = Arc::new(CountingUdpFactory::new(/* ipv4_only */ true));
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .h3_udp_socket_factory(factory.clone())
         .build()
         .unwrap();
@@ -132,7 +132,7 @@ async fn custom_udp_socket_factory_exclusive_mode_serves_and_disposes() {
     let factory = Arc::new(CountingUdpFactory::new(/* ipv4_only */ true));
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .no_connection_reuse()
         .pool_max_connections_per_key(1)
         .h3_udp_socket_factory(factory.clone())
@@ -176,7 +176,7 @@ async fn custom_udp_socket_factory_exclusive_bind_error_releases_pool_slot() {
     });
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .pool_max_connections_per_key(1)
         .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
         .h3_udp_socket_factory(factory.clone())
@@ -213,7 +213,7 @@ async fn tls_info_version_format_is_consistent_across_http2_and_http3() {
 
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .build()
         .unwrap();
 
@@ -261,7 +261,7 @@ async fn http3_config_windows_and_idle_timeout_take_effect() {
 
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(h3_cfg)
         .build()
         .unwrap();
@@ -306,7 +306,7 @@ async fn tokio_managed_quic_does_not_isolate_a_peer_for_local_bind_errors() {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
     let client = TokioClient::builder()
         .tls(RustlsConnector::with_extra_roots(&[]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .pool_max_connections_per_key(4)
         .client_side_load_balancing(Default::default())
         .resolve("localhost", addr)
@@ -336,7 +336,7 @@ async fn tokio_managed_quic_isolation_excludes_unsupported_shared_socket_familie
     let other = SocketAddr::from((Ipv6Addr::LOCALHOST, addr.port()));
     let client = TokioClient::builder()
         .tls(RustlsConnector::with_extra_roots(&[]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .client_side_load_balancing(Default::default())
         .address_family(AddressFamily::PreferIpv6)
         .resolve_to_addrs("localhost", &[other, addr])
@@ -371,7 +371,7 @@ async fn tokio_managed_quic_isolation_excludes_unsupported_shared_socket_familie
 async fn tokio_managed_quic_reports_no_compatible_socket_family() {
     let client = TokioClient::builder()
         .tls(RustlsConnector::with_extra_roots(&[]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .client_side_load_balancing(Default::default())
         .resolve("localhost", SocketAddr::from((Ipv6Addr::LOCALHOST, 443)))
         .h3_udp_socket_factory(CountingUdpFactory::new(/* ipv4_only */ true))

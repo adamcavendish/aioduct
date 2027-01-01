@@ -234,7 +234,10 @@ async fn explicit_local_address_is_respected_or_rejected() {
         ErrorKind::AddrNotAvailable
     );
     assert_eq!(
-        factory.bind_shared(requested.into()).unwrap_err().kind(),
+        factory
+            .bind_shared((requested, 0).into())
+            .unwrap_err()
+            .kind(),
         ErrorKind::AddrNotAvailable
     );
 }
@@ -321,4 +324,37 @@ fn shutting_down_the_table_wakes_pending_readers_and_writers() {
     assert!(
         matches!(socket.poll_recv(&mut cx, &mut bufs, &mut meta), Poll::Ready(Err(e)) if e.kind() == ErrorKind::BrokenPipe)
     );
+}
+
+#[tokio::test]
+async fn hybrid_factory_bind_shared_honors_fixed_udp_port_and_detects_collision() {
+    let worker = sim_worker();
+    let factory = HybridH3SocketFactory::new(worker.handle(), vec![]);
+
+    let mut bound = None;
+    let mut chosen_port = 0u16;
+    for _ in 0..16 {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        match factory.bind_shared((Ipv4Addr::UNSPECIFIED, port).into()) {
+            Ok(sock) => {
+                chosen_port = port;
+                bound = Some(sock);
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AddrInUse => continue,
+            Err(err) => panic!("unexpected bind_shared error: {err:?}"),
+        }
+    }
+    let sock = bound.expect("failed to bind a free wildcard UDP port");
+    assert_eq!(sock.local_addr().unwrap().port(), chosen_port);
+
+    let collision = factory.bind_shared((Ipv4Addr::UNSPECIFIED, chosen_port).into());
+    assert_eq!(
+        collision.err().map(|e| e.kind()),
+        Some(ErrorKind::AddrInUse),
+        "duplicate fixed UDP port bind must fail with AddrInUse"
+    );
+    drop(sock);
 }

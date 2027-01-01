@@ -470,7 +470,7 @@ mod quic {
                     Certificate::from_der(cert_a.to_vec()),
                     Certificate::from_der(cert_b.to_vec()),
                 ]))
-                .http3(true)
+                .http3(aioduct::Http3Mode::Strict)
                 .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(25)))
                 .resolve_to_addrs("localhost", &[a, b])
                 .client_side_load_balancing(Default::default())

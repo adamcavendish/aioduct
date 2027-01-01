@@ -377,7 +377,7 @@ When a proxy is configured (via `.proxy()`, `.proxy_settings()`, or
 `.proxy_chain()`), the client never attempts a direct HTTP/3 connection to
 the origin. HTTP/3 proxy tunneling (CONNECT-UDP, RFC 9298) is not yet
 supported. Proxied requests use the configured HTTP/1.1 or HTTP/2 tunnel
-path instead, even when `.http3(true)` or `.alt_svc_h3(true)` is active on
+path instead, even when `Http3Mode::Strict`, `Http3Mode::Prefer`, or `Http3Mode::AltSvc` is active on
 the builder. Proxied responses never populate the `Alt-Svc` cache, and when a
 direct origin (for example via `NO_PROXY` or `ProxySettings::custom(...)`)
 advertises an `Alt-Svc` target whose effective URI would require a proxy, that

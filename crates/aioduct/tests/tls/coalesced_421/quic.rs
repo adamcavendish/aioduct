@@ -457,7 +457,7 @@ fn alt_svc_client(tcp: &Peer, quic: &Peer) -> HttpEngineBuilder<TokioRuntime, Tc
             };
             async move { Ok(vec![addr]) }
         })
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .timeout(Duration::from_secs(5))
 }
 
@@ -672,7 +672,7 @@ async fn failed_alias_dns_falls_back_to_the_tcp_origin_with_one_service_lookup()
     let client = tcp
         .builder::<TokioRuntime, TcpConnector>()
         .tls(tls)
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .resolver(move |request: aioduct::ResolveRequest| {
             let result = if request.host != "edge.pool.test" {
                 Ok(vec![tcp_addr])
@@ -730,7 +730,7 @@ async fn queued_service_dns(alias_published_first: bool, dns: QueuedServiceDns) 
             tcp.root.clone(),
             quic.root.clone(),
         ]))
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .resolver(move |request: aioduct::ResolveRequest| {
             let service = request.host == "edge.pool.test";
             let alternate = service || request.host == "new.pool.test";

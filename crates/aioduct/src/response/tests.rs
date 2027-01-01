@@ -906,6 +906,7 @@ mod local_tests {
             url: "http://example.com".parse().unwrap(),
             remote_addr: None,
             tls_info: None,
+            quic_stats: None,
             fragment: None,
             pending_upgrade: None,
         }
@@ -968,6 +969,7 @@ mod local_tests {
             url: "http://example.com".parse().unwrap(),
             remote_addr: None,
             tls_info: None,
+            quic_stats: None,
             fragment: None,
             pending_upgrade: None,
         };
@@ -1062,6 +1064,7 @@ mod local_tests {
             url: "http://example.com".parse().unwrap(),
             remote_addr: None,
             tls_info: None,
+            quic_stats: None,
             fragment: None,
             pending_upgrade: None,
         };
@@ -1079,6 +1082,7 @@ mod local_tests {
             url: "http://example.com".parse().unwrap(),
             remote_addr: None,
             tls_info: None,
+            quic_stats: None,
             fragment: None,
             pending_upgrade: None,
         };
@@ -1097,6 +1101,7 @@ mod local_tests {
             url: "http://example.com".parse().unwrap(),
             remote_addr: None,
             tls_info: None,
+            quic_stats: None,
             fragment: None,
             pending_upgrade: None,
         };
@@ -1116,6 +1121,7 @@ mod local_tests {
             url: "http://example.com".parse().unwrap(),
             remote_addr: None,
             tls_info: None,
+            quic_stats: None,
             fragment: None,
             pending_upgrade: None,
         };
@@ -1176,5 +1182,57 @@ mod local_tests {
             limited.frame().await.is_none(),
             "LimitedBody must stay fused after DownloadTooLarge"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn quic_stats_preserved_across_map_body_drain_and_buffer() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        fn poll_ready<F: Future>(fut: F) -> F::Output {
+            let mut fut = pin!(fut);
+            let mut cx = Context::from_waker(Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => out,
+                Poll::Pending => panic!("in-memory body future unexpectedly yielded Pending"),
+            }
+        }
+
+        let stats = crate::QuicConnectionStats::default();
+        let make_with_stats = || {
+            let inner = http::Response::builder()
+                .status(StatusCode::OK)
+                .body(ResponseBody::<SendMode>::from_boxed(
+                    crate::body::box_send_body(
+                        http_body_util::Full::new(bytes::Bytes::from_static(b"payload"))
+                            .map_err(|never| match never {}),
+                    ),
+                ))
+                .unwrap();
+            Response {
+                inner,
+                url: "https://example.com/".parse().unwrap(),
+                remote_addr: None,
+                tls_info: None,
+                quic_stats: Some(Box::new(stats)),
+                fragment: None,
+                pending_upgrade: None,
+            }
+        };
+
+        let base = make_with_stats();
+        assert_eq!(base.quic_stats(), Some(&stats));
+        let mapped = base.map_body(|b| b);
+        assert_eq!(mapped.quic_stats(), Some(&stats));
+
+        let drained = poll_ready(make_with_stats().into_drained_body::<SendMode>()).unwrap();
+        assert_eq!(drained.quic_stats(), Some(&stats));
+
+        let (buffered, bytes) =
+            poll_ready(make_with_stats().into_buffered_with_limit::<SendMode>(64, "test")).unwrap();
+        assert_eq!(bytes.as_ref(), b"payload");
+        assert_eq!(buffered.quic_stats(), Some(&stats));
     }
 }

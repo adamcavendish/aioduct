@@ -56,10 +56,10 @@ upgrades and requires the 0.3 source tree. The 0.2 releases above do not
 provide `ClientSideLoadBalancingConfig`.
 
 ```rust,no_run
-use aioduct::{ClientSideLoadBalancingConfig, TokioClient};
+use aioduct::{ClientSideLoadBalancingConfig, Http3Mode, TokioClient};
 
 let client = TokioClient::builder()
-    .alt_svc_h3(true)
+    .http3(Http3Mode::AltSvc)
     .client_side_load_balancing(ClientSideLoadBalancingConfig::default())
     .build()?;
 ```
@@ -71,9 +71,13 @@ let client = TokioClient::builder()
   `h3=":443"` but skips `h3=":8443"` and `h3="alt.example.com:443"`.
 - An explicit HTTP/1.0, HTTP/1.1 or HTTP/2 request uses TCP, including
   when the client prefers HTTP/3. The `upgrade()` helper selects HTTP/1.1.
-- With `http3(true)` and automatic selection, or an explicit HTTP/3 request,
+- With `Http3Mode::Strict` and automatic selection, or an explicit HTTP/3 request,
   the client uses QUIC at the original HTTPS service even without an
-  advertisement. Failure to establish HTTP/3 returns an error.
+  advertisement. Failure to establish HTTP/3 returns an error. With
+  `Http3Mode::Prefer`, automatic direct HTTPS requests also try QUIC immediately
+  and fall back to TCP on connectivity-level QUIC failures or
+  `H3_VERSION_FALLBACK` (while TLS certificate/alert/ALPN/config errors and
+  explicit `Version::HTTP_3` requests still fail closed).
 - Discovery supplies the addresses for both TCP and QUIC. The request
   retains its original authority and TLS identity. Each request can reuse
   an eligible sender or start a new dial. The pool checks membership again
@@ -192,13 +196,14 @@ to clean up one failed connection.
 
 ## Usage
 
-There are two modes for HTTP/3:
+HTTP/3 selection is controlled through `Http3Mode` via `HttpEngineBuilder::http3(Http3Mode)` (default: `Http3Mode::Disabled`):
 
-### HTTP/3 by default
+### `Http3Mode::Strict` (Required HTTP/3)
 
-Use QUIC for direct HTTPS requests with automatic protocol selection.
-An explicit HTTP/1.x or HTTP/2 version takes precedence, and `upgrade()`
-selects HTTP/1.1. These requests use TCP with or without load balancing.
+Use QUIC for direct HTTPS requests with automatic protocol selection and **no**
+TCP fallback. An explicit HTTP/1.x or HTTP/2 version takes precedence, and
+`upgrade()` selects HTTP/1.1. These requests use TCP with or without load
+balancing.
 
 ```rust,no_run
 use aioduct::TokioClient;
@@ -209,14 +214,32 @@ let client = TokioClient::with_http3()?;
 Or via the builder:
 
 ```rust,no_run
-use aioduct::TokioClient;
+use aioduct::{Http3Mode, TokioClient};
 
 let client = TokioClient::builder()
-    .http3(true)
+    .http3(Http3Mode::Strict)
     .build()?;
 ```
 
-### Alt-Svc Auto-Upgrade Mode
+### `Http3Mode::Prefer` (Direct HTTP/3 with TCP Fallback)
+
+Attempt HTTP/3 directly on the first automatic direct HTTPS request without
+waiting for an `Alt-Svc` header, and fall back to TCP (HTTP/2 or HTTP/1.1) on
+connectivity-level QUIC failures (UDP blackhole, `ConnectTimeout`,
+`CONNECTION_REFUSED`, unreachable/reset) or `H3_VERSION_FALLBACK`. TLS
+certificate, identity, ALPN, and configuration errors still fail closed,
+explicit `.version(Version::HTTP_3)` requests never fall back, and `CONNECT`,
+`Upgrade`, and `OPTIONS *` stay on TCP.
+
+```rust,no_run
+use aioduct::{Http3Mode, TokioClient};
+
+let client = TokioClient::builder()
+    .http3(Http3Mode::Prefer)
+    .build()?;
+```
+
+### `Http3Mode::AltSvc` (Alt-Svc / HTTPS-RR Auto-Upgrade)
 
 Start with HTTP/1.1 or HTTP/2 over TCP, and automatically upgrade to HTTP/3 when the server advertises it via the `Alt-Svc` header — or connect over HTTP/3 on the **first request** when the configured resolver (such as `DnsResolver`) returns a compatible RFC 9460 `HTTPS` DNS record advertising `alpn=h3` (controlled by `.https_service_binding(true)`, enabled by default):
 
@@ -232,10 +255,10 @@ let client = TokioClient::with_alt_svc_h3()?;
 Or via the builder:
 
 ```rust,no_run
-use aioduct::TokioClient;
+use aioduct::{Http3Mode, TokioClient};
 
 let client = TokioClient::builder()
-    .alt_svc_h3(true)
+    .http3(Http3Mode::AltSvc)
     .build()?;
 ```
 
@@ -243,16 +266,17 @@ When both `Alt-Svc` and `HTTPS` DNS service bindings are active, aioduct queries
 `HTTPS` records for the cached `Alt-Svc` alt-authority per RFC 9460 §9.3, uses
 any `h3`-compatible `TargetName` and `port` (while still evicting the cached
 `Alt-Svc` entry on HTTP 421), and falls back to non-Alt-Svc origin behavior if
-the alt-authority's `HTTPS` records do not advertise `h3`. With `.http3(true)`,
-compatible `h3` `HTTPS` records redirect the QUIC target and port without ever
-downgrading to TCP.
+the alt-authority's `HTTPS` records do not advertise `h3`. With
+`Http3Mode::Strict`, compatible `h3` `HTTPS` records redirect the QUIC target
+and port without ever downgrading to TCP; with `Http3Mode::Prefer`, QUIC
+candidates are attempted first with TLS-over-TCP failover.
 
 > **Note:** HTTP/3 reuses the builder's configured TLS settings when `build()` runs — defaulting to WebPKI roots, or honoring TLS builder modifiers (`.add_root_certificates(...)`, `.identity(...)`, `.min_tls_version(...)`, etc.) or a custom `.tls(...)` connector. Combining `.tls(...)` with TLS builder modifiers fails `build()` with `AioductError::InvalidConfig`.
 
 ## Alt-Svc Protocol Upgrade
 
 Requests using automatic protocol selection follow this sequence with
-`.alt_svc_h3(true)` or `with_alt_svc_h3()`.
+`.http3(Http3Mode::AltSvc)` or `with_alt_svc_h3()`.
 
 1. The first request to a new origin goes over TCP (HTTP/1.1 or HTTP/2 via ALPN).
 2. The client caches an `Alt-Svc` advertisement such as `h3=":443"; ma=86400` on direct HTTPS responses unless the response status is 421. Responses received over a proxy never populate the `Alt-Svc` cache, and advertised targets that require a proxy (or fall outside `NO_PROXY`) are skipped rather than dialed directly over QUIC.
@@ -355,11 +379,11 @@ deadline. A persistently unreachable service can add a handshake timeout to
 each automatic request before TCP fallback.
 [RFC 9114 §§3.1–3.1.1](https://www.rfc-editor.org/rfc/rfc9114#section-3.1) · [RFC 7838 §2.4](https://www.rfc-editor.org/rfc/rfc7838#section-2.4)
 
-Per RFC 7838 §2.3 and RFC 9114 §3.2, enabling `.alt_svc_h3(true)` with
+Per RFC 7838 §2.3 and RFC 9114 §3.2, enabling `.http3(Http3Mode::AltSvc)` with
 `.tls_sni(false)` fails `build()` with `AioductError::InvalidConfig`. With
-`.http3(true)` and `.tls_sni(false)`, HTTP/3 requests to domain names fail
-closed with `AioductError::InvalidConfig` before dialing while IP-literal
-requests remain allowed.
+`.http3(Http3Mode::Strict)` or `.http3(Http3Mode::Prefer)` and `.tls_sni(false)`,
+HTTP/3 requests to domain names fail closed with `AioductError::InvalidConfig`
+before dialing while IP-literal requests remain allowed.
 
 An explicit request and an automatic request can share an existing QUIC
 connection when both select the same endpoint and pool key and a stream
@@ -497,17 +521,17 @@ with `AioductError::Unsupported`.
 ## 0-RTT (Early Data)
 
 Enable HTTP/3 0-RTT (early data) for repeat QUIC connections by calling
-`.h3_zero_rtt(true)` alongside `.http3(true)` or `.alt_svc_h3(true)`
+`.h3_zero_rtt(true)` alongside any non-disabled `Http3Mode`
 ([RFC 8470](https://www.rfc-editor.org/rfc/rfc8470),
 [RFC 9001 §4.6](https://www.rfc-editor.org/rfc/rfc9001#section-4.6),
 [RFC 9114 §7.2.4.2](https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2),
 [RFC 9204 §3.2.3](https://www.rfc-editor.org/rfc/rfc9204#section-3.2.3)):
 
 ```rust,no_run
-use aioduct::TokioClient;
+use aioduct::{Http3Mode, TokioClient};
 
 let _client = TokioClient::builder()
-    .http3(true)
+    .http3(Http3Mode::Strict)
     .h3_zero_rtt(true)
     .build()?;
 # Ok::<(), aioduct::AioductError>(())
@@ -539,8 +563,8 @@ Key safety and protocol guarantees:
   connect, and first-byte deadlines, and without consuming
   `RetryConfig::max_retries`). Non-0-RTT `425 Too Early` responses and forwarded
   `425` responses are returned directly without auto-retrying.
-- **Clean no-op without HTTP/3** — calling `.h3_zero_rtt(true)` without
-  `.http3(true)` or `.alt_svc_h3(true)` leaves HTTP/3 disabled and succeeds.
+- **Clean no-op without HTTP/3** — calling `.h3_zero_rtt(true)` while HTTP/3 is
+  `Http3Mode::Disabled` leaves HTTP/3 disabled and succeeds.
 
 ## Request Upload Lifecycle
 
@@ -738,36 +762,55 @@ The following capabilities remain intentionally deferred and fail closed:
 - **HTTP/3 Datagrams & MASQUE (`CONNECT-UDP` / Capsules)** — RFC 9297 HTTP
   Datagrams/Capsules and RFC 9298 `CONNECT-UDP` proxying are not yet implemented.
 
-## Transport Tuning and Custom UDP Sockets
+## Transport Tuning, Diagnostics, and Custom UDP Sockets
 
 Use `Http3Config` with `HttpEngineBuilder::http3_config(...)` to tune QUIC
-flow-control windows, idle timeout, keep-alive interval, initial RTT, MTU
-settings, and `max_field_section_size` (`SETTINGS_MAX_FIELD_SECTION_SIZE`,
-default 16 KiB) for high-BDP or intra-datacenter links. When unset, aioduct
-keeps `quinn-proto`'s default transport parameters with a 15-second keep-alive interval
-and a 16 KiB received field-section limit. QUIC encodes `max_idle_timeout` in
-whole milliseconds (RFC 9000 §18.2), so `Some(Duration::ZERO)` returns
-`AioductError::ZeroLimit`, and values below 1 millisecond or above
-`2^62 - 1` milliseconds return `AioductError::InvalidConfig` rather than
-silently truncating to an infinite idle timeout. Setting
-`datagram_receive_buffer_size(Some(0))` or `datagram_send_buffer_size(0)` also
-returns `AioductError::ZeroLimit`. Invalid bounds are validated
-lazily by `Http3Config::validate()` and `HttpEngineBuilder::build()`, returning
-`AioductError::InvalidConfig` or
-`AioductError::ZeroLimit`.
+flow-control windows, congestion control (`Http3CongestionControl::{Cubic, Bbr, NewReno}`
+and `initial_congestion_window(u64)`), idle timeout, keep-alive interval,
+initial RTT, MTU settings, and `max_field_section_size`
+(`SETTINGS_MAX_FIELD_SECTION_SIZE`, default 16 KiB) for high-BDP or
+intra-datacenter links. When unset, aioduct keeps `quinn-proto`'s default
+transport parameters with a 15-second keep-alive interval and a 16 KiB received
+field-section limit. QUIC encodes `max_idle_timeout` in whole milliseconds
+(RFC 9000 §18.2), so `Some(Duration::ZERO)` returns `AioductError::ZeroLimit`,
+and values below 1 millisecond or above `2^62 - 1` milliseconds return
+`AioductError::InvalidConfig` rather than silently truncating to an infinite
+idle timeout. Setting `initial_congestion_window(0)`,
+`datagram_receive_buffer_size(Some(0))`, or `datagram_send_buffer_size(0)` also
+returns `AioductError::ZeroLimit`. Invalid bounds are validated lazily by
+`Http3Config::validate()` and `HttpEngineBuilder::build()`, returning
+`AioductError::InvalidConfig` or `AioductError::ZeroLimit`.
+
+Use `HttpEngineBuilder::http3_local_port(u16)` to bind the shared HTTP/3 UDP
+endpoint to a fixed local port (`0`, the default, selects an OS ephemeral port).
+Combining a non-zero `http3_local_port` with a finite
+`pool_max_connections_per_key` fails `build()` with
+`AioductError::InvalidConfig` (`field: "http3_local_port"`) because finite-cap
+mode binds exclusive per-connection UDP sockets.
+
+Every HTTP/3 response (including HTTP/3 `CONNECT` and Extended `CONNECT`
+responses) snapshots the connection's QUIC path and UDP counters at response
+header receipt and exposes them via `Response::quic_stats()` and
+`BlockingResponse::quic_stats()` returning `Option<&QuicConnectionStats>`
+(always `None` for non-HTTP/3 responses). Both `QuicConnectionStats` and
+`QuicUdpStats` are owned, backend-independent types compiled on all native
+targets with optional `serde::{Serialize, Deserialize}` under the `json`
+feature.
 
 ```rust,no_run
 use std::time::Duration;
-use aioduct::{Http3Config, TokioClient};
+use aioduct::{Http3Config, Http3CongestionControl, Http3Mode, TokioClient};
 
 let h3 = Http3Config::new()
+    .congestion_control(Http3CongestionControl::Bbr)
+    .initial_congestion_window(65_536)
     .stream_receive_window(32 * 1024 * 1024)
     .receive_window(64 * 1024 * 1024)
     .send_window(64 * 1024 * 1024)
     .initial_rtt(Duration::from_millis(1));
 
 let _client = TokioClient::builder()
-    .http3(true)
+    .http3(Http3Mode::Prefer)
     .http3_config(h3)
     .build()?;
 # Ok::<(), aioduct::AioductError>(())
@@ -778,7 +821,8 @@ stack or an in-memory simulated network), implement `H3UdpSocketFactory` and
 pass it to `HttpEngineBuilder::h3_udp_socket_factory(...)`.
 
 - In shared-endpoint mode (`pool_max_connections_per_key` unset), aioduct calls
-  `bind_shared(local)` per address family and treats
+  `bind_shared(local: SocketAddr)` per address family (passing port `0` for
+  ephemeral or the fixed `http3_local_port`) and treats
   `ErrorKind::AddrNotAvailable` / `ErrorKind::Unsupported` as family
   unavailability.
 - In finite-cap mode (`pool_max_connections_per_key` set), aioduct calls
@@ -834,7 +878,7 @@ and cannot be repeated after cleanup.
 ## Limitations
 
 - **Experimental** — HTTP/3 transport and QUIC integration are still evolving across `tokio`, `smol`, and `compio`.
-- **No fallback** — when a request requires HTTP/3, a server without QUIC support causes the request to fail. Use Alt-Svc mode or the default (non-h3) client for servers where QUIC support is uncertain.
+- **Strict vs. fallback modes** — with `Http3Mode::Strict` or explicit `.version(Version::HTTP_3)`, a server without QUIC support causes the request to fail. Use `Http3Mode::Prefer` for direct HTTP/3 with automatic TCP fallback, `Http3Mode::AltSvc` for TCP-first Alt-Svc/HTTPS-RR upgrade, or `Http3Mode::Disabled` (default) for TCP only.
 - **QUIC runtime** — Native clients drive `quinn-proto` directly using the
   configured runtime clock, timers, and task spawner (`TokioRuntime` uses
   `tokio::net::UdpSocket`, `SmolRuntime` and custom `RuntimePoll` runtimes use

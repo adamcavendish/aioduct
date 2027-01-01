@@ -103,9 +103,7 @@ fn empty_core_for<B: 'static>() -> HttpEngineCore<B> {
         #[cfg(feature = "rustls")]
         tls: None,
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        h3_enabled: false,
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        prefer_h3: false,
+        h3_mode: crate::http3::Http3Mode::Disabled,
         #[cfg(all(feature = "http3", feature = "rustls"))]
         alt_svc_cache,
     }
@@ -298,7 +296,7 @@ fn dispatch_route_plan_enforces_http3_deadlines_and_adaptive_h2c_rules() {
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     {
-        core.h3_enabled = true;
+        core.h3_mode = crate::http3::Http3Mode::AltSvc;
         let plan = DispatchRoutePlan::resolve(
             &core,
             DispatchRouteInput {
@@ -315,9 +313,9 @@ fn dispatch_route_plan_enforces_http3_deadlines_and_adaptive_h2c_rules() {
                 first_byte_timeout: None,
             },
         )
-        .expect("HTTP/3 on direct HTTPS with h3_enabled must succeed");
+        .expect("HTTP/3 on direct HTTPS with Http3Mode::AltSvc must succeed");
         assert_eq!(plan.effective_protocol, ProtocolHint::Http3);
-        core.h3_enabled = false;
+        core.h3_mode = crate::http3::Http3Mode::Disabled;
     }
 
     // Expired recovery deadline fails immediately when a rejected alias is present.

@@ -47,10 +47,11 @@ impl ZeroRttEndpointConfig {
     }
 }
 
-/// Local address and (on Linux) interface binding options for HTTP/3 UDP sockets.
+/// Local address, port, and (on Linux) interface binding options for HTTP/3 UDP sockets.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct UdpBindOptions<'a> {
     pub(crate) local: Option<IpAddr>,
+    pub(crate) port: u16,
     #[cfg(target_os = "linux")]
     pub(crate) interface: Option<&'a str>,
     #[cfg(not(target_os = "linux"))]
@@ -61,11 +62,17 @@ impl<'a> UdpBindOptions<'a> {
     pub(crate) fn from_local(local: Option<IpAddr>) -> Self {
         Self {
             local,
+            port: 0,
             #[cfg(target_os = "linux")]
             interface: None,
             #[cfg(not(target_os = "linux"))]
             _marker: std::marker::PhantomData,
         }
+    }
+
+    pub(crate) fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
     }
 
     #[cfg(target_os = "linux")]
@@ -76,10 +83,9 @@ impl<'a> UdpBindOptions<'a> {
 }
 
 fn bind_udp(
-    ip: IpAddr,
+    addr: SocketAddr,
     #[cfg(target_os = "linux")] interface: Option<&str>,
 ) -> io::Result<UdpSocket> {
-    let addr = SocketAddr::new(ip, 0);
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     #[cfg(target_os = "linux")]
     if let Some(iface) = interface {
@@ -232,7 +238,7 @@ pub(super) fn connect_local_endpoint_with(
 
 enum SharedSlot {
     /// Bound OS UDP socket awaiting lazy attachment to the active runtime on
-    /// first dial so `TokioClient::builder().http3(true).build()`,
+    /// first dial so `TokioClient::builder().http3(Http3Mode::Strict).build()`,
     /// `TokioClient::with_http3()`, and `BlockingTokioClient` work outside any
     /// Tokio runtime context while still validating local addresses, Linux
     /// `SO_BINDTODEVICE`, and address-family availability eagerly in `.build()`.
@@ -295,7 +301,9 @@ impl SharedEndpoints {
     ) -> io::Result<Self> {
         let (ipv4, ipv6) = match socket_factory {
             Some(factory) => {
-                let (v4, v6) = shared_sockets(bind.local, |ip| factory.bind_shared(ip))?;
+                let (v4, v6) = shared_sockets(bind.local, |ip| {
+                    factory.bind_shared(SocketAddr::new(ip, bind.port))
+                })?;
                 (
                     v4.map_or(SharedSlot::Unavailable, SharedSlot::PendingFactory),
                     v6.map_or(SharedSlot::Unavailable, SharedSlot::PendingFactory),
@@ -304,7 +312,7 @@ impl SharedEndpoints {
             None => {
                 let (v4, v6) = shared_sockets(bind.local, |ip| {
                     bind_udp(
-                        ip,
+                        SocketAddr::new(ip, bind.port),
                         #[cfg(target_os = "linux")]
                         bind.interface,
                     )
@@ -539,7 +547,7 @@ impl super::ExclusiveConfig {
         } else {
             (
                 self.runtime.wrap_udp_socket(bind_udp(
-                    bind_ip,
+                    SocketAddr::new(bind_ip, 0),
                     #[cfg(target_os = "linux")]
                     self.interface.as_deref(),
                 )?),
@@ -605,7 +613,7 @@ impl ExclusiveEndpoint {
         remote: SocketAddr,
     ) -> io::Result<Self> {
         let socket = runtime.wrap_udp_socket(bind_udp(
-            local_bind_ip(local, remote),
+            SocketAddr::new(local_bind_ip(local, remote), 0),
             #[cfg(target_os = "linux")]
             None,
         )?)?;
@@ -697,7 +705,9 @@ impl LocalSharedEndpoints {
     ) -> io::Result<Self> {
         let (ipv4, ipv6) = match socket_factory {
             Some(factory) => {
-                let (v4, v6) = shared_sockets(bind.local, |ip| factory.bind_shared(ip))?;
+                let (v4, v6) = shared_sockets(bind.local, |ip| {
+                    factory.bind_shared(SocketAddr::new(ip, bind.port))
+                })?;
                 (
                     v4.map_or(
                         LocalSharedSlot::Unavailable,
@@ -712,7 +722,7 @@ impl LocalSharedEndpoints {
             None => {
                 let (v4, v6) = shared_sockets(bind.local, |ip| {
                     bind_udp(
-                        ip,
+                        SocketAddr::new(ip, bind.port),
                         #[cfg(target_os = "linux")]
                         bind.interface,
                     )
@@ -943,7 +953,7 @@ impl super::LocalExclusiveConfig {
         } else {
             (
                 bind_udp(
-                    bind_ip,
+                    SocketAddr::new(bind_ip, 0),
                     #[cfg(target_os = "linux")]
                     self.interface.as_deref(),
                 )
@@ -1016,7 +1026,7 @@ impl LocalExclusiveEndpoint {
     ) -> io::Result<Self> {
         runtime.ensure_spawn_context()?;
         let socket = runtime.wrap_udp_socket(bind_udp(
-            local_bind_ip(local, remote),
+            SocketAddr::new(local_bind_ip(local, remote), 0),
             #[cfg(target_os = "linux")]
             None,
         )?)?;
@@ -1092,7 +1102,7 @@ mod tests {
         }
 
         impl H3UdpSocketFactory for SlowBind {
-            fn bind_shared(&self, _: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
+            fn bind_shared(&self, _: SocketAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
                 unreachable!()
             }
 
@@ -1102,7 +1112,7 @@ mod tests {
                 _: SocketAddr,
             ) -> io::Result<Box<dyn H3UdpSocket>> {
                 let socket = bind_udp(
-                    ip,
+                    SocketAddr::new(ip, 0),
                     #[cfg(target_os = "linux")]
                     None,
                 )?;
@@ -1169,7 +1179,7 @@ mod tests {
             let bind = |ip: IpAddr| {
                 if ip.is_ipv4() == v4_available {
                     bind_udp(
-                        Ipv4Addr::LOCALHOST.into(),
+                        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
                         #[cfg(target_os = "linux")]
                         None,
                     )
@@ -1198,7 +1208,7 @@ mod tests {
         let exhausted = shared_sockets(None, |ip| {
             if ip.is_ipv4() {
                 bind_udp(
-                    ip,
+                    SocketAddr::new(ip, 0),
                     #[cfg(target_os = "linux")]
                     None,
                 )
@@ -1212,7 +1222,7 @@ mod tests {
     #[test]
     fn native_ipv6_socket_is_v6_only() {
         match bind_udp(
-            Ipv6Addr::UNSPECIFIED.into(),
+            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
             #[cfg(target_os = "linux")]
             None,
         ) {
@@ -1226,13 +1236,19 @@ mod tests {
     #[test]
     fn linux_bind_udp_enforces_interface_binding() {
         for invalid in ["", "\0lo", "lo\0"] {
-            let err = bind_udp(Ipv4Addr::LOCALHOST.into(), Some(invalid))
-                .expect_err("empty or NUL-containing interface name must fail closed");
+            let err = bind_udp(
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+                Some(invalid),
+            )
+            .expect_err("empty or NUL-containing interface name must fail closed");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
 
-        let missing = bind_udp(Ipv4Addr::LOCALHOST.into(), Some("aioduct-no-such-if0"))
-            .expect_err("binding UDP socket to a nonexistent interface must fail");
+        let missing = bind_udp(
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+            Some("aioduct-no-such-if0"),
+        )
+        .expect_err("binding UDP socket to a nonexistent interface must fail");
         assert!(
             matches!(
                 missing.raw_os_error(),

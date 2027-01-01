@@ -258,7 +258,7 @@ fn observe_h3_response_for_conn<B, RB>(
 fn should_measure_tcp_for_conn<B>(core: &HttpEngineCore<B>, conn: &PooledConnection<B>) -> bool {
     #[cfg(all(feature = "http3", feature = "rustls"))]
     {
-        core.h3_enabled && !conn.is_h3()
+        core.h3_mode.is_enabled() && !conn.is_h3()
     }
     #[cfg(not(all(feature = "http3", feature = "rustls")))]
     {

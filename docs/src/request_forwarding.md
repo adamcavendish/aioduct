@@ -154,10 +154,11 @@ let mut upstream_io = resp.upgrade().await?;
 When the request method is `CONNECT` and a `Protocol` extension is present on an
 HTTP/2 or HTTP/3 downstream request, `ForwardBuilder` (across both execution
 modes):
-- Selects HTTP/3 when the client prefers HTTP/3 (`http3(true)`) on an HTTPS
-  upstream (or when `on_request` changes `parts.version` to `Version::HTTP_3`
-  on an HTTP/3-enabled client), and otherwise selects HTTP/2 — supporting
-  same-version and cross-version `H2 ↔ H3` forwarding
+- Selects HTTP/3 when the client is configured with `http3(Http3Mode::Strict)`
+  on an HTTPS upstream (or when `on_request` changes `parts.version` to
+  `Version::HTTP_3` on an HTTP/3-enabled client — `Http3Mode::AltSvc`, `Prefer`,
+  or `Strict`), and otherwise selects HTTP/2 — supporting same-version and
+  cross-version `H2 ↔ H3` forwarding
 - Uses the full URI (not path-only) so the upstream encodes complete RFC 8441 /
   RFC 9220 pseudo-headers (`:method`, `:protocol`, `:scheme`, `:authority`, `:path`)
 - Validates and sanitizes response headers and trailers before tunnel handoff

@@ -267,9 +267,9 @@ fn validate_http3_support<B>(
         ))
     }
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    if !core.h3_enabled {
+    if !core.h3_mode.is_enabled() {
         Err(AioductError::Unsupported(
-            "HTTP/3 requires a client configured with http3(true) or alt_svc_h3(true)".to_owned(),
+            "HTTP/3 requires a client configured with a non-disabled Http3Mode".to_owned(),
         ))
     } else {
         Ok(())
@@ -1037,9 +1037,7 @@ pub(crate) mod fuzz_harness {
             #[cfg(feature = "rustls")]
             tls: None,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_enabled: false,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            prefer_h3: false,
+            h3_mode: crate::http3::Http3Mode::Disabled,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             alt_svc_cache,
         }
@@ -1065,8 +1063,8 @@ pub(crate) mod fuzz_harness {
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         let core = empty_core::<()>(with_proxy, no_reuse);
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        {
-            core.h3_enabled = h3_enabled;
+        if h3_enabled {
+            core.h3_mode = crate::http3::Http3Mode::AltSvc;
         }
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         let _ = h3_enabled;

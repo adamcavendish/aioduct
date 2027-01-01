@@ -86,8 +86,8 @@ struct SmolAsyncUdpSocket {
 }
 
 impl SmolAsyncUdpSocket {
-    fn bind(local: IpAddr) -> io::Result<Self> {
-        let std_sock = UdpSocket::bind(SocketAddr::new(local, 0))?;
+    fn bind(addr: SocketAddr) -> io::Result<Self> {
+        let std_sock = UdpSocket::bind(addr)?;
         let local_addr = std_sock.local_addr()?;
         let io = smol::Async::new(std_sock)?;
         Ok(Self { io, local_addr })
@@ -195,7 +195,7 @@ impl CountingLocalUdpFactory {
 }
 
 impl H3UdpSocketFactory for CountingLocalUdpFactory {
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
+    fn bind_shared(&self, local: SocketAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
         if local.is_ipv6() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -212,7 +212,9 @@ impl H3UdpSocketFactory for CountingLocalUdpFactory {
         _remote: SocketAddr,
     ) -> io::Result<Box<dyn H3UdpSocket>> {
         self.exclusive_binds.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(SmolAsyncUdpSocket::bind(local)?))
+        Ok(Box::new(SmolAsyncUdpSocket::bind(SocketAddr::new(
+            local, 0,
+        ))?))
     }
 }
 
@@ -237,7 +239,7 @@ fn compio_h3_pre_runtime_build_multiplexed_reuse_and_convenience_constructors() 
         .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
             cert.to_vec(),
         )]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()
@@ -341,7 +343,7 @@ fn compio_h3_non_send_streaming_upload_multipart_trailers_and_write_timeout() {
             .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
                 cert.to_vec(),
             )]))
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .http3_config(loopback_quic_config())
             .timeout(Duration::from_secs(5))
             .build()
@@ -496,7 +498,7 @@ fn compio_h3_alt_svc_upgrade_alt_used_and_421_fallback_to_origin() {
                 Certificate::from_der(h3_cert.to_vec()),
                 Certificate::from_der(tcp_cert.to_vec()),
             ]))
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .retry(RetryConfig::default().max_retries(1))
             .http3_config(loopback_quic_config())
             .timeout(Duration::from_secs(5))
@@ -575,7 +577,7 @@ fn compio_h3_forward_streams_non_send_body_and_trailers() {
             .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
                 cert.to_vec(),
             )]))
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .http3_config(loopback_quic_config())
             .timeout(Duration::from_secs(5))
             .build()
@@ -645,7 +647,7 @@ fn compio_h3_custom_udp_socket_factory_shared_and_exclusive() {
         .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
             cert.to_vec(),
         )]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .h3_udp_socket_factory(Arc::clone(&shared_factory))
         .timeout(Duration::from_secs(5))
@@ -658,7 +660,7 @@ fn compio_h3_custom_udp_socket_factory_shared_and_exclusive() {
         .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
             cert.to_vec(),
         )]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .pool_max_connections_per_key(1)
         .resolve("localhost", addr)
@@ -737,7 +739,7 @@ fn compio_blocking_client_http3_reuses_quic_connection_and_alt_svc_upgrades() {
         .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
             h3_cert.to_vec(),
         )]))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()
@@ -768,7 +770,7 @@ fn compio_blocking_client_http3_reuses_quic_connection_and_alt_svc_upgrades() {
             Certificate::from_der(h3_cert.to_vec()),
             Certificate::from_der(tcp_cert.to_vec()),
         ]))
-        .alt_svc_h3(true)
+        .http3(aioduct::Http3Mode::AltSvc)
         .http3_config(loopback_quic_config())
         .timeout(Duration::from_secs(5))
         .build()
@@ -963,7 +965,7 @@ fn compio_h3_connection_coalescing_reuses_san_handles_421_and_non_send_one_shot(
                 accept_cert.to_vec(),
             )]))
             .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![accept_addr]) })
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .http3_config(loopback_quic_config())
             .observer(observer)
             .timeout(Duration::from_secs(5))
@@ -1003,7 +1005,7 @@ fn compio_h3_connection_coalescing_reuses_san_handles_421_and_non_send_one_shot(
                 accept_cert.to_vec(),
             )]))
             .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![accept_addr]) })
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .connection_coalescing(false)
             .http3_config(loopback_quic_config())
             .timeout(Duration::from_secs(5))
@@ -1048,7 +1050,7 @@ fn compio_h3_connection_coalescing_reuses_san_handles_421_and_non_send_one_shot(
                 strict_cert.to_vec(),
             )]))
             .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![strict_addr]) })
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .http3_config(loopback_quic_config())
             .retry(retry_421.clone())
             .timeout(Duration::from_secs(5))
@@ -1096,7 +1098,7 @@ fn compio_h3_connection_coalescing_reuses_san_handles_421_and_non_send_one_shot(
                 strict_cert.to_vec(),
             )]))
             .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![strict_addr]) })
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .http3_config(loopback_quic_config())
             .retry(retry_421)
             .timeout(Duration::from_secs(5))
@@ -1167,7 +1169,7 @@ fn compio_h3_connection_coalescing_reuses_san_handles_421_and_non_send_one_shot(
                 accept_cert.to_vec(),
             )]))
             .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![accept_addr]) })
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .http3_config(loopback_quic_config())
             .timeout(Duration::from_secs(5))
             .build()
@@ -1306,7 +1308,7 @@ fn compio_h3_zero_rtt_accept_reject_425_and_blocking_parity() {
                 cert_der.to_vec(),
             )]))
             .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) })
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .http3_config(loopback_quic_config())
             .timeout(Duration::from_secs(5))
@@ -1419,7 +1421,7 @@ fn compio_h3_zero_rtt_accept_reject_425_and_blocking_parity() {
                 cert_der.to_vec(),
             )]))
             .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) })
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .http3_config(loopback_quic_config())
             .pool_idle_timeout(Duration::from_millis(50))

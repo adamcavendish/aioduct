@@ -382,7 +382,7 @@ where
         ]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .timeout(Duration::from_secs(5))
@@ -466,7 +466,7 @@ where
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(tcp_cert.to_vec())]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .connect_timeout(Duration::from_millis(150))
@@ -545,7 +545,7 @@ where
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(tcp_cert.to_vec())]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .connect_timeout(Duration::from_millis(120))
@@ -646,7 +646,7 @@ where
             RustlsConnector::with_extra_roots(&[Certificate::from_der(live_tcp_cert.to_vec())]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .connect_timeout(Duration::from_millis(120))
@@ -710,7 +710,7 @@ where
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(tcp_cert.to_vec())]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .connect_timeout(Duration::from_millis(120))
@@ -814,7 +814,7 @@ where
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(tcp_cert.to_vec())]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .connect_timeout(Duration::from_millis(120))
@@ -918,7 +918,7 @@ where
         ]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .timeout(Duration::from_secs(5))
@@ -1088,7 +1088,7 @@ where
         ]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .timeout(Duration::from_secs(5))
@@ -1252,7 +1252,7 @@ where
         ]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .timeout(Duration::from_secs(5))
@@ -1321,7 +1321,7 @@ where
         ]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .timeout(Duration::from_secs(5))
@@ -1418,7 +1418,7 @@ where
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(h3_cert.to_vec())]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .pool_max_connections_per_key(1)
@@ -1512,7 +1512,7 @@ where
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(h3_cert.to_vec())]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .connection_coalescing(true)
             .retry(RetryConfig::default().max_retries(1))
             .http3_config(loopback_quic_config())
@@ -1612,7 +1612,7 @@ where
         ]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .timeout(Duration::from_secs(5))
@@ -1706,7 +1706,7 @@ where
         ]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .connect_timeout(Duration::from_millis(120))
@@ -1804,7 +1804,7 @@ where
             RustlsConnector::with_extra_roots(&[Certificate::from_der(live_tcp_cert.to_vec())]);
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .connect_timeout(Duration::from_millis(120))
@@ -1953,7 +1953,7 @@ where
         let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .observer(H3AcqObserver(Arc::clone(&trace)))
-            .alt_svc_h3(true)
+            .http3(aioduct::Http3Mode::AltSvc)
             .http3_config(loopback_quic_config())
             .dns(dns_cfg(dns.addr()))
             .connect_timeout(Duration::from_millis(120))

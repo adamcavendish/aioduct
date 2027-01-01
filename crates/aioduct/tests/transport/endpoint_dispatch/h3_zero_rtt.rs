@@ -160,7 +160,7 @@ where
                 cert_der.to_vec(),
             )]))
             .resolve("localhost", addr)
-            .http3(true)
+            .http3(aioduct::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(10)))
             .timeout(Duration::from_secs(5))

@@ -53,6 +53,7 @@ pub(crate) struct H3BuildInputs<'a> {
     enabled: bool,
     tls: Option<&'a crate::tls::RustlsConnector>,
     local_address: Option<IpAddr>,
+    local_port: u16,
     #[cfg(target_os = "linux")]
     interface: Option<&'a str>,
     has_max_connections_per_key: bool,
@@ -102,7 +103,8 @@ impl<R: RuntimePoll> BuildEngineMode<R> for SendMode {
         let tls = inputs
             .tls
             .ok_or_else(|| AioductError::Tls(crate::tls::TlsError::ConnectorNotConfigured))?;
-        let bind = crate::h3_transport::UdpBindOptions::from_local(inputs.local_address);
+        let bind = crate::h3_transport::UdpBindOptions::from_local(inputs.local_address)
+            .with_port(inputs.local_port);
         #[cfg(target_os = "linux")]
         let bind = bind.with_interface(inputs.interface);
         Ok(Some(crate::h3_transport::Endpoints::new_with::<R>(
@@ -143,7 +145,8 @@ impl<R: RuntimeLocal> BuildEngineMode<R> for LocalMode {
         let tls = inputs
             .tls
             .ok_or_else(|| AioductError::Tls(crate::tls::TlsError::ConnectorNotConfigured))?;
-        let bind = crate::h3_transport::UdpBindOptions::from_local(inputs.local_address);
+        let bind = crate::h3_transport::UdpBindOptions::from_local(inputs.local_address)
+            .with_port(inputs.local_port);
         #[cfg(target_os = "linux")]
         let bind = bind.with_interface(inputs.interface);
         Ok(Some(crate::h3_transport::LocalEndpoints::new_with::<R>(
@@ -266,11 +269,9 @@ pub(super) struct HttpEngineBuilderInner<R, C, M: ExecutionMode = SendMode> {
     #[cfg(feature = "rustls")]
     danger_accept_invalid_hostnames: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    h3_enabled: bool,
+    h3_mode: crate::http3::Http3Mode,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    alt_svc_h3_enabled: bool,
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    prefer_h3: bool,
+    h3_local_port: u16,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     h3_zero_rtt: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -365,11 +366,9 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
             #[cfg(feature = "rustls")]
             danger_accept_invalid_hostnames: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_enabled: false,
+            h3_mode: crate::http3::Http3Mode::Disabled,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            alt_svc_h3_enabled: false,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            prefer_h3: false,
+            h3_local_port: 0,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             h3_zero_rtt: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -592,6 +591,11 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
         if let Some(h3_config) = &self.h3_config {
             h3_config.validate()?;
         }
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        crate::http3::validate_h3_local_port(
+            self.h3_local_port,
+            self.pool_max_connections_per_key.is_some(),
+        )?;
         #[cfg(unix)]
         {
             self.unix_socket = M::resolve_unix_socket(self.unix_socket.take());
@@ -664,7 +668,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
         let tls = self.build_tls()?;
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        if self.alt_svc_h3_enabled
+        if self.h3_mode == crate::http3::Http3Mode::AltSvc
             && !tls
                 .as_ref()
                 .is_some_and(|connector| connector.config().enable_sni)
@@ -683,9 +687,10 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let h3_endpoint = M::build_h3_endpoint(H3BuildInputs {
             clock: clock.clone(),
-            enabled: self.h3_enabled,
+            enabled: self.h3_mode.is_enabled(),
             tls: tls.as_ref(),
             local_address: self.local_address,
+            local_port: self.h3_local_port,
             #[cfg(target_os = "linux")]
             interface: self.interface.as_deref(),
             has_max_connections_per_key: self.pool_max_connections_per_key.is_some(),
@@ -770,9 +775,11 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
                 #[cfg(feature = "rustls")]
                 tls,
                 #[cfg(all(feature = "http3", feature = "rustls"))]
-                h3_enabled: h3_endpoint.is_some(),
-                #[cfg(all(feature = "http3", feature = "rustls"))]
-                prefer_h3: self.prefer_h3,
+                h3_mode: if h3_endpoint.is_some() {
+                    self.h3_mode
+                } else {
+                    crate::http3::Http3Mode::Disabled
+                },
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 alt_svc_cache,
             },

@@ -1,11 +1,11 @@
 // features: tokio,rustls,rustls-ring,http3
 // runtime: tokio
-use aioduct::TokioClient;
+use aioduct::{Http3Mode, TokioClient};
 
 #[tokio::main]
 async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder()
-        .alt_svc_h3(true)
+        .http3(Http3Mode::AltSvc)
         .build()?;
 
     // Automatically upgrades to HTTP/3 via Alt-Svc

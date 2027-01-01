@@ -1,6 +1,8 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::AioductError;
+pub use crate::quic::{QuicConnectionStats, QuicUdpStats};
 
 /// Maximum value representable by a QUIC variable-length integer (RFC 9000 Section 16).
 pub(crate) use crate::h3_proto::varint::MAX_VARINT as MAX_QUIC_VARINT;
@@ -19,6 +21,84 @@ pub(crate) const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15)
 /// Default local `SETTINGS_MAX_FIELD_SECTION_SIZE` advertised to HTTP/3 peers (16 KiB),
 /// matching HTTP/2's default header list size limit (RFC 9114 Section 4.2.2).
 pub(crate) use crate::h3_proto::settings::DEFAULT_MAX_FIELD_SECTION_SIZE;
+
+/// HTTP/3 protocol selection and TCP fallback policy for direct HTTPS requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Http3Mode {
+    /// Disable HTTP/3 entirely; do not bind QUIC UDP endpoints (default).
+    #[default]
+    Disabled,
+    /// Start on TCP (HTTP/2 or HTTP/1.1) and opportunistically upgrade to
+    /// HTTP/3 via `Alt-Svc` headers (RFC 7838) or `HTTPS` DNS service bindings
+    /// (RFC 9460), falling back to TCP on QUIC connectivity failures or
+    /// `H3_VERSION_FALLBACK`.
+    AltSvc,
+    /// Attempt HTTP/3 directly on the first automatic direct HTTPS request
+    /// (without waiting for an `Alt-Svc` header), falling back to TCP on QUIC
+    /// connectivity failures (such as UDP blocking or connect timeouts) or
+    /// `H3_VERSION_FALLBACK`.
+    ///
+    /// TLS certificate, identity, ALPN, and configuration errors still fail
+    /// closed, and requests pinned with `.version(Version::HTTP_3)` never fall
+    /// back to TCP. Requests incompatible with opportunistic HTTP/3
+    /// (`CONNECT`, `Upgrade`, `OPTIONS *`) stay on TCP.
+    Prefer,
+    /// Require HTTP/3 for automatic direct HTTPS requests with no TCP
+    /// fallback. Explicit HTTP/1.1 / HTTP/2 requests and `.upgrade()` still
+    /// use TCP.
+    Strict,
+}
+
+impl Http3Mode {
+    #[inline]
+    pub(crate) const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    #[inline]
+    pub(crate) const fn attempts_direct_h3(self) -> bool {
+        matches!(self, Self::Prefer | Self::Strict)
+    }
+
+    #[inline]
+    pub(crate) const fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+
+    #[inline]
+    pub(crate) const fn permits_opportunistic_tcp_fallback(self) -> bool {
+        matches!(self, Self::AltSvc | Self::Prefer)
+    }
+}
+
+/// Validate that a fixed local HTTP/3 UDP port (`port != 0`) is not combined
+/// with a finite `pool_max_connections_per_key` (exclusive per-connection UDP
+/// sockets require OS ephemeral ports).
+pub(crate) fn validate_h3_local_port(port: u16, finite_pool: bool) -> Result<(), AioductError> {
+    if port != 0 && finite_pool {
+        return Err(AioductError::InvalidConfig {
+            field: "http3_local_port",
+            message: "fixed HTTP/3 local UDP port cannot be combined with a finite pool_max_connections_per_key (exclusive per-connection UDP sockets require ephemeral ports)"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// QUIC congestion control algorithm for HTTP/3 connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Http3CongestionControl {
+    /// CUBIC congestion control (RFC 9438), the default.
+    #[default]
+    Cubic,
+    /// Bottleneck Bandwidth and Round-trip propagation time (BBR) congestion
+    /// control.
+    Bbr,
+    /// NewReno congestion control (RFC 9002 Section 7).
+    NewReno,
+}
 
 /// Configuration for HTTP/3 (QUIC) transport connections.
 ///
@@ -45,6 +125,8 @@ pub struct Http3Config {
     pub(crate) datagram_receive_buffer_size: Option<Option<usize>>,
     pub(crate) datagram_send_buffer_size: Option<usize>,
     pub(crate) max_field_section_size: Option<u64>,
+    pub(crate) congestion_control: Option<Http3CongestionControl>,
+    pub(crate) initial_congestion_window: Option<u64>,
 }
 
 impl Http3Config {
@@ -191,6 +273,25 @@ impl Http3Config {
         self
     }
 
+    /// Select the QUIC congestion control algorithm (default: [`Http3CongestionControl::Cubic`]).
+    #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
+    pub fn congestion_control(mut self, algorithm: Http3CongestionControl) -> Self {
+        self.congestion_control = Some(algorithm);
+        self
+    }
+
+    /// Set the initial QUIC congestion window in bytes (RFC 9002 Section 7.2).
+    ///
+    /// Applies to the selected [`congestion_control`](Self::congestion_control)
+    /// algorithm (defaulting to [`Http3CongestionControl::Cubic`] when
+    /// `congestion_control` is unset). Zero fails [`validate`](Self::validate)
+    /// and client `build()` with [`AioductError::ZeroLimit`].
+    #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
+    pub fn initial_congestion_window(mut self, bytes: u64) -> Self {
+        self.initial_congestion_window = Some(bytes);
+        self
+    }
+
     /// Return the configured `SETTINGS_MAX_FIELD_SECTION_SIZE` or aioduct's finite default.
     pub(crate) fn resolved_max_field_section_size(&self) -> u64 {
         self.max_field_section_size
@@ -305,6 +406,11 @@ impl Http3Config {
                 });
             }
         }
+        if self.initial_congestion_window == Some(0) {
+            return Err(AioductError::ZeroLimit {
+                field: "http3.initial_congestion_window",
+            });
+        }
         Ok(())
     }
 
@@ -375,6 +481,35 @@ impl Http3Config {
         }
         if let Some(size) = self.datagram_send_buffer_size {
             transport.datagram_send_buffer_size(size);
+        }
+        if self.congestion_control.is_some() || self.initial_congestion_window.is_some() {
+            let algorithm = self.congestion_control.unwrap_or_default();
+            let factory: Arc<
+                dyn quinn_proto::congestion::ControllerFactory + Send + Sync + 'static,
+            > = match algorithm {
+                Http3CongestionControl::Cubic => {
+                    let mut cfg = quinn_proto::congestion::CubicConfig::default();
+                    if let Some(window) = self.initial_congestion_window {
+                        cfg.initial_window(window);
+                    }
+                    Arc::new(cfg)
+                }
+                Http3CongestionControl::Bbr => {
+                    let mut cfg = quinn_proto::congestion::BbrConfig::default();
+                    if let Some(window) = self.initial_congestion_window {
+                        cfg.initial_window(window);
+                    }
+                    Arc::new(cfg)
+                }
+                Http3CongestionControl::NewReno => {
+                    let mut cfg = quinn_proto::congestion::NewRenoConfig::default();
+                    if let Some(window) = self.initial_congestion_window {
+                        cfg.initial_window(window);
+                    }
+                    Arc::new(cfg)
+                }
+            };
+            transport.congestion_controller_factory(factory);
         }
         Ok(())
     }
@@ -604,5 +739,69 @@ mod tests {
         let config = Http3Config::new().max_concurrent_uni_streams(3);
         let mut transport = quinn_proto::TransportConfig::default();
         config.apply(&mut transport).unwrap();
+    }
+
+    #[test]
+    fn congestion_control_variants_and_initial_window_validate_and_apply() {
+        assert_eq!(
+            Http3CongestionControl::default(),
+            Http3CongestionControl::Cubic
+        );
+        assert_eq!(Http3Mode::default(), Http3Mode::Disabled);
+        assert!(!Http3Mode::Disabled.is_enabled());
+        assert!(Http3Mode::AltSvc.is_enabled());
+        assert!(!Http3Mode::AltSvc.attempts_direct_h3());
+        assert!(Http3Mode::AltSvc.permits_opportunistic_tcp_fallback());
+        assert!(Http3Mode::Prefer.is_enabled());
+        assert!(Http3Mode::Prefer.attempts_direct_h3());
+        assert!(Http3Mode::Prefer.permits_opportunistic_tcp_fallback());
+        assert!(!Http3Mode::Prefer.is_strict());
+        assert!(Http3Mode::Strict.is_enabled());
+        assert!(Http3Mode::Strict.attempts_direct_h3());
+        assert!(Http3Mode::Strict.is_strict());
+        assert!(!Http3Mode::Strict.permits_opportunistic_tcp_fallback());
+
+        for algo in [
+            Http3CongestionControl::Cubic,
+            Http3CongestionControl::Bbr,
+            Http3CongestionControl::NewReno,
+        ] {
+            let mut transport = quinn_proto::TransportConfig::default();
+            Http3Config::new()
+                .congestion_control(algo)
+                .apply(&mut transport)
+                .unwrap();
+
+            let mut transport = quinn_proto::TransportConfig::default();
+            Http3Config::new()
+                .congestion_control(algo)
+                .initial_congestion_window(65_536)
+                .apply(&mut transport)
+                .unwrap();
+        }
+
+        // Setting initial_congestion_window alone applies to the default Cubic controller.
+        let mut transport = quinn_proto::TransportConfig::default();
+        Http3Config::new()
+            .initial_congestion_window(32_768)
+            .apply(&mut transport)
+            .unwrap();
+
+        assert!(matches!(
+            Http3Config::new().initial_congestion_window(0).validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http3.initial_congestion_window",
+            })
+        ));
+        let mut transport = quinn_proto::TransportConfig::default();
+        assert!(matches!(
+            Http3Config::new()
+                .congestion_control(Http3CongestionControl::Bbr)
+                .initial_congestion_window(0)
+                .apply(&mut transport),
+            Err(AioductError::ZeroLimit {
+                field: "http3.initial_congestion_window",
+            })
+        ));
     }
 }

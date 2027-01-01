@@ -22,7 +22,10 @@ use std::time::{Duration, Instant};
 use atomic_waker::AtomicWaker;
 use bytes::Bytes;
 use parking_lot::Mutex;
-#[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+#[cfg(any(
+    all(feature = "http3", feature = "rustls"),
+    all(test, any(feature = "tokio", feature = "compio"))
+))]
 use quinn_proto::ConnectionStats;
 use quinn_proto::{
     Connection, ConnectionError, ConnectionEvent, ConnectionHandle, Dir, EndpointEvent, Event,
@@ -1525,7 +1528,10 @@ impl QuicConnection {
     }
 
     /// Return current QUIC connection statistics.
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(any(
+        all(feature = "http3", feature = "rustls"),
+        all(test, any(feature = "tokio", feature = "compio"))
+    ))]
     pub(crate) fn stats(&self) -> ConnectionStats {
         self.shared().state.lock().conn.stats()
     }
@@ -1656,7 +1662,10 @@ impl LocalQuicConnection {
     }
 
     /// Return current QUIC connection statistics.
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(any(
+        all(feature = "http3", feature = "rustls"),
+        all(test, any(feature = "tokio", feature = "compio"))
+    ))]
     pub(crate) fn stats(&self) -> ConnectionStats {
         self.inner.stats()
     }

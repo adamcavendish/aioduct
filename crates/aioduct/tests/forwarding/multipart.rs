@@ -1317,7 +1317,7 @@ async fn forward_real_incoming_multipart_to_h3_upstream() {
         .await;
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -1342,7 +1342,7 @@ async fn forward_real_incoming_multipart_to_h3_upstream_succeeds_after_closed_po
         start_h3_closed_after_warm_multipart_upstream("multipart-ok:h3-closed").await;
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()

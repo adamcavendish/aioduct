@@ -373,6 +373,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Verify WASI-P2 with JSON and compression
         run: cargo check -p aioduct --target wasm32-wasip2 --features wasi-p2,json,gzip,brotli,deflate
+      - name: Verify WASI-P2 ignores native-only http3 and rustls features
+        run: |
+          cargo check -p aioduct --target wasm32-wasip2 --features wasi-p2,http3
+          cargo check -p aioduct --target wasm32-wasip2 --features wasi-p2,http3,rustls,rustls-ring
       - name: Build WASI-P2 test runner
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"

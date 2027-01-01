@@ -36,7 +36,7 @@ async fn h3_basic_get() {
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .build()
         .unwrap();
@@ -63,7 +63,7 @@ async fn h3_post_with_body() {
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .build()
         .unwrap();
@@ -89,7 +89,7 @@ async fn h3_response_body() {
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .build()
         .unwrap();
@@ -117,7 +117,7 @@ async fn h3_concurrent_requests() {
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .build()
         .unwrap();
@@ -150,7 +150,7 @@ async fn h3_connection_refused() {
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .timeout(Duration::from_millis(200))
         .build()
@@ -170,7 +170,7 @@ async fn h3_stop_sending_no_error() {
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_quic_config())
         .build()
         .unwrap();

@@ -105,7 +105,7 @@ impl Service {
             .tls(RustlsConnector::danger_accept_invalid_certs())
             // Keep Quinn's real drain timer short for stalled loopback handshakes.
             .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(10)))
-            .http3(true)
+            .http3(crate::Http3Mode::Strict)
             .pool_max_connections_per_key(cap)
             .pool_max_in_flight_requests_per_connection(streams)
             .pool_connection_wait_timeout(Duration::from_secs(5))

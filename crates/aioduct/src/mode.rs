@@ -1948,15 +1948,16 @@ mod tests {
             let b = {
                 let b = b
                     .h3_zero_rtt(false)
+                    .http3_local_port(0)
                     .http3_config(crate::Http3Config::default());
-                let _ = b.http3(true);
+                let _ = b.http3(crate::Http3Mode::Strict);
                 let _ =
                     |b: crate::HttpEngineBuilder<(), (), crate::NoopObserver, SendMode>,
                      factory: std::sync::Arc<dyn crate::H3UdpSocketFactory>| {
                         b.h3_udp_socket_factory(factory)
                     };
                 crate::HttpEngineBuilder::<(), (), crate::NoopObserver, SendMode>::new(())
-                    .alt_svc_h3(true)
+                    .http3(crate::Http3Mode::AltSvc)
             };
             #[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
             let _ = || {

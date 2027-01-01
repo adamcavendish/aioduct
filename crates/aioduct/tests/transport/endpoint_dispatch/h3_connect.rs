@@ -179,7 +179,7 @@ where
             cert_der.to_vec(),
         )]))
         .resolve("localhost", addr)
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(loopback_client_h3_config())
         .timeout(Duration::from_secs(10));
     if let Some(cap) = max_conns {

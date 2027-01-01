@@ -125,7 +125,7 @@ async fn h3_handshake_uses_the_connection_deadline() {
     let addr = blackhole.local_addr().unwrap();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .connect_timeout(Duration::from_millis(100))
         .timeout(Duration::from_secs(1))
         .build()
@@ -148,7 +148,7 @@ async fn h3_force_addr_uses_the_connection_deadline_path() {
     let (addr, _cert, _counter) = aioduct_test_server::h3::h3_server().await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(3))
         .build()

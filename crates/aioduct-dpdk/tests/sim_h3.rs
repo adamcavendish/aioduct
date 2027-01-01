@@ -101,9 +101,21 @@ struct SimUdpFactory {
 }
 
 impl H3UdpSocketFactory for SimUdpFactory {
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
-        self.bind_exclusive(local, (Ipv4Addr::UNSPECIFIED, 0).into())
-            .map(Arc::from)
+    fn bind_shared(&self, local: SocketAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
+        if local.is_ipv6() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SimUdpFactory is IPv4-only",
+            ));
+        }
+        let port = (local.port() != 0).then_some(local.port());
+        let sock = self
+            .stack
+            .lock()
+            .bind_udp(port)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.waker.wake();
+        Ok(Arc::new(sock))
     }
 
     fn bind_exclusive(
@@ -244,7 +256,7 @@ async fn run_sim_h3_roundtrip(profile: LinkProfile, vlan_id: Option<u16>, payloa
 
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::new(Arc::new(client_tls)))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .http3_config(h3_cfg)
         .h3_udp_socket_factory(factory)
         .timeout(Duration::from_secs(15))
@@ -325,7 +337,7 @@ async fn sim_network_exclusive_endpoint_releases_udp_port_on_disposal() {
 
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::new(Arc::new(client_tls)))
-        .http3(true)
+        .http3(aioduct::Http3Mode::Strict)
         .no_connection_reuse()
         .pool_max_connections_per_key(1)
         .h3_udp_socket_factory(factory)

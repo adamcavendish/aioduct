@@ -28,6 +28,7 @@ pub(crate) mod driver_state;
 #[cfg(all(not(target_arch = "wasm32"), feature = "__fuzz"))]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness;
+mod stats;
 pub(crate) mod udp_api;
 
 #[cfg(all(
@@ -104,6 +105,7 @@ pub(crate) use runtime::{LocalBoxUnitFuture, LocalQuicRuntime, QuicRuntime};
 pub(crate) use runtime::{
     RuntimeLocalQuic, RuntimePollQuic, spawn_blocking_bind, spawn_blocking_bind_local,
 };
+pub use stats::{QuicConnectionStats, QuicUdpStats};
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")

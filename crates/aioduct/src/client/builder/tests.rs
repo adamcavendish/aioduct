@@ -209,7 +209,7 @@ where
     any(feature = "tokio", feature = "smol")
 ))]
 struct FailingH3SocketFactory {
-    observed_locals: std::sync::Mutex<Vec<IpAddr>>,
+    observed_locals: std::sync::Mutex<Vec<SocketAddr>>,
 }
 
 #[cfg(all(
@@ -231,7 +231,7 @@ impl FailingH3SocketFactory {
     any(feature = "tokio", feature = "smol")
 ))]
 impl crate::H3UdpSocketFactory for FailingH3SocketFactory {
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn crate::H3UdpSocket>> {
+    fn bind_shared(&self, local: SocketAddr) -> io::Result<Arc<dyn crate::H3UdpSocket>> {
         self.observed_locals
             .lock()
             .expect("factory mutex")
@@ -515,7 +515,7 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
         .expect_err("deferred builder_error must still fail build");
         assert!(matches!(err, AioductError::InvalidHeader(_)));
 
-        // h3_zero_rtt(true) without http3(true) / alt_svc_h3(true) is a clean no-op.
+        // h3_zero_rtt(true) with Http3Mode::Disabled is a clean no-op.
         let noop_send =
             HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
                 NoopSendConnector,
@@ -525,16 +525,16 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
             .expect("h3_zero_rtt(true) without http3 should be a no-op");
         assert!(noop_send.inner.h3_endpoint.is_none());
 
-        // Enabling h3_zero_rtt alongside http3(true) configures 0-RTT on the H3 endpoint,
+        // Enabling h3_zero_rtt alongside Http3Mode::Strict configures 0-RTT on the H3 endpoint,
         // and disabling it clears 0-RTT.
         let enabled_send =
             HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
                 NoopSendConnector,
             )
-            .http3(true)
+            .http3(crate::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .build()
-            .expect("http3(true) + h3_zero_rtt(true) should succeed");
+            .expect("http3(Strict) + h3_zero_rtt(true) should succeed");
         assert!(
             enabled_send
                 .inner
@@ -546,7 +546,7 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
             HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
                 NoopSendConnector,
             )
-            .http3(true)
+            .http3(crate::Http3Mode::Strict)
             .h3_zero_rtt(true)
             .h3_zero_rtt(false)
             .build()
@@ -567,6 +567,7 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
                 enabled: true,
                 tls: None,
                 local_address: None,
+                local_port: 0,
                 #[cfg(target_os = "linux")]
                 interface: None,
                 has_max_connections_per_key: false,
@@ -589,6 +590,7 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
                 enabled: true,
                 tls: None,
                 local_address: None,
+                local_port: 0,
                 #[cfg(target_os = "linux")]
                 interface: None,
                 has_max_connections_per_key: false,
@@ -607,8 +609,64 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
             "expected TlsError::ConnectorNotConfigured for LocalMode"
         );
 
+        // Fixed non-zero http3_local_port is incompatible with finite per-key caps
+        // (exclusive per-connection UDP sockets), while port 0 remains allowed.
+        for mode_err in [
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .pool_max_connections_per_key(2)
+            .http3(crate::Http3Mode::Strict)
+            .http3_local_port(45_000)
+            .build()
+            .expect_err("SendMode finite cap + fixed http3_local_port must fail"),
+            HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+                LocalNoopConnector::default(),
+            )
+            .pool_max_connections_per_key(2)
+            .http3(crate::Http3Mode::Strict)
+            .http3_local_port(45_000)
+            .build()
+            .expect_err("LocalMode finite cap + fixed http3_local_port must fail"),
+        ] {
+            assert!(
+                matches!(
+                    mode_err,
+                    AioductError::InvalidConfig {
+                        field: "http3_local_port",
+                        ..
+                    }
+                ),
+                "expected InvalidConfig for http3_local_port, got {mode_err:?}"
+            );
+        }
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .pool_max_connections_per_key(2)
+        .http3(crate::Http3Mode::Strict)
+        .http3_local_port(0)
+        .build()
+        .expect("http3_local_port(0) with finite cap must succeed");
+
+        // Zero initial_congestion_window fails build() eagerly via Http3Config::validate.
+        let zero_iw_err =
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .http3(crate::Http3Mode::Strict)
+            .http3_config(crate::Http3Config::new().initial_congestion_window(0))
+            .build()
+            .expect_err("initial_congestion_window(0) must fail build()");
+        assert!(matches!(
+            zero_iw_err,
+            AioductError::ZeroLimit {
+                field: "http3.initial_congestion_window"
+            }
+        ));
+
         // LocalMode parity: h3_zero_rtt(true) without http3 is a no-op, and with
-        // http3(true) enables 0-RTT on the local H3 endpoint.
+        // Http3Mode::Strict enables 0-RTT on the local H3 endpoint.
         let local_noop = HttpEngineBuilder::<
             FakeLocalRuntime,
             LocalNoopConnector,
@@ -626,10 +684,10 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
             NoopObserver,
             LocalMode,
         >::new(LocalNoopConnector::default())
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .h3_zero_rtt(true)
         .build()
-        .expect("LocalMode http3(true) + h3_zero_rtt(true) should succeed");
+        .expect("LocalMode http3(Strict) + h3_zero_rtt(true) should succeed");
         assert!(
             local_enabled
                 .inner
@@ -689,107 +747,84 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 NoopSendConnector,
             )
             .tls(tls.clone())
-            .http3(true)
+            .http3(crate::Http3Mode::Strict)
             .http3_config(crate::http3::Http3Config::new().stream_receive_window(64 * 1024))
             .build()
             .expect("shared http3 build outside runtime");
             assert!(h3_shared.inner.h3_endpoint.is_some());
-            assert!(h3_shared.inner.core.h3_enabled);
-            assert!(h3_shared.inner.core.prefer_h3);
+            assert_eq!(h3_shared.inner.core.h3_mode, crate::Http3Mode::Strict);
 
-            // http3(true) with custom Http3Config + finite pool (no OS UDP bind).
+            // Http3Mode::Strict with custom Http3Config + finite pool (no OS UDP bind).
             let h3_preferred =
                 HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
                     NoopSendConnector,
                 )
                 .tls(tls.clone())
                 .pool_max_connections_per_key(1)
-                .http3(true)
+                .http3(crate::Http3Mode::Strict)
                 .http3_config(crate::http3::Http3Config::new().stream_receive_window(64 * 1024))
                 .build()
                 .expect("http3 build with finite pool");
             assert!(h3_preferred.inner.h3_endpoint.is_some());
-            assert!(h3_preferred.inner.core.prefer_h3);
+            assert_eq!(h3_preferred.inner.core.h3_mode, crate::Http3Mode::Strict);
 
-            // http3(true) and alt_svc_h3(true) work without explicit .tls(...),
+            // Http3Mode::Strict, Prefer, and AltSvc work without explicit .tls(...),
             // defaulting to WebPKI roots or TLS builder modifiers at build().
             let h3_default_tls =
                 HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
                     NoopSendConnector,
                 )
                 .pool_max_connections_per_key(1)
-                .http3(true)
+                .http3(crate::Http3Mode::Strict)
                 .min_tls_version(crate::tls::TlsVersion::Tls1_3)
                 .build()
-                .expect("http3(true) with default WebPKI TLS + min_tls_version");
+                .expect("http3(Strict) with default WebPKI TLS + min_tls_version");
             assert!(h3_default_tls.inner.h3_endpoint.is_some());
-            assert!(h3_default_tls.inner.core.prefer_h3);
+            assert_eq!(h3_default_tls.inner.core.h3_mode, crate::Http3Mode::Strict);
 
             let alt_svc_default_tls =
                 HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
                     NoopSendConnector,
                 )
                 .pool_max_connections_per_key(1)
-                .alt_svc_h3(true)
+                .http3(crate::Http3Mode::AltSvc)
                 .build()
-                .expect("alt_svc_h3(true) with default WebPKI TLS");
+                .expect("http3(AltSvc) with default WebPKI TLS");
             assert!(alt_svc_default_tls.inner.h3_endpoint.is_some());
-            assert!(!alt_svc_default_tls.inner.core.prefer_h3);
+            assert_eq!(
+                alt_svc_default_tls.inner.core.h3_mode,
+                crate::Http3Mode::AltSvc
+            );
 
-            // alt_svc_h3(false) while prefer_h3 is true retains h3_enabled and prefer_h3.
-            let h3_retain = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
-                NoopSendConnector,
-            )
-            .tls(tls.clone())
-            .pool_max_connections_per_key(1)
-            .http3(true)
-            .alt_svc_h3(false)
-            .build()
-            .expect("http3 retained build");
-            assert!(h3_retain.inner.h3_endpoint.is_some());
-            assert!(h3_retain.inner.core.prefer_h3);
-
-            // alt_svc_h3(true) enables endpoint without setting prefer_h3.
-            let h3_alt_svc =
+            let prefer_default_tls =
                 HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
                     NoopSendConnector,
                 )
-                .tls(tls.clone())
                 .pool_max_connections_per_key(1)
-                .alt_svc_h3(true)
+                .http3(crate::Http3Mode::Prefer)
                 .build()
-                .expect("alt_svc_h3 build with finite pool");
-            assert!(h3_alt_svc.inner.h3_endpoint.is_some());
-            assert!(!h3_alt_svc.inner.core.prefer_h3);
+                .expect("http3(Prefer) with default WebPKI TLS");
+            assert!(prefer_default_tls.inner.h3_endpoint.is_some());
+            assert_eq!(
+                prefer_default_tls.inner.core.h3_mode,
+                crate::Http3Mode::Prefer
+            );
 
-            // alt_svc_h3(false) when prefer_h3 is false disables h3_enabled.
-            let h3_alt_cleared =
-                HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
-                    NoopSendConnector,
-                )
-                .tls(tls.clone())
-                .alt_svc_h3(true)
-                .alt_svc_h3(false)
-                .build()
-                .expect("alt_svc_h3 cleared build");
-            assert!(h3_alt_cleared.inner.h3_endpoint.is_none());
-            assert!(!h3_alt_cleared.inner.core.prefer_h3);
-
-            // http3(false) clears both h3_enabled and prefer_h3.
+            // Http3Mode::Disabled clears any prior HTTP/3 mode and omits the endpoint.
             let h3_off = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
                 NoopSendConnector,
             )
             .tls(tls.clone())
-            .http3(true)
-            .http3(false)
+            .http3(crate::Http3Mode::Strict)
+            .http3(crate::Http3Mode::Disabled)
             .build()
-            .expect("http3(false) build");
+            .expect("http3(Disabled) build");
             assert!(h3_off.inner.h3_endpoint.is_none());
-            assert!(!h3_off.inner.core.prefer_h3);
+            assert_eq!(h3_off.inner.core.h3_mode, crate::Http3Mode::Disabled);
 
-            // Shared endpoint path exercises h3_udp_socket_factory and propagates
-            // Endpoints::new_with / M::build_h3_endpoint errors out of build_inner
-            // even outside any active async runtime.
+            // Shared endpoint path exercises h3_udp_socket_factory + http3_local_port
+            // and propagates Endpoints::new_with / M::build_h3_endpoint errors out of
+            // build_inner even outside any active async runtime.
             let factory = Arc::new(FailingH3SocketFactory::new());
             let factory_ref = Arc::clone(&factory);
             let err = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
@@ -797,8 +832,9 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             )
             .tls(tls)
             .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .http3_local_port(45_123)
             .h3_udp_socket_factory(factory_ref)
-            .http3(true)
+            .http3(crate::Http3Mode::Strict)
             .build()
             .expect_err("failing H3 UDP socket factory must propagate error");
             assert!(
@@ -807,7 +843,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             );
             assert_eq!(
                 *factory.observed_locals.lock().expect("factory mutex"),
-                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+                vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 45_123)]
             );
         }
 
@@ -821,11 +857,11 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             let tokio_h3 = crate::TokioClient::with_http3()
                 .expect("TokioClient::with_http3 must succeed outside Tokio runtime");
             assert!(tokio_h3.inner.h3_endpoint.is_some());
-            assert!(tokio_h3.inner.core.prefer_h3);
+            assert_eq!(tokio_h3.inner.core.h3_mode, crate::Http3Mode::Strict);
             let tokio_alt = crate::TokioClient::with_alt_svc_h3()
                 .expect("TokioClient::with_alt_svc_h3 must succeed outside Tokio runtime");
             assert!(tokio_alt.inner.h3_endpoint.is_some());
-            assert!(!tokio_alt.inner.core.prefer_h3);
+            assert_eq!(tokio_alt.inner.core.h3_mode, crate::Http3Mode::AltSvc);
         }
 
         #[cfg(feature = "smol")]
@@ -839,44 +875,50 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             // (eager std UDP bind + lazy compio attach on first dial).
             let compio_shared = crate::CompioClient::builder()
                 .tls(tls.clone())
-                .http3(true)
+                .http3(crate::Http3Mode::Strict)
                 .http3_config(crate::http3::Http3Config::new().stream_receive_window(64 * 1024))
                 .build()
                 .expect("shared CompioClient http3 build outside compio runtime");
             assert!(compio_shared.inner.h3_endpoint.is_some());
-            assert!(compio_shared.inner.core.h3_enabled);
-            assert!(compio_shared.inner.core.prefer_h3);
+            assert_eq!(compio_shared.inner.core.h3_mode, crate::Http3Mode::Strict);
             assert!(compio_shared.inner.core.connection_coalescing);
 
-            // Exclusive CompioClient alt_svc_h3 build and convenience constructors.
+            // Exclusive CompioClient AltSvc build and convenience constructors.
             let compio_alt = crate::CompioClient::builder()
                 .pool_max_connections_per_key(1)
-                .alt_svc_h3(true)
+                .http3(crate::Http3Mode::AltSvc)
                 .build()
-                .expect("CompioClient alt_svc_h3 build");
+                .expect("CompioClient AltSvc build");
             assert!(compio_alt.inner.h3_endpoint.is_some());
-            assert!(compio_alt.inner.core.h3_enabled);
-            assert!(!compio_alt.inner.core.prefer_h3);
+            assert_eq!(compio_alt.inner.core.h3_mode, crate::Http3Mode::AltSvc);
 
             let compio_convenience =
                 crate::CompioClient::with_http3().expect("CompioClient::with_http3");
             assert!(compio_convenience.inner.h3_endpoint.is_some());
-            assert!(compio_convenience.inner.core.prefer_h3);
+            assert_eq!(
+                compio_convenience.inner.core.h3_mode,
+                crate::Http3Mode::Strict
+            );
 
             let compio_alt_convenience =
                 crate::CompioClient::with_alt_svc_h3().expect("CompioClient::with_alt_svc_h3");
             assert!(compio_alt_convenience.inner.h3_endpoint.is_some());
-            assert!(!compio_alt_convenience.inner.core.prefer_h3);
+            assert_eq!(
+                compio_alt_convenience.inner.core.h3_mode,
+                crate::Http3Mode::AltSvc
+            );
 
-            // Custom H3UdpSocketFactory propagates bind errors out of CompioClient::builder().build().
+            // Custom H3UdpSocketFactory propagates bind errors and receives http3_local_port
+            // out of CompioClient::builder().build().
             let factory = Arc::new(FailingH3SocketFactory::new());
             let factory_ref: Arc<dyn crate::H3UdpSocketFactory> =
                 Arc::clone(&factory) as Arc<dyn crate::H3UdpSocketFactory>;
             let err = crate::CompioClient::builder()
                 .tls(tls)
                 .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .http3_local_port(45_124)
                 .h3_udp_socket_factory(factory_ref)
-                .http3(true)
+                .http3(crate::Http3Mode::Strict)
                 .build()
                 .expect_err("failing H3 UDP socket factory must propagate error on LocalMode");
             assert!(
@@ -885,7 +927,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             );
             assert_eq!(
                 *factory.observed_locals.lock().expect("factory mutex"),
-                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+                vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 45_124)]
             );
         }
     }
@@ -910,7 +952,9 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
         builder
     };
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    let local_builder = local_builder.pool_max_connections_per_key(1).http3(true);
+    let local_builder = local_builder
+        .pool_max_connections_per_key(1)
+        .http3(crate::Http3Mode::Strict);
     let local_engine = local_builder
         .build()
         .expect("LocalMode must normalize unix_socket before resolver validation");
@@ -922,8 +966,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
     #[cfg(all(feature = "http3", feature = "rustls"))]
     {
         assert!(local_engine.inner.h3_endpoint.is_some());
-        assert!(local_engine.inner.core.h3_enabled);
-        assert!(local_engine.inner.core.prefer_h3);
+        assert_eq!(local_engine.inner.core.h3_mode, crate::Http3Mode::Strict);
     }
 
     let local_no_coalescing =
@@ -2439,7 +2482,7 @@ fn linux_h3_interface_propagates_and_rejects_invalid_or_factory_configs() {
             )
             .interface(invalid)
             .pool_max_connections_per_key(1)
-            .http3(true)
+            .http3(crate::Http3Mode::Strict)
             .build()
             .expect_err("empty or NUL-containing interface name must fail build()");
             assert!(
@@ -2460,7 +2503,7 @@ fn linux_h3_interface_propagates_and_rejects_invalid_or_factory_configs() {
         .interface("lo")
         .h3_udp_socket_factory(FailingH3SocketFactory::new())
         .pool_max_connections_per_key(1)
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .build()
         .expect_err("interface + h3_udp_socket_factory must fail closed");
         assert!(
@@ -2473,7 +2516,7 @@ fn linux_h3_interface_propagates_and_rejects_invalid_or_factory_configs() {
         )
         .interface("lo")
         .pool_max_connections_per_key(1)
-        .http3(true)
+        .http3(crate::Http3Mode::Strict)
         .build()
         .expect("exclusive H3 endpoint with interface must build");
         match exclusive.inner.h3_endpoint.as_ref() {
@@ -2957,10 +3000,16 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
         impl H3UdpSocketFactory for StubUdpFactory {
             fn bind_shared(
                 &self,
-                local: std::net::IpAddr,
+                local: std::net::SocketAddr,
             ) -> std::io::Result<Arc<dyn H3UdpSocket>> {
+                let port = if local.port() == 0 {
+                    44444
+                } else {
+                    local.port()
+                };
                 Ok(Arc::new(PendingStubSocket(std::net::SocketAddr::new(
-                    local, 44444,
+                    local.ip(),
+                    port,
                 ))))
             }
             fn bind_exclusive(
@@ -2988,7 +3037,7 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
                 enter(Box::new(move |rt| {
                     let reads_before = rt.mono_reads();
                     let engine = HttpEngineBuilder::<R, C, NoopObserver, M>::new(make_connector())
-                        .http3(true)
+                        .http3(crate::Http3Mode::Strict)
                         .h3_udp_socket_factory(Arc::new(StubUdpFactory))
                         .pool_max_connections_per_key(max_per_key)
                         .build()

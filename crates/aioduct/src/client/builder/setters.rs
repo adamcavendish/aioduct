@@ -1302,7 +1302,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// (default: `true`).
     ///
     /// Disabling SNI is incompatible with `Alt-Svc` HTTP/3 upgrades (RFC 7838
-    /// §2.3): combining `.tls_sni(false)` with `.alt_svc_h3(true)` fails
+    /// §2.3): combining `.tls_sni(false)` with `.http3(Http3Mode::AltSvc)` fails
     /// [`build`](Self::build) with
     /// [`crate::error::AioductError::InvalidConfig`] (`field: "tls_sni"`).
     /// Direct HTTP/3 requests to domain names also fail closed with
@@ -1378,50 +1378,52 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    /// Enable or disable HTTP/3 as the default for direct HTTPS requests.
+    /// Configure the HTTP/3 protocol selection and TCP fallback policy for
+    /// direct HTTPS requests (default: [`Http3Mode::Disabled`](crate::http3::Http3Mode::Disabled)).
     ///
-    /// Explicit HTTP/1.x and HTTP/2 requests still use TCP. The `upgrade()`
-    /// helper selects HTTP/1.1. HTTP/3 uses the builder's configured TLS
-    /// settings (defaulting to WebPKI roots, or custom TLS modifiers /
-    /// `.tls(...)`) when [`build`](Self::build) runs.
+    /// - [`Http3Mode::Disabled`](crate::http3::Http3Mode::Disabled): do not bind
+    ///   QUIC UDP endpoints; use TCP only.
+    /// - [`Http3Mode::AltSvc`](crate::http3::Http3Mode::AltSvc): start on TCP and
+    ///   opportunistically upgrade via `Alt-Svc` (RFC 7838) or `HTTPS` DNS
+    ///   service bindings (RFC 9460), falling back to TCP on connectivity
+    ///   failures or `H3_VERSION_FALLBACK`. Requires TLS SNI at [`build`](Self::build)
+    ///   per RFC 7838 §2.3.
+    /// - [`Http3Mode::Prefer`](crate::http3::Http3Mode::Prefer): attempt HTTP/3
+    ///   directly on the first automatic direct HTTPS request and fall back to
+    ///   TCP on connectivity-level QUIC failures or `H3_VERSION_FALLBACK`.
+    ///   TLS certificate, identity, ALPN, and configuration errors still fail
+    ///   closed, explicit `.version(Version::HTTP_3)` requests never fall back,
+    ///   and `CONNECT`, `Upgrade`, and `OPTIONS *` stay on TCP.
+    /// - [`Http3Mode::Strict`](crate::http3::Http3Mode::Strict): require HTTP/3
+    ///   for automatic direct HTTPS requests with no TCP fallback. Explicit
+    ///   HTTP/1.x and HTTP/2 requests and `.upgrade()` still use TCP.
     ///
-    /// Per RFC 9114 §3.2, HTTP/3 requests targeting a domain name require TLS
-    /// Server Name Indication (SNI); when SNI is disabled via
-    /// [`tls_sni`](Self::tls_sni) or a custom [`RustlsConnector`](crate::tls::RustlsConnector),
-    /// domain-name HTTP/3 requests fail closed before dialing with
+    /// HTTP/3 uses the builder's configured TLS settings (defaulting to WebPKI
+    /// roots, or custom TLS modifiers / `.tls(...)`) when [`build`](Self::build)
+    /// runs. Per RFC 9114 §3.2, direct HTTP/3 requests targeting a domain name
+    /// require TLS SNI; when SNI is disabled via [`tls_sni`](Self::tls_sni) or
+    /// a custom [`RustlsConnector`](crate::tls::RustlsConnector), domain-name
+    /// HTTP/3 requests fail closed before dialing with
     /// [`AioductError::InvalidConfig`](crate::error::AioductError::InvalidConfig)
-    /// (`field: "tls_sni"`), while IP-literal HTTP/3 requests remain allowed.
-    pub fn http3(mut self, enable: bool) -> Self {
-        if enable {
-            self.inner.h3_enabled = true;
-            self.inner.prefer_h3 = true;
-        } else {
-            self.inner.h3_enabled = false;
-            self.inner.alt_svc_h3_enabled = false;
-            self.inner.prefer_h3 = false;
-        }
+    /// (`field: "tls_sni"`), while IP-literal HTTP/3 targets remain allowed.
+    pub fn http3(mut self, mode: crate::http3::Http3Mode) -> Self {
+        self.inner.h3_mode = mode;
         self
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    /// Enable automatic HTTP/3 upgrade via `Alt-Svc` headers (RFC 7838).
+    /// Bind the shared HTTP/3 UDP endpoint to a fixed local UDP port.
     ///
-    /// HTTP/3 uses the builder's configured TLS settings (defaulting to WebPKI
-    /// roots, or custom TLS modifiers / `.tls(...)`) when
-    /// [`build`](Self::build) runs.
-    ///
-    /// Per RFC 7838 §2.3, TLS-based alternative services require TLS SNI;
-    /// combining `.alt_svc_h3(true)` with disabled SNI causes
-    /// [`build`](Self::build) to fail with
+    /// Pass `0` (the default) to let the operating system (or custom
+    /// [`H3UdpSocketFactory`](crate::H3UdpSocketFactory)) assign an ephemeral
+    /// port. Setting a non-zero port together with a finite
+    /// [`pool_max_connections_per_key`](Self::pool_max_connections_per_key)
+    /// fails [`build`](Self::build) with
     /// [`AioductError::InvalidConfig`](crate::error::AioductError::InvalidConfig)
-    /// (`field: "tls_sni"`).
-    pub fn alt_svc_h3(mut self, enable: bool) -> Self {
-        self.inner.alt_svc_h3_enabled = enable;
-        if enable {
-            self.inner.h3_enabled = true;
-        } else if !self.inner.prefer_h3 {
-            self.inner.h3_enabled = false;
-        }
+    /// (`field: "http3_local_port"`) because finite-cap mode binds exclusive
+    /// per-connection UDP sockets.
+    pub fn http3_local_port(mut self, port: u16) -> Self {
+        self.inner.h3_local_port = port;
         self
     }
 
@@ -1429,7 +1431,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// Enable or disable HTTP/3 0-RTT (early data) for repeat QUIC connections
     /// (RFC 8470, RFC 9001 §4.6, RFC 9114 §7.2.4.2, RFC 9204 §3.2.3).
     ///
-    /// When enabled alongside [`http3`](Self::http3) or [`alt_svc_h3`](Self::alt_svc_h3):
+    /// When enabled alongside a non-disabled [`http3`](Self::http3) mode:
     /// - Only safe, replayable requests (`GET`, `HEAD`, `OPTIONS`, `TRACE` with
     ///   an empty or buffered body) are sent in 0-RTT; unsafe methods,
     ///   streaming/one-shot bodies, and forwarded requests (`ForwardBuilder`)
@@ -1443,8 +1445,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// - Early-data rejection or a `425 Too Early` response to a request sent in
     ///   0-RTT is automatically retried once at 1-RTT without backoff.
     ///
-    /// Has no effect unless HTTP/3 is also enabled via [`http3`](Self::http3) or
-    /// [`alt_svc_h3`](Self::alt_svc_h3).
+    /// Has no effect unless HTTP/3 is also enabled via [`http3`](Self::http3).
     pub fn h3_zero_rtt(mut self, enable: bool) -> Self {
         self.inner.h3_zero_rtt = enable;
         self
@@ -1452,7 +1453,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Configure HTTP/3 (QUIC) transport parameters such as flow-control windows,
-    /// keep-alive interval, idle timeout, MTU settings, and `max_field_section_size`.
+    /// congestion control, initial congestion window, keep-alive interval, idle
+    /// timeout, MTU settings, and `max_field_section_size`.
     ///
     /// Invalid values are validated when [`build`](Self::build) is called,
     /// returning [`crate::error::AioductError::InvalidConfig`] or
