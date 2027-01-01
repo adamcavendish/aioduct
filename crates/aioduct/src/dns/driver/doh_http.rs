@@ -29,10 +29,10 @@ use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
 use crate::dns::driver::transport::DnsTransport;
 use crate::dns::proto::doh::{
-    DOH_MEDIA_TYPE, DohExchangeReply, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk,
-    finalize_doh_reply, validate_doh_response_head,
+    DOH_MEDIA_TYPE, DohExchangeReply, append_bounded_dns_chunk, finalize_doh_reply,
+    validate_doh_query_packet_len, validate_doh_response_head,
 };
-use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
+use crate::dns::{DnsError, DnsHttpKind};
 use crate::error::{AioductError, HttpProtocolError, PeerOrigin};
 use crate::h2_proto::settings::LocalSettings;
 use crate::h2_transport::{H2Clock, H2OpenedResponse};
@@ -160,12 +160,7 @@ pub(super) fn build_doh_request(
     version: DohHttpVersion,
     packet: &[u8],
 ) -> Result<http::Request<Full<Bytes>>, DnsError> {
-    if packet.len() > MAX_DOH_RESPONSE_BYTES {
-        return Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
-            len: packet.len(),
-            max: MAX_DOH_RESPONSE_BYTES,
-        }));
-    }
+    validate_doh_query_packet_len(packet)?;
 
     let uri = match version {
         DohHttpVersion::Http1 => endpoint.http1_uri.clone(),

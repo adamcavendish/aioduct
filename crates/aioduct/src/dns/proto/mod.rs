@@ -27,6 +27,7 @@ pub(crate) mod doh3;
 ))]
 pub(crate) mod doq;
 pub(crate) mod framed;
+pub(crate) mod pool;
 
 use std::io::ErrorKind;
 
@@ -54,6 +55,14 @@ pub(crate) enum ConnReuse {
 pub(crate) enum RetryDisposition {
     Retryable,
     Terminal,
+}
+
+/// Pool eviction action for a multiplexed HTTP/2 DoH connection after a
+/// request failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum H2ConnAction {
+    Keep,
+    Evict,
 }
 
 /// Returns `true` for I/O errors caused by a peer closing or resetting a

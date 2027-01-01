@@ -8,10 +8,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::{ConnReuse, RetryDisposition, is_retryable_reused_io_kind};
+use super::{ConnReuse, H2ConnAction, RetryDisposition, is_retryable_reused_io_kind};
 use crate::cache::headers::parse_age_header;
 use crate::decompress::parse_content_encodings;
-use crate::dns::{DnsError, DnsHttpKind};
+use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
 use crate::error::{AioductError, Http2ErrorScope, HttpProtocolError, PeerOrigin};
 use crate::http_field::{is_token, parse_quoted_string_strict};
 use crate::message_framing::parse_content_length;
@@ -23,20 +23,28 @@ pub(crate) const DOH_MEDIA_TYPE: &str = "application/dns-message";
 /// `application/dns-message`.
 pub(crate) const MAX_DOH_RESPONSE_BYTES: usize = u16::MAX as usize;
 
+/// Validate that an outbound DoH / DoH3 DNS wire query fits within the
+/// RFC 8484 §6 65,535-octet `application/dns-message` limit before opening a
+/// connection or stream.
+pub(crate) fn validate_doh_query_packet_len(packet: &[u8]) -> Result<(), DnsError> {
+    //= references/rfc/rfc8484.txt#section-6
+    //# This media type
+    //# restricts the maximum size of the DNS message to 65535 bytes.
+    if packet.len() > MAX_DOH_RESPONSE_BYTES {
+        return Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
+            len: packet.len(),
+            max: MAX_DOH_RESPONSE_BYTES,
+        }));
+    }
+    Ok(())
+}
+
 /// Validated DNS-over-HTTPS response payload paired with the parsed HTTP `Age`
 /// delta-seconds (RFC 8484 §5.1).
 #[derive(Debug)]
 pub(crate) struct DohExchangeReply {
     pub(crate) packet: Vec<u8>,
     pub(crate) age_secs: u32,
-}
-
-/// Pool eviction action for a multiplexed HTTP/2 DoH connection after a
-/// request failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum H2ConnAction {
-    Keep,
-    Evict,
 }
 
 /// Observed liveness state of a pooled HTTP/2 DoH connection when an error is
@@ -590,6 +598,10 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc8484.txt#section-6
+    //= type=test
+    //# This media type
+    //# restricts the maximum size of the DNS message to 65535 bytes.
     #[test]
     fn doh_body_accumulation_enforces_rfc8484_65535_byte_limit_and_non_empty() {
         assert!(finalize_doh_reply(Vec::new(), 0).is_err());
@@ -604,6 +616,15 @@ mod tests {
         let reply = finalize_doh_reply(wire, 42).unwrap();
         assert_eq!(reply.packet.len(), MAX_DOH_RESPONSE_BYTES);
         assert_eq!(reply.age_secs, 42);
+
+        assert!(validate_doh_query_packet_len(&[0u8; MAX_DOH_RESPONSE_BYTES]).is_ok());
+        assert_eq!(
+            validate_doh_query_packet_len(&vec![0u8; MAX_DOH_RESPONSE_BYTES + 1]),
+            Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
+                len: MAX_DOH_RESPONSE_BYTES + 1,
+                max: MAX_DOH_RESPONSE_BYTES,
+            }))
+        );
     }
 
     #[test]

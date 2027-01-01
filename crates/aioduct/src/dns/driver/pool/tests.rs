@@ -26,14 +26,17 @@ use super::sync::{
     DialLeaderGuard, DialOutcome, DialSlot, ShutdownSignal, ShutdownSubscription, reply_channel,
 };
 use super::{
-    ConnReuse, DnsConnPool, DnsPoolConfig, FramedMuxSpawner, FramedServerKey, RetryDisposition,
-    RuntimeBucket, execute_pooled_framed, pop_fresh_idle, push_idle, reply_matches_query_txid,
+    ConnReuse, DnsConnPool, DnsPoolConfig, FramedMuxSpawner, FramedServerKey, IdlePoolBucket,
+    RetryDisposition, RuntimeBucket, execute_pooled_framed,
 };
 #[cfg(feature = "doh")]
-use super::{DialWaitPolicy, H2ConnAction, IdleH1Policy, doh::DohSendOutcome};
+use super::{H2ConnAction, PooledH2Handle, doh::DohSendOutcome};
 use crate::core::time::Timeline;
 use crate::dns::DnsError;
 use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
+use crate::dns::proto::pool::IdlePoolLimits;
+#[cfg(feature = "doh")]
+use crate::dns::proto::pool::{DialWaitPolicy, DohAcquireDecision, DohAcquirePolicy, IdleH1Policy};
 use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime, FakeSleep};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
@@ -1397,49 +1400,52 @@ fn framed_mux_error_classification_retry_vs_no_masking_and_bucket_lru() {
 
         // 5h. Bounded LRU bucket capacity (`max_server_buckets = 2`).
         {
-            let mut map = std::collections::HashMap::new();
-            let mut evicted = Vec::new();
+            let mut idle_bucket = IdlePoolBucket::new();
             let timeline = Timeline::new(FakeRuntime::now());
             let now = timeline.at(FakeRuntime::now());
-            push_idle(&mut map, 1u8, "a", now, 1, 2, 2, &mut evicted);
-            push_idle(&mut map, 1u8, "b", now, 2, 2, 2, &mut evicted);
-            push_idle(&mut map, 1u8, "c", now, 3, 2, 2, &mut evicted); // drops oldest "a"
+            let lim = IdlePoolLimits {
+                max_idle_per_key: 2,
+                max_buckets: 2,
+            };
+            assert!(idle_bucket.push(1u8, "a", now, lim).is_empty());
+            assert!(idle_bucket.push(1u8, "b", now, lim).is_empty());
+            let evicted = idle_bucket.push(1u8, "c", now, lim); // drops oldest "a"
             assert_eq!(evicted, vec!["a"]);
-            push_idle(&mut map, 2u8, "d", now, 4, 2, 2, &mut evicted);
-            push_idle(&mut map, 3u8, "e", now, 5, 2, 2, &mut evicted); // LRU evicts key 1 ("b","c")
-            assert_eq!(map.len(), 2);
-            assert!(!map.contains_key(&1));
-            assert!(evicted.contains(&"b") && evicted.contains(&"c"));
+            assert!(idle_bucket.push(2u8, "d", now, lim).is_empty());
+            let evicted_lru = idle_bucket.push(3u8, "e", now, lim); // LRU evicts key 1 ("b","c")
+            assert_eq!(idle_bucket.len(), 2);
+            assert!(!idle_bucket.contains_key(&1));
+            assert!(evicted_lru.contains(&"b") && evicted_lru.contains(&"c"));
 
             // max_idle_per_key == 0 evicts immediately.
-            evicted.clear();
-            push_idle(&mut map, 4u8, "z", now, 6, 0, 2, &mut evicted);
-            assert_eq!(evicted, vec!["z"]);
+            assert_eq!(
+                idle_bucket.push(
+                    4u8,
+                    "z",
+                    now,
+                    IdlePoolLimits {
+                        max_idle_per_key: 0,
+                        max_buckets: 2,
+                    }
+                ),
+                vec!["z"]
+            );
 
-            // Virtual-clock expiry in pop_fresh_idle.
-            let mut expired = Vec::new();
-            assert_eq!(
-                pop_fresh_idle(
-                    &mut map,
-                    &2,
-                    now.plus(Duration::from_secs(5)),
-                    Duration::from_secs(10),
-                    &mut expired
-                ),
-                Some("d")
+            // Virtual-clock expiry in IdlePoolBucket::pop_fresh.
+            let pop2 = idle_bucket.pop_fresh(
+                &2,
+                now.plus(Duration::from_secs(5)),
+                Duration::from_secs(10),
             );
-            assert!(expired.is_empty());
-            assert_eq!(
-                pop_fresh_idle(
-                    &mut map,
-                    &3,
-                    now.plus(Duration::from_secs(15)),
-                    Duration::from_secs(10),
-                    &mut expired
-                ),
-                None
+            assert_eq!(pop2.conn, Some("d"));
+            assert!(pop2.discarded.is_empty());
+            let pop3 = idle_bucket.pop_fresh(
+                &3,
+                now.plus(Duration::from_secs(15)),
+                Duration::from_secs(10),
             );
-            assert_eq!(expired, vec!["e"]);
+            assert_eq!(pop3.conn, None);
+            assert_eq!(pop3.discarded, vec!["e"]);
         }
 
         // 5i. DnsConnPool::with_config + drop triggers shutdown cleanly.
@@ -2598,11 +2604,8 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
             assert_eq!(res_b.lock().take().unwrap().unwrap()[11], 11);
             assert_eq!(dial_seq.load(Ordering::SeqCst), 2);
             assert!(
-                fb_bucket
-                    .lock()
-                    .framed
-                    .get(&fb_key)
-                    .is_some_and(|e| e.conn.is_none()),
+                fb_bucket.lock().framed.contains_key(&fb_key)
+                    && !fb_bucket.lock().framed.has_conn(&fb_key),
                 "dial 1 must run unpooled via retries == 1 fallback rather than installing into bucket"
             );
 
@@ -2851,7 +2854,7 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
         rt.run_until_stalled();
 
         // 4. `acquire_doh_from_bucket`, `install_h2_handle`, `evict_h2_id`,
-        //    `clear_doh_dial`, `IdleH1Conn::is_expired`, and `ensure_doh_capacity`.
+        //    `clear_doh_dial`, `IdleH1Conn::is_expired`, and `DohPoolBucket::install_h2` capacity eviction.
         let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
         let cfg = DnsPoolConfig::default();
         let ep1 = parse_doh_endpoint_url("https://a.doh.test/dns-query").unwrap();
@@ -2873,31 +2876,47 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
             &bucket,
             &k1,
             cfg,
-            DialWaitPolicy::WaitForInFlightDial,
-            IdleH1Policy::AllowIdle,
+            DohAcquirePolicy {
+                dial_wait: DialWaitPolicy::WaitForInFlightDial,
+                idle_h1: IdleH1Policy::AllowIdle,
+            },
         );
-        let super::DohAcquire::LeadDial(slot) = decision else {
+        let DohAcquireDecision::LeadDial(slot) = decision else {
             panic!("expected LeadDial on empty bucket");
         };
         super::clear_doh_dial(&bucket, &k1, slot.id());
 
-        super::install_h2_handle(&bucket, &k1, handle.clone(), cfg);
+        super::install_h2_handle::<_, FakeDnsTransport, _>(&bucket, &k1, handle.clone(), cfg);
         let decision2 = super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
             &bucket,
             &k1,
             cfg,
-            DialWaitPolicy::BypassInFlightDial,
-            IdleH1Policy::DialFresh,
+            DohAcquirePolicy {
+                dial_wait: DialWaitPolicy::BypassInFlightDial,
+                idle_h1: IdleH1Policy::DialFresh,
+            },
         );
-        assert!(matches!(decision2, super::DohAcquire::LeadDial(_)));
+        assert!(matches!(decision2, DohAcquireDecision::LeadDial(_)));
         super::evict_h2_id(&bucket, &k1, handle.id());
 
         let mut cap_bucket = RuntimeBucket::<MemoryDuplex>::new();
-        cap_bucket.doh.insert(k1, super::DohEntry::default());
-        cap_bucket.doh.insert(k2, super::DohEntry::default());
-        let evicted_entry = cap_bucket.ensure_doh_capacity(&k3, 2);
-        assert!(evicted_entry.is_some());
-        assert_eq!(cap_bucket.doh.len(), 1);
+        let _ =
+            cap_bucket
+                .doh
+                .install_h2(&k1, handle.clone(), 2, PooledH2Handle::is_usable, |_| true);
+        let _ =
+            cap_bucket
+                .doh
+                .install_h2(&k2, handle.clone(), 2, PooledH2Handle::is_usable, |_| true);
+        let install_k3 =
+            cap_bucket
+                .doh
+                .install_h2(&k3, handle, 2, PooledH2Handle::is_usable, |_| true);
+        assert!(install_k3.evicted_entry.is_some());
+        assert_eq!(cap_bucket.doh.len(), 2);
+        assert!(!cap_bucket.doh.contains_key(&k1));
+        assert!(cap_bucket.doh.contains_key(&k2));
+        assert!(cap_bucket.doh.contains_key(&k3));
     });
 }
 
@@ -2906,12 +2925,12 @@ fn async_io_tcp_multi_idle_stale_retry_and_txid_mismatch_eviction() {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
 
-    // 1. Unit check for `reply_matches_query_txid`.
+    // 1. Unit check for `FramedDnsQuery::matches_reply_txid`.
     let q = FramedDnsQuery::encode(&make_query_packet(0xABCD, 1)).unwrap();
-    assert!(reply_matches_query_txid(&q, &make_query_packet(0xABCD, 9)));
-    assert!(!reply_matches_query_txid(&q, &make_query_packet(0x1234, 9)));
-    assert!(!reply_matches_query_txid(&q, &[0xAB]));
-    assert!(!reply_matches_query_txid(&q, &[]));
+    assert!(q.matches_reply_txid(&make_query_packet(0xABCD, 9)));
+    assert!(!q.matches_reply_txid(&make_query_packet(0x1234, 9)));
+    assert!(!q.matches_reply_txid(&[0xAB]));
+    assert!(!q.matches_reply_txid(&[]));
 
     // 2. Real loopback server verifying:
     //    - Multi-idle stale bypass (`>= 2` peer-closed idle sockets -> single retry
@@ -2995,7 +3014,7 @@ fn async_io_tcp_multi_idle_stale_retry_and_txid_mismatch_eviction() {
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
         {
             let b = pool.async_io_bucket::<LoopbackTestRuntime>();
-            assert_eq!(b.lock().tcp_idle.get(&addr).unwrap().conns.len(), 2);
+            assert_eq!(b.lock().tcp_idle.idle_len(&addr), 2);
         }
 
         let q3 = FramedDnsQuery::encode(&make_query_packet(0x7003, 3)).unwrap();
@@ -3007,7 +3026,7 @@ fn async_io_tcp_multi_idle_stale_retry_and_txid_mismatch_eviction() {
         {
             let b = pool.async_io_bucket::<LoopbackTestRuntime>();
             assert_eq!(
-                b.lock().tcp_idle.get(&addr).unwrap().conns.len(),
+                b.lock().tcp_idle.idle_len(&addr),
                 1,
                 "desynchronized socket #3 must be dropped instead of re-pooled"
             );
@@ -3437,26 +3456,34 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
             ..Default::default()
         };
         let key = DohServerKey::from_endpoint("127.0.0.1:443".parse().unwrap(), &endpoint);
-        super::install_h2_handle(&bucket, &key, h_cap.clone(), cfg);
+        super::install_h2_handle::<_, FakeDnsTransport, _>(&bucket, &key, h_cap.clone(), cfg);
 
+        let default_policy = DohAcquirePolicy {
+            dial_wait: DialWaitPolicy::WaitForInFlightDial,
+            idle_h1: IdleH1Policy::AllowIdle,
+        };
         let g1 = match super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
             &bucket,
             &key,
             cfg,
-            DialWaitPolicy::WaitForInFlightDial,
-            IdleH1Policy::AllowIdle,
+            default_policy,
         ) {
-            super::DohAcquire::UseH2(_, active_guard) => active_guard,
+            DohAcquireDecision::UseH2 {
+                permit: active_guard,
+                ..
+            } => active_guard,
             _ => panic!("expected UseH2 #1"),
         };
         let g2 = match super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
             &bucket,
             &key,
             cfg,
-            DialWaitPolicy::WaitForInFlightDial,
-            IdleH1Policy::AllowIdle,
+            default_policy,
         ) {
-            super::DohAcquire::UseH2(_, active_guard) => active_guard,
+            DohAcquireDecision::UseH2 {
+                permit: active_guard,
+                ..
+            } => active_guard,
             _ => panic!("expected UseH2 #2"),
         };
 
@@ -3465,10 +3492,9 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
             &bucket,
             &key,
             cfg,
-            DialWaitPolicy::WaitForInFlightDial,
-            IdleH1Policy::AllowIdle,
+            default_policy,
         ) {
-            super::DohAcquire::LeadDial(slot) => {
+            DohAcquireDecision::LeadDial(slot) => {
                 super::clear_doh_dial(&bucket, &key, slot.id());
             }
             _ => panic!("expected LeadDial once max_in_flight_per_conn is reached"),
@@ -3487,10 +3513,12 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
             &bucket,
             &key,
             cfg,
-            DialWaitPolicy::WaitForInFlightDial,
-            IdleH1Policy::AllowIdle,
+            default_policy,
         ) {
-            super::DohAcquire::UseH2(_, active_guard) => active_guard,
+            DohAcquireDecision::UseH2 {
+                permit: active_guard,
+                ..
+            } => active_guard,
             _ => panic!("expected UseH2 after slot freed"),
         };
         drop(g2);

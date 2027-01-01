@@ -28,18 +28,21 @@ use super::doh_http::{
 use super::doh_http::{MAX_CONSECUTIVE_DOH_BODY_FRAMES, MAX_INLINE_DRIVE_PASSES};
 use super::tls::{DnsTlsConfig, connect_dns_tls, verify_doh_alpn};
 use super::transport::DnsTransport;
+use crate::dns::DnsError;
 #[cfg(test)]
 use crate::dns::DnsHttpKind;
+#[cfg(test)]
+use crate::dns::DnsWireKind;
 use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(test)]
 use crate::dns::config::parse_doh_endpoint_url;
+pub(super) use crate::dns::proto::doh::DohExchangeReply;
+use crate::dns::proto::doh::validate_doh_query_packet_len;
 #[cfg(test)]
 use crate::dns::proto::doh::{
-    DOH_MEDIA_TYPE, append_bounded_dns_chunk, finalize_doh_reply, is_dns_message_content_type,
-    parse_http_age_secs, validate_doh_response_head,
+    DOH_MEDIA_TYPE, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk, finalize_doh_reply,
+    is_dns_message_content_type, parse_http_age_secs, validate_doh_response_head,
 };
-pub(super) use crate::dns::proto::doh::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
-use crate::dns::{DnsError, DnsWireKind};
 
 /// Execute one RFC 8484 DNS-over-HTTPS exchange over transport `T` using a
 /// pre-validated [`ValidatedDohEndpoint`].
@@ -53,12 +56,7 @@ pub(super) async fn exchange_doh<T: DnsTransport>(
     packet: &[u8],
     tls_config: &DnsTlsConfig,
 ) -> Result<DohExchangeReply, DnsError> {
-    if packet.len() > MAX_DOH_RESPONSE_BYTES {
-        return Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
-            len: packet.len(),
-            max: MAX_DOH_RESPONSE_BYTES,
-        }));
-    }
+    validate_doh_query_packet_len(packet)?;
 
     let tls_stream = connect_dns_tls::<T>(
         server_addr,

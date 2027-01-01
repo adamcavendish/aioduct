@@ -41,14 +41,14 @@ use super::quic::{
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, map_connect_error};
 use crate::core::time::{MonoTime, Timeline};
+use crate::dns::DnsError;
 use crate::dns::config::ValidatedDohEndpoint;
-use crate::dns::proto::doh::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
+use crate::dns::proto::doh::{DohExchangeReply, validate_doh_query_packet_len};
 use crate::dns::proto::doh3::{
     DOH3_ALPN, Doh3ConnectionState, Doh3ResponseDecoder, Doh3StreamRejection,
     encode_doh3_control_preface, encode_doh3_request, h3_goaway_error, h3_stream_reset_error,
     map_doh3_quic_error, map_h3_connection_close_to_dns_error,
 };
-use crate::dns::{DnsError, DnsWireKind};
 use crate::h3_proto::error::{H3ConnectionClose, H3ErrorCode};
 
 /// Maximum concurrent server-initiated unidirectional streams advertised for
@@ -318,12 +318,7 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
     packet: &[u8],
     tls_config: &DnsTlsConfig,
 ) -> Result<DohExchangeReply, DnsError> {
-    if packet.len() > MAX_DOH_RESPONSE_BYTES {
-        return Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
-            len: packet.len(),
-            max: MAX_DOH_RESPONSE_BYTES,
-        }));
-    }
+    validate_doh_query_packet_len(packet)?;
 
     let client_config = build_dns_quic_client_config(
         tls_config.doh3_client_config(),

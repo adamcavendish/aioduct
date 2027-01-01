@@ -165,6 +165,13 @@ pub mod dns_framed_proto {
     };
 }
 
+pub mod dns_pool_proto {
+    pub use crate::dns::proto::pool::fuzz_harness::{
+        FuzzDohPoolOp, FuzzIdlePoolOp, FuzzMuxPoolOp, FuzzPolicyOp, check_attempt_policies,
+        run_doh_pool_bucket_sequence, run_idle_pool_bucket_sequence, run_mux_pool_bucket_sequence,
+    };
+}
+
 pub mod dns_machine {
     pub use crate::dns::machine::fuzz_harness::{
         FuzzAddressFamily, FuzzDomainRouteSpec, FuzzEndpointSelection, FuzzExchangeAnswer,
