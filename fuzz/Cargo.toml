@@ -167,7 +167,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_dns_exchange_lookup"
-path = "fuzz_targets/fuzz_dns_exchange_lookup.rs"
+path = "fuzz_targets/fuzz_dns_exchange_lookup/main.rs"
 test = false
 doc = false
 bench = false

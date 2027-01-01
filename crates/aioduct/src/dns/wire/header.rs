@@ -1,7 +1,7 @@
 use crate::dns::{DnsError, DnsWireKind};
 
 /// Fixed byte length of a DNS message header (RFC 1035 §4.1.1).
-pub(crate) const HEADER_LEN: usize = 12;
+pub const HEADER_LEN: usize = 12;
 
 const MAX_OPCODE: u8 = 0x0F;
 const MAX_EXTENDED_RCODE: u16 = 0x0FFF;
@@ -20,7 +20,7 @@ const FLAG_RCODE_MASK: u16 = 0x000F;
 
 /// DNS header 4-bit operation code (RFC 1035 §4.1.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Opcode {
+pub enum Opcode {
     Query,
     IQuery,
     Status,
@@ -30,7 +30,7 @@ pub(crate) enum Opcode {
 }
 
 impl Opcode {
-    pub(crate) const fn from_u8(raw: u8) -> Self {
+    pub const fn from_u8(raw: u8) -> Self {
         match raw {
             0 => Self::Query,
             1 => Self::IQuery,
@@ -41,7 +41,7 @@ impl Opcode {
         }
     }
 
-    pub(crate) const fn raw_u8(self) -> u8 {
+    pub const fn raw_u8(self) -> u8 {
         match self {
             Self::Query => 0,
             Self::IQuery => 1,
@@ -52,7 +52,7 @@ impl Opcode {
         }
     }
 
-    pub(crate) fn to_u8(self) -> Result<u8, DnsError> {
+    pub fn to_u8(self) -> Result<u8, DnsError> {
         let code = self.raw_u8();
         if code > MAX_OPCODE {
             return Err(DnsError::Wire(DnsWireKind::InvalidOpcode(code)));
@@ -64,7 +64,7 @@ impl Opcode {
 /// DNS 12-bit response code combining the 4-bit header field and 8-bit EDNS0
 /// extended RCODE (RFC 1035 §4.1.1, RFC 6891 §6.1.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Rcode {
+pub enum Rcode {
     NoError,
     FormErr,
     ServFail,
@@ -81,7 +81,7 @@ pub(crate) enum Rcode {
 }
 
 impl Rcode {
-    pub(crate) const fn from_u16(raw: u16) -> Self {
+    pub const fn from_u16(raw: u16) -> Self {
         match raw {
             0 => Self::NoError,
             1 => Self::FormErr,
@@ -101,12 +101,12 @@ impl Rcode {
 
     /// Combine the 4-bit header RCODE and 8-bit OPT extended RCODE into a
     /// 12-bit RCODE (RFC 6891 §6.1.3).
-    pub(crate) const fn from_parts(header_low4: u8, opt_extended_high8: u8) -> Self {
+    pub const fn from_parts(header_low4: u8, opt_extended_high8: u8) -> Self {
         let combined = ((opt_extended_high8 as u16) << 4) | ((header_low4 & 0x0F) as u16);
         Self::from_u16(combined)
     }
 
-    pub(crate) const fn raw_u16(self) -> u16 {
+    pub const fn raw_u16(self) -> u16 {
         match self {
             Self::NoError => 0,
             Self::FormErr => 1,
@@ -124,7 +124,7 @@ impl Rcode {
         }
     }
 
-    pub(crate) fn to_u16(self) -> Result<u16, DnsError> {
+    pub fn to_u16(self) -> Result<u16, DnsError> {
         let code = self.raw_u16();
         if code > MAX_EXTENDED_RCODE {
             return Err(DnsError::Wire(DnsWireKind::InvalidRcode(code)));
@@ -132,38 +132,38 @@ impl Rcode {
         Ok(code)
     }
 
-    pub(crate) fn low_nibble(self) -> Result<u8, DnsError> {
+    pub fn low_nibble(self) -> Result<u8, DnsError> {
         self.to_u16().map(|code| (code & 0x0F) as u8)
     }
 
-    pub(crate) fn extended_upper(self) -> Result<u8, DnsError> {
+    pub fn extended_upper(self) -> Result<u8, DnsError> {
         self.to_u16().map(|code| (code >> 4) as u8)
     }
 }
 
 /// Fixed 12-byte DNS message header (RFC 1035 §4.1.1, RFC 4035 §3.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Header {
-    pub(crate) id: u16,
-    pub(crate) qr: bool,
-    pub(crate) opcode: Opcode,
-    pub(crate) aa: bool,
-    pub(crate) tc: bool,
-    pub(crate) rd: bool,
-    pub(crate) ra: bool,
-    pub(crate) z: bool,
-    pub(crate) ad: bool,
-    pub(crate) cd: bool,
-    pub(crate) rcode: Rcode,
-    pub(crate) qdcount: u16,
-    pub(crate) ancount: u16,
-    pub(crate) nscount: u16,
-    pub(crate) arcount: u16,
+pub struct Header {
+    pub id: u16,
+    pub qr: bool,
+    pub opcode: Opcode,
+    pub aa: bool,
+    pub tc: bool,
+    pub rd: bool,
+    pub ra: bool,
+    pub z: bool,
+    pub ad: bool,
+    pub cd: bool,
+    pub rcode: Rcode,
+    pub qdcount: u16,
+    pub ancount: u16,
+    pub nscount: u16,
+    pub arcount: u16,
 }
 
 impl Header {
     /// Construct a standard query header with recursion desired (`RD=1`).
-    pub(crate) const fn new_query(id: u16) -> Self {
+    pub const fn new_query(id: u16) -> Self {
         Self {
             id,
             qr: false,
@@ -185,7 +185,7 @@ impl Header {
 
     /// Encode this header using explicit section counts and the 4-bit base
     /// RCODE nibble.
-    pub(crate) fn encode_with_counts(
+    pub fn encode_with_counts(
         &self,
         qdcount: u16,
         ancount: u16,
@@ -232,7 +232,7 @@ impl Header {
 }
 
 /// Decode the fixed 12-byte DNS header from the start of `bytes`.
-pub(crate) fn decode_header(bytes: &[u8]) -> Result<Header, DnsError> {
+pub fn decode_header(bytes: &[u8]) -> Result<Header, DnsError> {
     if bytes.len() < HEADER_LEN {
         return Err(DnsError::Wire(DnsWireKind::TruncatedHeader {
             actual: bytes.len(),

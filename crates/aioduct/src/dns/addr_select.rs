@@ -925,7 +925,7 @@ fn parse_gai_scopev4_prefix(cidr: &str) -> Option<Ipv4Prefix> {
 
 /// Mobile IPv6 address classification for RFC 6724 §3.5 and §6 Rule 4.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum SourceMobility {
+pub enum SourceMobility {
     /// Simultaneously a home address and a care-of address ("at home").
     HomeAndCareOf,
     /// Home address only.
@@ -946,29 +946,29 @@ impl SourceMobility {
 /// Kernel-selected or synthetic source address metadata (`Source(D)`) for one
 /// destination address during RFC 6724 §6 destination address selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SourceAddressInfo {
+pub struct SourceAddressInfo {
     /// Selected source IP address (`Source(D)`).
-    pub(crate) addr: IpAddr,
+    pub addr: IpAddr,
     /// Optional prefix length of `addr` for RFC 6724 §2.2 `CommonPrefixLen`.
     /// When `None`, defaults to `/128` for `::1`, `/64` for other native IPv6
     /// unicast addresses, `/8` for IPv4 `127/8`, `/16` for IPv4 `169.254/16`,
     /// `/24` for other IPv4 addresses, and `96 + ipv4_default` for IPv4-mapped
     /// IPv6 addresses (`::ffff:a.b.c.d`).
-    pub(crate) prefix_len: Option<u8>,
+    pub prefix_len: Option<u8>,
     /// Whether the source address is RFC 4862 deprecated (Rule 3).
     /// Forced to `false` for IPv4 and RFC 6724 §§3.3–3.4 preferred formats.
-    pub(crate) deprecated: bool,
+    pub deprecated: bool,
     /// Optional Mobile IPv6 classification (Rule 4).
-    pub(crate) mobility: SourceMobility,
+    pub mobility: SourceMobility,
     /// Whether the route traverses an encapsulating transition mechanism
     /// such as 6rd, ISATAP, or a configured tunnel (Rule 7).
-    pub(crate) encapsulated: bool,
+    pub encapsulated: bool,
 }
 
 impl SourceAddressInfo {
     /// Construct standard non-deprecated, native source-address metadata from
     /// a probed local IP address.
-    pub(crate) const fn from_ip(addr: IpAddr) -> Self {
+    pub const fn from_ip(addr: IpAddr) -> Self {
         Self {
             addr,
             prefix_len: None,

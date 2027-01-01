@@ -6,6 +6,7 @@
 //! portable across all targets including `wasm32-wasip2`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
@@ -16,14 +17,14 @@ use super::wire::{DnsClass, Message, Name, NsecRecord, Rdata, Record, RecordType
 //= references/rfc/rfc6762.txt#section-22
 //# IANA has allocated the UDP port 5353 for the Multicast DNS protocol
 //# described in this document [SN].
-pub(crate) const DEFAULT_MDNS_PORT: u16 = 5353;
+pub const DEFAULT_MDNS_PORT: u16 = 5353;
 
 /// IANA-assigned IPv4 link-local Multicast DNS address (`224.0.0.251:5353`,
 /// RFC 6762 §22).
 //= references/rfc/rfc6762.txt#section-22
 //# IANA has allocated the IPv4 link-local multicast address 224.0.0.251
 //# for the use described in this document [MC4].
-pub(crate) const MDNS_IPV4_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(
+pub const MDNS_IPV4_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(
     Ipv4Addr::new(224, 0, 0, 251),
     DEFAULT_MDNS_PORT,
 ));
@@ -39,7 +40,7 @@ pub(crate) const MDNS_IPV4_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(
 //# using larger-scoped addresses, such as FF05::FB (site-local scope)
 //# [RFC4291].
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
-pub(crate) const MDNS_IPV6_ADDR: SocketAddr = SocketAddr::V6(std::net::SocketAddrV6::new(
+pub const MDNS_IPV6_ADDR: SocketAddr = SocketAddr::V6(std::net::SocketAddrV6::new(
     Ipv6Addr::new(0xFF02, 0, 0, 0, 0, 0, 0, 0x00FB),
     DEFAULT_MDNS_PORT,
     0,
@@ -51,10 +52,10 @@ pub(crate) const MDNS_IPV6_ADDR: SocketAddr = SocketAddr::V6(std::net::SocketAdd
 /// Paired with [`DEFAULT_MDNS_MAX_ATTEMPTS`] (`2`), this honors the RFC 6762
 /// §5.2 `>= 1s` retransmission floor and yields a 2-second overall query window
 /// matching RFC 6762 §5.1 ("two or three seconds").
-pub(crate) const DEFAULT_MDNS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+pub const DEFAULT_MDNS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Maximum query attempts per one-shot Multicast DNS exchange (`2`).
-pub(crate) const DEFAULT_MDNS_MAX_ATTEMPTS: u8 = 2;
+pub const DEFAULT_MDNS_MAX_ATTEMPTS: u8 = 2;
 
 /// Upper bound on cached positive TTLs derived from one-shot (legacy unicast)
 /// Multicast DNS responses (`10s`, RFC 6762 §6.7).
@@ -69,7 +70,7 @@ pub(crate) const DEFAULT_MDNS_MAX_ATTEMPTS: u8 = 2;
 //# The resource record TTL given in a legacy unicast response SHOULD NOT
 //# be greater than ten seconds, even if the true TTL of the Multicast
 //# DNS resource record is higher.
-pub(crate) const MAX_MDNS_CACHE_TTL_SECS: u32 = 10;
+pub const MAX_MDNS_CACHE_TTL_SECS: u32 = 10;
 
 /// Maximum Multicast DNS UDP datagram receive buffer capacity in octets
 /// (RFC 6762 §17).
@@ -77,7 +78,7 @@ pub(crate) const MAX_MDNS_CACHE_TTL_SECS: u32 = 10;
 //# Even when fragmentation is used, a Multicast DNS packet, including IP
 //# and UDP headers, MUST NOT exceed 9000 bytes.
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
-pub(crate) const MDNS_MAX_RECV_BUF_LEN: usize = 9000;
+pub const MDNS_MAX_RECV_BUF_LEN: usize = 9000;
 
 /// IPv4 TTL and IPv6 hop limit applied to outbound Multicast DNS packets
 /// (RFC 6762 §11).
@@ -86,16 +87,16 @@ pub(crate) const MDNS_MAX_RECV_BUF_LEN: usize = 9000;
 /// by compliant routers; using `255` maintains compatibility with legacy
 /// implementations that verify `IP TTL == 255` to confirm local-link origin.
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
-pub(crate) const MDNS_IP_TTL: u32 = 255;
+pub const MDNS_IP_TTL: u32 = 255;
 
 /// Upper bound on distinct multicast egress interfaces targeted per one-shot
 /// mDNS query so hosts with many virtual bridges cannot amplify fan-out
 /// unboundedly.
-pub(crate) const MAX_MDNS_INTERFACES: usize = 64;
+pub const MAX_MDNS_INTERFACES: usize = 64;
 
 /// Return `true` if `name` is `local.` or any subdomain thereof (`*.local.`),
 /// matching ASCII case-insensitively on wire labels (RFC 6762 §3).
-pub(crate) fn is_dot_local(name: &Name) -> bool {
+pub fn is_dot_local(name: &Name) -> bool {
     name.labels()
         .last()
         .is_some_and(|label| label.eq_ignore_ascii_case(b"local"))
@@ -106,7 +107,7 @@ pub(crate) fn is_dot_local(name: &Name) -> bool {
 /// - `.local.`
 /// - `254.169.in-addr.arpa.`
 /// - `8.e.f.ip6.arpa.`, `9.e.f.ip6.arpa.`, `a.e.f.ip6.arpa.`, `b.e.f.ip6.arpa.`
-pub(crate) fn is_mdns_name(name: &Name) -> bool {
+pub fn is_mdns_name(name: &Name) -> bool {
     if is_dot_local(name) {
         return true;
     }
@@ -156,7 +157,7 @@ fn suffix_matches(name: &Name, label_count: usize, suffix: &[&[u8]]) -> bool {
 }
 
 /// Extract the IPv6 `scope_id` from `addr`, returning `0` for IPv4 addresses.
-pub(crate) const fn socket_addr_scope_id(addr: SocketAddr) -> u32 {
+pub const fn socket_addr_scope_id(addr: SocketAddr) -> u32 {
     match addr {
         SocketAddr::V6(v6) => v6.scope_id(),
         SocketAddr::V4(_) => 0,
@@ -165,14 +166,14 @@ pub(crate) const fn socket_addr_scope_id(addr: SocketAddr) -> u32 {
 
 /// Return `true` if `ip` is an IPv6 unicast link-local address (`fe80::/10`,
 /// RFC 4291 §2.5.6).
-pub(crate) const fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
+pub const fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xFFC0) == 0xFE80
 }
 
 /// Convert a contiguous IPv4 subnet mask (for example `255.255.255.0`) into its
 /// prefix length (`1..=32`), returning `None` for all-zero or non-contiguous
 /// masks.
-pub(crate) const fn contiguous_v4_prefix_len(mask: Ipv4Addr) -> Option<u8> {
+pub const fn contiguous_v4_prefix_len(mask: Ipv4Addr) -> Option<u8> {
     let bits = u32::from_be_bytes(mask.octets());
     let ones = bits.leading_ones();
     if ones == 0 {
@@ -192,7 +193,7 @@ pub(crate) const fn contiguous_v4_prefix_len(mask: Ipv4Addr) -> Option<u8> {
 
 /// Convert a contiguous IPv6 subnet mask into its prefix length (`1..=128`),
 /// returning `None` for all-zero or non-contiguous masks.
-pub(crate) const fn contiguous_v6_prefix_len(mask: Ipv6Addr) -> Option<u8> {
+pub const fn contiguous_v6_prefix_len(mask: Ipv6Addr) -> Option<u8> {
     let bits = u128::from_be_bytes(mask.octets());
     let ones = bits.leading_ones();
     if ones == 0 {
@@ -215,7 +216,7 @@ pub(crate) const fn contiguous_v6_prefix_len(mask: Ipv6Addr) -> Option<u8> {
 ///
 /// Rejects invalid prefix lengths (`0` or `> 32`) so a malformed `/0` mask can
 /// never widen local-link acceptance to the entire internet.
-pub(crate) const fn ipv4_in_subnet(source: Ipv4Addr, network: Ipv4Addr, prefix_len: u8) -> bool {
+pub const fn ipv4_in_subnet(source: Ipv4Addr, network: Ipv4Addr, prefix_len: u8) -> bool {
     if prefix_len == 0 || prefix_len > 32 {
         return false;
     }
@@ -233,7 +234,7 @@ pub(crate) const fn ipv4_in_subnet(source: Ipv4Addr, network: Ipv4Addr, prefix_l
 /// `(prefix, prefix_len)` in its top `prefix_len` bits (RFC 6762 §11).
 ///
 /// Rejects invalid prefix lengths (`0` or `> 128`).
-pub(crate) const fn ipv6_in_prefix(source: Ipv6Addr, prefix: Ipv6Addr, prefix_len: u8) -> bool {
+pub const fn ipv6_in_prefix(source: Ipv6Addr, prefix: Ipv6Addr, prefix_len: u8) -> bool {
     if prefix_len == 0 || prefix_len > 128 {
         return false;
     }
@@ -249,7 +250,7 @@ pub(crate) const fn ipv6_in_prefix(source: Ipv6Addr, prefix: Ipv6Addr, prefix_le
 
 /// Source-address validation mode for inbound Multicast DNS responses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MdnsSourceScope {
+pub enum MdnsSourceScope {
     /// Production link-local multicast queries (`224.0.0.251:5353` /
     /// `[ff02::fb]:5353`): accept only local-link peers per RFC 6762 §11.
     LocalLink,
@@ -259,36 +260,36 @@ pub(crate) enum MdnsSourceScope {
 
 /// Active non-loopback multicast-capable IPv4 interface address and subnet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Ipv4Subnet {
-    pub(crate) addr: Ipv4Addr,
-    pub(crate) prefix_len: u8,
+pub struct Ipv4Subnet {
+    pub addr: Ipv4Addr,
+    pub prefix_len: u8,
     /// Platform IPv4 interface index used to deduplicate multi-IP egress sends.
-    pub(crate) if_index: u32,
+    pub if_index: u32,
     /// Corresponding IPv6 interface index (`sin6_scope_id`) on the same
     /// physical/logical adapter (`0` if IPv6 is disabled on this adapter).
     ///
     /// Equals `if_index` on Unix; populated from `Ipv6IfIndex` (distinct from
     /// IPv4 `IfIndex`) on Windows so IPv4 mDNS replies carrying `fe80::` `AAAA`
     /// records never stamp an IPv4 index into an IPv6 zone ID.
-    pub(crate) ipv6_scope_id: u32,
+    pub ipv6_scope_id: u32,
 }
 
 /// Active non-loopback multicast-capable IPv6 interface address and on-link
 /// prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Ipv6Prefix {
-    pub(crate) addr: Ipv6Addr,
-    pub(crate) prefix_len: u8,
-    pub(crate) if_index: u32,
+pub struct Ipv6Prefix {
+    pub addr: Ipv6Addr,
+    pub prefix_len: u8,
+    pub if_index: u32,
 }
 
 /// Point-in-time snapshot of active multicast-capable local interfaces and
 /// on-link subnets used for RFC 6762 §14 multi-interface egress and RFC 6762
 /// §11 unicast-response source-address validation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct MdnsInterfaceSnapshot {
-    pub(crate) ipv4: Vec<Ipv4Subnet>,
-    pub(crate) ipv6: Vec<Ipv6Prefix>,
+pub struct MdnsInterfaceSnapshot {
+    pub ipv4: Vec<Ipv4Subnet>,
+    pub ipv6: Vec<Ipv6Prefix>,
 }
 
 impl MdnsInterfaceSnapshot {
@@ -301,7 +302,7 @@ impl MdnsInterfaceSnapshot {
     /// reply cleanly via legacy unicast instead of falling back to port-5353
     /// multicast.
     #[cfg(any(test, all(feature = "dns", not(target_arch = "wasm32"))))]
-    pub(crate) fn ipv4_egress_addrs(&self) -> Vec<Ipv4Addr> {
+    pub fn ipv4_egress_addrs(&self) -> Vec<Ipv4Addr> {
         let mut out: Vec<Ipv4Addr> = Vec::new();
         let mut slot_if_indices: Vec<u32> = Vec::new();
         for sub in &self.ipv4 {
@@ -334,7 +335,7 @@ impl MdnsInterfaceSnapshot {
     /// Return deduplicated non-zero IPv6 interface indices for
     /// `IPV6_MULTICAST_IF` transmission (capped at [`MAX_MDNS_INTERFACES`]).
     #[cfg(any(test, all(feature = "dns", not(target_arch = "wasm32"))))]
-    pub(crate) fn ipv6_egress_if_indices(&self) -> Vec<u32> {
+    pub fn ipv6_egress_if_indices(&self) -> Vec<u32> {
         let mut out = Vec::new();
         for prefix in &self.ipv6 {
             if prefix.if_index == 0 || out.contains(&prefix.if_index) {
@@ -363,11 +364,7 @@ impl MdnsInterfaceSnapshot {
     ///     carries a non-zero kernel `scope_id`, that `scope_id` MUST match an
     ///     allowed [`Ipv6Prefix::if_index`] (fail-closed; entries with
     ///     `if_index == 0` never match a non-zero `scope_id`).
-    pub(crate) fn is_source_on_local_link(
-        &self,
-        source: SocketAddr,
-        scope: MdnsSourceScope,
-    ) -> bool {
+    pub fn is_source_on_local_link(&self, source: SocketAddr, scope: MdnsSourceScope) -> bool {
         //= references/rfc/rfc6762.txt#section-11
         //# A host sending Multicast DNS queries to a link-local destination
         //# address (including the 224.0.0.251 and FF02::FB link-local multicast
@@ -426,7 +423,7 @@ impl MdnsInterfaceSnapshot {
     ///   non-zero interface index in [`Self::ipv4`] or [`Self::ipv6`]. Returns
     ///   `0` if no interface matches or if multiple interfaces share an
     ///   overlapping subnet (ambiguous).
-    pub(crate) fn infer_scope_id(&self, source: SocketAddr) -> u32 {
+    pub fn infer_scope_id(&self, source: SocketAddr) -> u32 {
         match source {
             SocketAddr::V6(v6) if v6.scope_id() != 0 => {
                 let scope_id = v6.scope_id();
@@ -546,7 +543,7 @@ fn synthesized_mdns_nsec_records<'a>(
 /// in Authority). Enforces RFC 6762 §6.1's distinguishing rule that
 /// synthesized mDNS NSEC records MUST NOT have the `NSEC` bit itself set in
 /// the Type Bit Map.
-pub(crate) fn mdns_nsec_negative_proof_ttl(
+pub fn mdns_nsec_negative_proof_ttl(
     message: &Message,
     qname: &Name,
     qtype: RecordType,
@@ -583,11 +580,7 @@ pub(crate) fn mdns_nsec_negative_proof_ttl(
 /// Return `true` if `message` carries a valid RFC 6762 §6.1 synthesized
 /// Multicast DNS `NSEC` negative assertion proving that `qname` has neither
 /// `qtype` nor `CNAME` in class `IN`.
-pub(crate) fn has_mdns_nsec_negative_proof(
-    message: &Message,
-    qname: &Name,
-    qtype: RecordType,
-) -> bool {
+pub fn has_mdns_nsec_negative_proof(message: &Message, qname: &Name, qtype: RecordType) -> bool {
     mdns_nsec_negative_proof_ttl(message, qname, qtype).is_some()
 }
 
@@ -595,7 +588,7 @@ pub(crate) fn has_mdns_nsec_negative_proof(
 /// Multicast DNS `NSEC` record at `(owner, IN)` (in Answer, Authority, or
 /// Additional sections) that contradicts a positive `answered_type` record at
 /// `owner` by omitting `answered_type` from its Type Bit Map.
-pub(crate) fn mdns_nsec_contradicts_answer(
+pub fn mdns_nsec_contradicts_answer(
     message: &Message,
     owner: &Name,
     answered_type: RecordType,

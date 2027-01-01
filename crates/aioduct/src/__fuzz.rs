@@ -173,15 +173,52 @@ pub mod dns_pool_proto {
 }
 
 pub mod dns_machine {
-    pub use crate::dns::machine::fuzz_harness::{
-        FuzzAddressFamily, FuzzDomainRouteSpec, FuzzEndpointSelection, FuzzExchangeAnswer,
-        FuzzExchangeStep, FuzzExchangeStepKind, FuzzLookupOrder, FuzzLookupReply, FuzzMdnsScenario,
-        FuzzPreCacheSpec, FuzzRcode, FuzzServerHealth, FuzzServerProtocol, FuzzServerSpec,
-        FuzzServiceBindingScenario, StructuredExchangeInput, StructuredLookupInput,
-        StructuredMdnsInput, StructuredServiceBindingInput, check_mdns_primitives,
-        check_raw_exchange_and_lookup, check_structured_exchange, check_structured_lookup,
-        check_structured_mdns, check_structured_service_binding,
+    pub use crate::AddressFamily;
+    pub use crate::AioductError;
+    pub use crate::dns::addr_select::{AddressSelectionPolicy, SourceAddressInfo, SourceMobility};
+    pub use crate::dns::config::{
+        CurrentSystemConfig, DnsConfig, DnssecPolicy, DomainRoute, LookupOptions, LookupSource,
+        MdnsPolicy, NameServer, NameServerProtocol, SystemConfigSnapshot, canonicalize_domain,
+        parse_doh_endpoint_url, parse_tls_server_name,
     };
+    pub use crate::dns::dnssec::MockDnssecCrypto;
+    pub use crate::dns::error::{
+        DnsError, DnsFramingKind, DnsHttpKind, DnsQuicKind, DnsResponseMismatchKind, DnsTlsKind,
+    };
+    pub use crate::dns::system_conf::mdns_if::normalize_kame_link_local;
+    pub mod time {
+        pub use crate::core::time::*;
+    }
+    pub mod cache {
+        pub use crate::dns::cache::*;
+    }
+    pub mod hosts {
+        pub use crate::dns::hosts::*;
+    }
+    pub mod exchange {
+        pub use crate::dns::machine::exchange::*;
+    }
+    pub mod fuzz_shim {
+        pub use crate::dns::machine::fuzz_shim::*;
+    }
+    pub mod lookup {
+        pub use crate::dns::machine::lookup::*;
+    }
+    pub mod mdns {
+        pub use crate::dns::mdns::*;
+    }
+    pub mod servers {
+        pub use crate::dns::servers::*;
+    }
+    pub mod wire {
+        pub use crate::dns::wire::*;
+    }
+    pub mod service_binding {
+        pub use crate::endpoint_discovery::service_binding::*;
+    }
+    pub mod endpoint_types {
+        pub use crate::endpoint_discovery::types::*;
+    }
 }
 
 pub mod dns_system_conf {

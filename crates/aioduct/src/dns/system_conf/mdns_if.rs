@@ -39,7 +39,7 @@ pub(crate) fn enumerate_mdns_interfaces() -> MdnsInterfaceSnapshot {
     target_os = "openbsd",
     target_os = "dragonfly"
 ))]
-pub(crate) fn normalize_kame_link_local(
+pub fn normalize_kame_link_local(
     mut octets: [u8; 16],
     mut scope_id: u32,
 ) -> (std::net::Ipv6Addr, u32) {

@@ -40,7 +40,7 @@ use crate::core::time::MonoTime;
 use crate::core::time::UnixTime;
 
 /// Default maximum number of cached entries (`positive` + `negative`).
-pub(crate) const DEFAULT_MAX_ENTRIES: usize = 1024;
+pub const DEFAULT_MAX_ENTRIES: usize = 1024;
 /// Maximum number of cached DNSSEC zone trust entries (`ValidatedZoneKeys` and
 /// proven `Insecure` delegations) retained across validations (`0` when
 /// `max_entries == 0`).
@@ -49,23 +49,23 @@ pub(crate) const DEFAULT_MAX_ENTRIES: usize = 1024;
     feature = "__fuzz",
     all(test, not(target_arch = "wasm32"))
 ))]
-pub(crate) const DEFAULT_MAX_ZONE_TRUST_ENTRIES: usize = 256;
+pub const DEFAULT_MAX_ZONE_TRUST_ENTRIES: usize = 256;
 /// Default minimum TTL applied to positive entries (`0s`, so RFC 1035/2181
 /// `TTL == 0` records are not cached unless explicitly configured).
-pub(crate) const DEFAULT_MIN_POSITIVE_TTL: Duration = Duration::ZERO;
+pub const DEFAULT_MIN_POSITIVE_TTL: Duration = Duration::ZERO;
 /// Default maximum TTL applied to positive entries (24 hours).
-pub(crate) const DEFAULT_MAX_POSITIVE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const DEFAULT_MAX_POSITIVE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Default maximum TTL applied to negative entries (5 minutes).
-pub(crate) const DEFAULT_MAX_NEGATIVE_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_MAX_NEGATIVE_TTL: Duration = Duration::from_secs(300);
 /// Default RFC 8767 serve-stale grace window (`0s`, disabling stale retention).
-pub(crate) const DEFAULT_STALE_GRACE: Duration = Duration::ZERO;
+pub const DEFAULT_STALE_GRACE: Duration = Duration::ZERO;
 /// Upper bound on any DNS TTL permitted by RFC 2181 §8 (`2^31 - 1` seconds).
-pub(crate) const MAX_DNS_TTL_DURATION: Duration = Duration::from_secs(MAX_TTL as u64);
+pub const MAX_DNS_TTL_DURATION: Duration = Duration::from_secs(MAX_TTL as u64);
 
 /// Canonical scope isolating split-DNS domain routes and Multicast DNS from
 /// global answers.
 #[derive(Clone, Debug)]
-pub(crate) enum CacheScope {
+pub enum CacheScope {
     /// Default global upstream resolution scope.
     Global,
     /// Split-DNS domain route scope carrying the canonical lowercase domain
@@ -80,12 +80,12 @@ impl CacheScope {
     ///
     /// Returns `None` if `domain` is not a valid DNS domain name under
     /// RFC 1035 §2.3.4 and RFC 4343 §3.
-    pub(crate) fn route(domain: &str) -> Option<Self> {
+    pub fn route(domain: &str) -> Option<Self> {
         canonicalize_domain(domain).map(|canonical| Self::Route(canonical.into_boxed_str()))
     }
 
     /// Constructs the cache scope corresponding to a [`DomainRoute`].
-    pub(crate) fn from_route(route: &DomainRoute) -> Self {
+    pub fn from_route(route: &DomainRoute) -> Self {
         Self::route(&route.domain).unwrap_or_else(|| {
             Self::Route(
                 normalize_scope_label(&route.domain)
@@ -96,7 +96,7 @@ impl CacheScope {
     }
 
     /// Returns the split-DNS domain suffix when this scope is [`Self::Route`].
-    pub(crate) fn as_route(&self) -> Option<&str> {
+    pub fn as_route(&self) -> Option<&str> {
         match self {
             Self::Global | Self::Mdns => None,
             Self::Route(domain) => Some(domain),
@@ -144,7 +144,7 @@ impl Hash for CacheScope {
 /// [`Name`], while [`CacheScope`] prevents split-DNS answers from colliding
 /// with global answers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct CacheKey {
+pub struct CacheKey {
     name: Name,
     rtype: RecordType,
     scope: CacheScope,
@@ -152,7 +152,7 @@ pub(crate) struct CacheKey {
 
 impl CacheKey {
     /// Creates a canonical cache key for `(name, rtype, scope)`.
-    pub(crate) fn new(name: Name, rtype: RecordType, scope: CacheScope) -> Self {
+    pub fn new(name: Name, rtype: RecordType, scope: CacheScope) -> Self {
         let canonical_name = if name
             .labels()
             .any(|label| label.iter().any(u8::is_ascii_uppercase))
@@ -169,44 +169,44 @@ impl CacheKey {
     }
 
     /// Creates a cache key in [`CacheScope::Global`].
-    pub(crate) fn global(name: Name, rtype: RecordType) -> Self {
+    pub fn global(name: Name, rtype: RecordType) -> Self {
         Self::new(name, rtype, CacheScope::Global)
     }
 
     /// Returns the canonical queried domain name.
-    pub(crate) fn name(&self) -> &Name {
+    pub fn name(&self) -> &Name {
         &self.name
     }
 
     /// Returns the queried DNS record type.
-    pub(crate) fn rtype(&self) -> RecordType {
+    pub fn rtype(&self) -> RecordType {
         self.rtype
     }
 
     /// Returns the cache isolation scope.
-    pub(crate) fn scope(&self) -> &CacheScope {
+    pub fn scope(&self) -> &CacheScope {
         &self.scope
     }
 }
 
 /// Policy controlling [`DnsCache`] capacity, TTL bounds, and stale retention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DnsCacheConfig {
+pub struct DnsCacheConfig {
     /// Maximum number of entries stored (`0` disables caching completely).
-    pub(crate) max_entries: usize,
+    pub max_entries: usize,
     /// Minimum TTL applied to positive entries (default `Duration::ZERO`, so
     /// RFC 1035/2181 `TTL == 0` records are not cached unless explicitly
     /// configured).
-    pub(crate) min_positive_ttl: Duration,
+    pub min_positive_ttl: Duration,
     /// Maximum TTL applied to positive entries (default 24 hours; always capped
     /// at [`MAX_TTL`] seconds per RFC 2181 §8).
-    pub(crate) max_positive_ttl: Duration,
+    pub max_positive_ttl: Duration,
     /// Maximum TTL applied to negative entries (default 300 seconds; always
     /// capped at [`MAX_TTL`] seconds per RFC 2181 §8).
-    pub(crate) max_negative_ttl: Duration,
+    pub max_negative_ttl: Duration,
     /// RFC 8767 serve-stale retention window past `valid_until` (default
     /// `Duration::ZERO`, disabling stale retention).
-    pub(crate) stale_grace: Duration,
+    pub stale_grace: Duration,
 }
 
 impl Default for DnsCacheConfig {
@@ -223,31 +223,31 @@ impl Default for DnsCacheConfig {
 
 impl DnsCacheConfig {
     /// Overrides the maximum entry count (`0` disables caching).
-    pub(crate) const fn with_max_entries(mut self, max_entries: usize) -> Self {
+    pub const fn with_max_entries(mut self, max_entries: usize) -> Self {
         self.max_entries = max_entries;
         self
     }
 
     /// Overrides the minimum positive TTL.
-    pub(crate) const fn with_min_positive_ttl(mut self, min_positive_ttl: Duration) -> Self {
+    pub const fn with_min_positive_ttl(mut self, min_positive_ttl: Duration) -> Self {
         self.min_positive_ttl = min_positive_ttl;
         self
     }
 
     /// Overrides the maximum positive TTL, clamped to [`MAX_DNS_TTL_DURATION`].
-    pub(crate) fn with_max_positive_ttl(mut self, max_positive_ttl: Duration) -> Self {
+    pub fn with_max_positive_ttl(mut self, max_positive_ttl: Duration) -> Self {
         self.max_positive_ttl = max_positive_ttl.min(MAX_DNS_TTL_DURATION);
         self
     }
 
     /// Overrides the maximum negative TTL, clamped to [`MAX_DNS_TTL_DURATION`].
-    pub(crate) fn with_max_negative_ttl(mut self, max_negative_ttl: Duration) -> Self {
+    pub fn with_max_negative_ttl(mut self, max_negative_ttl: Duration) -> Self {
         self.max_negative_ttl = max_negative_ttl.min(MAX_DNS_TTL_DURATION);
         self
     }
 
     /// Overrides the RFC 8767 serve-stale grace window past `valid_until`.
-    pub(crate) const fn with_stale_grace(mut self, stale_grace: Duration) -> Self {
+    pub const fn with_stale_grace(mut self, stale_grace: Duration) -> Self {
         self.stale_grace = stale_grace;
         self
     }
@@ -258,7 +258,7 @@ impl DnsCacheConfig {
     /// For [`CacheScope::Mdns`], enforces RFC 6762 §6.7's 10-second upper
     /// bound and never overrides `TTL == 0` goodbye records via
     /// `min_positive_ttl`.
-    pub(crate) fn effective_positive_ttl(&self, scope: &CacheScope, min_ttl_secs: u32) -> Duration {
+    pub fn effective_positive_ttl(&self, scope: &CacheScope, min_ttl_secs: u32) -> Duration {
         let ttl = effective_ttl(min_ttl_secs);
         if *scope == CacheScope::Mdns {
             let clamped = ttl.min(MAX_MDNS_CACHE_TTL_SECS);
@@ -275,7 +275,7 @@ impl DnsCacheConfig {
     /// (for example a DNSSEC RRSIG remaining lifetime per RFC 4035 §5.3.3).
     ///
     /// `min_positive_ttl` never extends a positive entry past `chain_min_ttl`.
-    pub(crate) fn effective_positive_ttl_capped(
+    pub fn effective_positive_ttl_capped(
         &self,
         scope: &CacheScope,
         min_ttl_secs: u32,
@@ -296,7 +296,7 @@ impl DnsCacheConfig {
     /// `SOA` negative TTL in seconds and an optional hard upper bound
     /// `chain_min_ttl` (such as a DNSSEC RRSIG remaining lifetime per
     /// RFC 4035 §5.3.3).
-    pub(crate) fn effective_negative_ttl_capped(
+    pub fn effective_negative_ttl_capped(
         &self,
         scope: &CacheScope,
         neg_ttl_secs: u32,
@@ -321,49 +321,49 @@ impl DnsCacheConfig {
 
 /// Upstream response provenance metadata stored alongside cached DNS answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CacheEntryMeta {
+pub struct CacheEntryMeta {
     /// Upstream name server that supplied the response.
-    pub(crate) responder: SocketAddr,
+    pub responder: SocketAddr,
     /// Whether negative answers from `responder` are trusted to short-circuit
     /// failover and withdraw discovered endpoints.
-    pub(crate) trust_negative_responses: bool,
+    pub trust_negative_responses: bool,
     /// Whether this entry is DNSSEC-authenticated: derived from local
     /// cryptographic verification when `DnssecPolicy::Validate` is active
     /// (ignoring any upstream `AD` bit), or from the upstream `AD` bit when
     /// `trust_ad` is enabled without local DNSSEC validation.
-    pub(crate) authenticated_data: bool,
+    pub authenticated_data: bool,
 }
 
 /// Input payload for caching a validated positive RRset in [`DnsCache`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PositiveEntryInput {
+pub struct PositiveEntryInput {
     /// Validated resource records to store under the key (must be non-empty).
-    pub(crate) records: Vec<Record>,
+    pub records: Vec<Record>,
     /// Optional additional TTL cap in seconds (for example the minimum TTL
     /// across preceding CNAME hops in a resolution chain).
-    pub(crate) chain_min_ttl: Option<u32>,
+    pub chain_min_ttl: Option<u32>,
     /// Upstream response provenance metadata.
-    pub(crate) meta: CacheEntryMeta,
+    pub meta: CacheEntryMeta,
 }
 
 /// Input payload for caching a negative DNS answer (`NXDOMAIN` or `NODATA`) in
 /// [`DnsCache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NegativeEntryInput<'a> {
+pub struct NegativeEntryInput<'a> {
     /// Negative answer classification (`NXDOMAIN` or `NODATA`).
-    pub(crate) kind: NegativeKind,
+    pub kind: NegativeKind,
     /// Terminal domain name to which the negative answer applies (the final
     /// CNAME target when CNAMEs were followed, otherwise the queried name).
-    pub(crate) target_name: &'a Name,
+    pub target_name: &'a Name,
     /// Authority-section SOA record backing negative TTL validation
     /// (RFC 2308 §§3, 5). When `None`, the answer is not cached and any stale
     /// prior entry for the key is removed.
-    pub(crate) soa_record: Option<&'a Record>,
+    pub soa_record: Option<&'a Record>,
     /// Optional additional TTL cap in seconds (for example the minimum TTL
     /// across preceding CNAME hops in a resolution chain).
-    pub(crate) chain_min_ttl: Option<u32>,
+    pub chain_min_ttl: Option<u32>,
     /// Upstream response provenance metadata.
-    pub(crate) meta: CacheEntryMeta,
+    pub meta: CacheEntryMeta,
 }
 
 /// All cached RR types tracked across CNAME / `NXDOMAIN` exclusivity checks.
@@ -385,7 +385,7 @@ const NON_CNAME_RECORD_TYPES: [RecordType; 4] = [
 
 /// RFC 2181 §5.4.1 trustworthiness rank of a cached positive DNS RRset.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum CacheRank {
+pub enum CacheRank {
     /// Derived from a DNS Answer section (highest trust; eligible for direct
     /// queries and always supersedes [`Self::Additional`]).
     #[default]
@@ -407,7 +407,7 @@ pub(crate) enum CacheRank {
 /// Outcome of attempting to insert a positive or negative entry into
 /// [`DnsCache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CacheInsertOutcome {
+pub enum CacheInsertOutcome {
     /// Entry was stored in the cache until `valid_until`.
     Cached {
         /// Exclusive monotonic expiration timestamp (`now < valid_until`).
@@ -439,12 +439,12 @@ pub(crate) enum CacheInsertOutcome {
 
 impl CacheInsertOutcome {
     /// Returns `true` if the entry was inserted into the cache.
-    pub(crate) const fn is_cached(self) -> bool {
+    pub const fn is_cached(self) -> bool {
         matches!(self, Self::Cached { .. })
     }
 
     /// Returns the exclusive expiration timestamp when the entry was cached.
-    pub(crate) const fn valid_until(self) -> Option<MonoTime> {
+    pub const fn valid_until(self) -> Option<MonoTime> {
         match self {
             Self::Cached { valid_until } => Some(valid_until),
             Self::Disabled
@@ -460,7 +460,7 @@ impl CacheInsertOutcome {
 
 /// Classification of a cached negative DNS answer (RFC 2308 §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum NegativeKind {
+pub enum NegativeKind {
     /// Domain name does not exist (`RCODE=NXDOMAIN`, RFC 2308 §2.1).
     NxDomain,
     /// Domain name exists but has no records of the queried type
@@ -470,40 +470,40 @@ pub(crate) enum NegativeKind {
 
 /// Cached positive DNS RRset entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CachedPositive {
+pub struct CachedPositive {
     /// Validated resource records normalized to a uniform clamped RRset TTL
     /// (RFC 2181 §5.2).
-    pub(crate) records: Vec<Record>,
+    pub records: Vec<Record>,
     /// Upstream name server that supplied this answer.
-    pub(crate) responder: SocketAddr,
+    pub responder: SocketAddr,
     /// Effective IPv6 interface `scope_id` for link-local `fe80::` answers
     /// returned over Multicast DNS (`0` when unscoped or non-mDNS).
-    pub(crate) responder_scope_id: u32,
+    pub responder_scope_id: u32,
     /// Whether negative answers from `responder` are trusted.
-    pub(crate) trust_negative_responses: bool,
+    pub trust_negative_responses: bool,
     /// Whether this entry is DNSSEC-authenticated: derived from local
     /// cryptographic verification when `DnssecPolicy::Validate` is active
     /// (ignoring any upstream `AD` bit), or from the upstream `AD` bit when
     /// `trust_ad` is enabled without local DNSSEC validation.
-    pub(crate) authenticated_data: bool,
+    pub authenticated_data: bool,
     /// RFC 2181 §5.4.1 trustworthiness rank (`Answer` vs `Additional`).
-    pub(crate) rank: CacheRank,
+    pub rank: CacheRank,
     /// Monotonic timestamp when this entry was cached.
-    pub(crate) inserted_at: MonoTime,
+    pub inserted_at: MonoTime,
     /// Exclusive monotonic expiration timestamp (fresh strictly while
     /// `now < valid_until`).
-    pub(crate) valid_until: MonoTime,
+    pub valid_until: MonoTime,
 }
 
 impl CachedPositive {
     /// Returns `true` while `now` is strictly before [`Self::valid_until`].
-    pub(crate) fn is_fresh(&self, now: MonoTime) -> bool {
+    pub fn is_fresh(&self, now: MonoTime) -> bool {
         now < self.valid_until
     }
 
     /// Returns the remaining fresh lifetime at `now` (`Duration::ZERO` once
     /// expired).
-    pub(crate) fn remaining_ttl(&self, now: MonoTime) -> Duration {
+    pub fn remaining_ttl(&self, now: MonoTime) -> Duration {
         self.valid_until.saturating_duration_since(now)
     }
 }
@@ -515,45 +515,45 @@ impl CachedPositive {
 /// `NODATA` and CNAME-chain discovery semantics remain preserved per query
 /// type.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CachedNegative {
+pub struct CachedNegative {
     /// Whether the cached negative outcome is `NXDOMAIN` or `NODATA`.
-    pub(crate) kind: NegativeKind,
+    pub kind: NegativeKind,
     /// Owner name of the validated enclosing `IN`-class SOA record.
-    pub(crate) soa_owner: Name,
+    pub soa_owner: Name,
     /// Upstream name server that supplied this negative response.
-    pub(crate) responder: SocketAddr,
+    pub responder: SocketAddr,
     /// Whether negative answers from `responder` are trusted (preserved so
     /// downstream lookup logic never promotes an untrusted negative response to
     /// trusted endpoint withdrawal).
-    pub(crate) trust_negative_responses: bool,
+    pub trust_negative_responses: bool,
     /// Whether this entry is DNSSEC-authenticated: derived from local
     /// cryptographic verification when `DnssecPolicy::Validate` is active
     /// (ignoring any upstream `AD` bit), or from the upstream `AD` bit when
     /// `trust_ad` is enabled without local DNSSEC validation.
-    pub(crate) authenticated_data: bool,
+    pub authenticated_data: bool,
     /// Monotonic timestamp when this entry was cached.
-    pub(crate) inserted_at: MonoTime,
+    pub inserted_at: MonoTime,
     /// Exclusive monotonic expiration timestamp (fresh strictly while
     /// `now < valid_until`).
-    pub(crate) valid_until: MonoTime,
+    pub valid_until: MonoTime,
 }
 
 impl CachedNegative {
     /// Returns `true` while `now` is strictly before [`Self::valid_until`].
-    pub(crate) fn is_fresh(&self, now: MonoTime) -> bool {
+    pub fn is_fresh(&self, now: MonoTime) -> bool {
         now < self.valid_until
     }
 
     /// Returns the remaining fresh lifetime at `now` (`Duration::ZERO` once
     /// expired).
-    pub(crate) fn remaining_ttl(&self, now: MonoTime) -> Duration {
+    pub fn remaining_ttl(&self, now: MonoTime) -> Duration {
         self.valid_until.saturating_duration_since(now)
     }
 }
 
 /// Positive or negative entry stored in [`DnsCache`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CacheEntry {
+pub enum CacheEntry {
     /// Positive RRset answer.
     Positive(CachedPositive),
     /// Negative (`NXDOMAIN` or `NODATA`) answer.
@@ -562,13 +562,13 @@ pub(crate) enum CacheEntry {
 
 impl CacheEntry {
     /// Returns `true` while `now` is strictly before `valid_until`.
-    pub(crate) fn is_fresh(&self, now: MonoTime) -> bool {
+    pub fn is_fresh(&self, now: MonoTime) -> bool {
         now < self.valid_until()
     }
 
     /// Returns `true` when `now` lies within the half-open serve-stale window
     /// `[valid_until, valid_until + stale_grace)`.
-    pub(crate) fn is_within_stale_grace(&self, now: MonoTime, stale_grace: Duration) -> bool {
+    pub fn is_within_stale_grace(&self, now: MonoTime, stale_grace: Duration) -> bool {
         let valid_until = self.valid_until();
         now >= valid_until && now.saturating_duration_since(valid_until) < stale_grace
     }
@@ -578,7 +578,7 @@ impl CacheEntry {
     ///
     /// Expired [`CacheRank::Additional`] entries are never eligible for
     /// RFC 8767 serve-stale and are evicted immediately upon expiry.
-    pub(crate) fn is_retained(&self, now: MonoTime, stale_grace: Duration) -> bool {
+    pub fn is_retained(&self, now: MonoTime, stale_grace: Duration) -> bool {
         self.is_fresh(now)
             || (self.is_answer_rank() && self.is_within_stale_grace(now, stale_grace))
     }
@@ -607,7 +607,7 @@ impl CacheEntry {
     }
 
     /// Returns the monotonic timestamp when this entry was cached.
-    pub(crate) fn inserted_at(&self) -> MonoTime {
+    pub fn inserted_at(&self) -> MonoTime {
         match self {
             Self::Positive(entry) => entry.inserted_at,
             Self::Negative(entry) => entry.inserted_at,
@@ -615,7 +615,7 @@ impl CacheEntry {
     }
 
     /// Returns the exclusive monotonic expiration timestamp (`now < valid_until`).
-    pub(crate) fn valid_until(&self) -> MonoTime {
+    pub fn valid_until(&self) -> MonoTime {
         match self {
             Self::Positive(entry) => entry.valid_until,
             Self::Negative(entry) => entry.valid_until,
@@ -624,12 +624,12 @@ impl CacheEntry {
 
     /// Returns the remaining fresh lifetime at `now` (`Duration::ZERO` once
     /// expired).
-    pub(crate) fn remaining_ttl(&self, now: MonoTime) -> Duration {
+    pub fn remaining_ttl(&self, now: MonoTime) -> Duration {
         self.valid_until().saturating_duration_since(now)
     }
 
     /// Returns the upstream responder address that produced this entry.
-    pub(crate) fn responder(&self) -> SocketAddr {
+    pub fn responder(&self) -> SocketAddr {
         match self {
             Self::Positive(entry) => entry.responder,
             Self::Negative(entry) => entry.responder,
@@ -637,7 +637,7 @@ impl CacheEntry {
     }
 
     /// Returns whether the upstream responder's negative answers are trusted.
-    pub(crate) fn trust_negative_responses(&self) -> bool {
+    pub fn trust_negative_responses(&self) -> bool {
         match self {
             Self::Positive(entry) => entry.trust_negative_responses,
             Self::Negative(entry) => entry.trust_negative_responses,
@@ -645,7 +645,7 @@ impl CacheEntry {
     }
 
     /// Returns whether the upstream response carried the DNSSEC `AD` flag.
-    pub(crate) fn authenticated_data(&self) -> bool {
+    pub fn authenticated_data(&self) -> bool {
         match self {
             Self::Positive(entry) => entry.authenticated_data,
             Self::Negative(entry) => entry.authenticated_data,
@@ -655,7 +655,7 @@ impl CacheEntry {
 
 /// Selects the authoritative `IN`-class SOA record from `authorities` whose
 /// owner encloses `target_name` with the smallest RFC 2308 negative TTL.
-pub(crate) fn select_negative_soa<'a>(
+pub fn select_negative_soa<'a>(
     authorities: &'a [Record],
     target_name: &Name,
 ) -> Option<&'a Record> {
@@ -702,7 +702,7 @@ struct CachedZoneTrust {
 /// positive RRsets, RFC 2308 negative caching, split-DNS scope isolation,
 /// topology-generation invalidation, and RFC 8767 serve-stale fallback.
 #[derive(Clone, Debug)]
-pub(crate) struct DnsCache {
+pub struct DnsCache {
     config: DnsCacheConfig,
     generation: u64,
     lru: BoundedLru<CacheKey, CacheEntry>,
@@ -746,13 +746,13 @@ impl Default for DnsCache {
 impl DnsCache {
     /// Creates an empty cache with the given `config` at topology generation
     /// `0`.
-    pub(crate) fn new(config: DnsCacheConfig) -> Self {
+    pub fn new(config: DnsCacheConfig) -> Self {
         Self::with_generation(config, 0)
     }
 
     /// Creates an empty cache with the given `config` and initial topology
     /// `generation`.
-    pub(crate) fn with_generation(config: DnsCacheConfig, generation: u64) -> Self {
+    pub fn with_generation(config: DnsCacheConfig, generation: u64) -> Self {
         let normalized = config.normalized();
         Self {
             config: normalized,
@@ -774,12 +774,12 @@ impl DnsCache {
     }
 
     /// Returns the normalized cache policy configuration.
-    pub(crate) const fn config(&self) -> DnsCacheConfig {
+    pub const fn config(&self) -> DnsCacheConfig {
         self.config
     }
 
     /// Returns the active topology generation tracked by this cache.
-    pub(crate) const fn generation(&self) -> u64 {
+    pub const fn generation(&self) -> u64 {
         self.generation
     }
 
@@ -789,7 +789,7 @@ impl DnsCache {
     /// `CurrentSystemConfig::generation`).
     ///
     /// Returns `true` if the generation changed and the cache was cleared.
-    pub(crate) fn sync_generation(&mut self, generation: u64) -> bool {
+    pub fn sync_generation(&mut self, generation: u64) -> bool {
         if self.generation == generation {
             return false;
         }
@@ -800,23 +800,23 @@ impl DnsCache {
 
     /// Returns the current number of stored entries (including entries retained
     /// inside an active `stale_grace` window).
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.lru.len()
     }
 
     /// Returns `true` if no entries are currently stored.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.lru.is_empty()
     }
 
     /// Returns the number of currently stored [`CacheRank::Additional`] entries.
     #[cfg(test)]
-    pub(crate) const fn additional_len(&self) -> usize {
+    pub const fn additional_len(&self) -> usize {
         self.additional_entries
     }
 
     /// Removes all entries while preserving `config` and `generation`.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.lru.clear();
         #[cfg(any(
             feature = "dnssec",
@@ -830,7 +830,7 @@ impl DnsCache {
 
     /// Returns the number of cached DNSSEC zone trust entries.
     #[cfg(any(feature = "__fuzz", all(test, not(target_arch = "wasm32"))))]
-    pub(crate) fn zone_trust_len(&self) -> usize {
+    pub fn zone_trust_len(&self) -> usize {
         self.zone_trust.len()
     }
 
@@ -1062,14 +1062,14 @@ impl DnsCache {
 
     /// Removes the entry for `key`, if present, returning `true` if an entry
     /// was evicted.
-    pub(crate) fn invalidate(&mut self, key: &CacheKey) -> bool {
+    pub fn invalidate(&mut self, key: &CacheKey) -> bool {
         self.remove_key(key).is_some()
     }
 
     /// Removes all non-`CNAME` cached entries (`A`, `AAAA`, `SVCB`, `HTTPS`)
     /// at `(name, scope)` (used when an Answer-rank `CNAME` supersedes prior
     /// data per RFC 1034 §3.6.2 and RFC 8767 §7).
-    pub(crate) fn invalidate_non_cname_for_owner(&mut self, name: &Name, scope: &CacheScope) {
+    pub fn invalidate_non_cname_for_owner(&mut self, name: &Name, scope: &CacheScope) {
         for rtype in NON_CNAME_RECORD_TYPES {
             let key = CacheKey::new(name.clone(), rtype, scope.clone());
             self.remove_key(&key);
@@ -1079,7 +1079,7 @@ impl DnsCache {
     /// Evicts all entries whose freshness and serve-stale grace window have
     /// elapsed at `now`, preserving the relative LRU order of remaining
     /// entries. Returns the number of evicted entries.
-    pub(crate) fn purge_expired(&mut self, now: MonoTime) -> usize {
+    pub fn purge_expired(&mut self, now: MonoTime) -> usize {
         if self.last_purge_at == Some(now) {
             return 0;
         }
@@ -1115,7 +1115,7 @@ impl DnsCache {
     /// - Expired entries (`now >= valid_until`) are never returned: if they lie
     ///   within `stale_grace`, they are retained without LRU promotion for
     ///   [`Self::lookup_stale`]; otherwise they are evicted immediately.
-    pub(crate) fn lookup(&mut self, key: &CacheKey, now: MonoTime) -> Option<&CacheEntry> {
+    pub fn lookup(&mut self, key: &CacheKey, now: MonoTime) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
 
@@ -1152,7 +1152,7 @@ impl DnsCache {
     /// Answer-rank or Negative entry, plus a fresh [`CacheRank::Additional`]
     /// entry only if it was referred by `origin` (RFC 2181 §5.4.1, RFC 9460
     /// §§4.3, 5).
-    pub(crate) fn lookup_for_origin(
+    pub fn lookup_for_origin(
         &mut self,
         key: &CacheKey,
         origin: &Name,
@@ -1179,7 +1179,7 @@ impl DnsCache {
     /// `key` visible to canonical lowercase initiating query `origin` without
     /// altering LRU recency or evicting expired entries (used during atomic
     /// staged cached-Additional chain validation).
-    pub(crate) fn peek_for_origin(
+    pub fn peek_for_origin(
         &self,
         key: &CacheKey,
         origin: &Name,
@@ -1193,11 +1193,7 @@ impl DnsCache {
     /// Test-only helper returning any fresh entry regardless of origin so tests
     /// can assert complete absence of poisoned Additional entries.
     #[cfg(test)]
-    pub(crate) fn lookup_any_fresh(
-        &mut self,
-        key: &CacheKey,
-        now: MonoTime,
-    ) -> Option<&CacheEntry> {
+    pub fn lookup_any_fresh(&mut self, key: &CacheKey, now: MonoTime) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
         if entry.is_fresh(now) {
@@ -1221,7 +1217,7 @@ impl DnsCache {
     /// - Expired entries inside `stale_grace` are promoted to MRU and returned.
     /// - Expired entries past `valid_until + stale_grace` (or any expired entry
     ///   when `stale_grace == Duration::ZERO`) are evicted immediately.
-    pub(crate) fn lookup_stale(&mut self, key: &CacheKey, now: MonoTime) -> Option<&CacheEntry> {
+    pub fn lookup_stale(&mut self, key: &CacheKey, now: MonoTime) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
         if !entry.is_answer_rank() {
@@ -1249,7 +1245,7 @@ impl DnsCache {
 
     /// Non-mutating lookup returning a fresh (`now < valid_until`) Answer-rank
     /// entry without altering LRU recency or evicting expired entries.
-    pub(crate) fn peek(&self, key: &CacheKey, now: MonoTime) -> Option<&CacheEntry> {
+    pub fn peek(&self, key: &CacheKey, now: MonoTime) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
         (entry.is_answer_rank() && entry.is_fresh(now)).then_some(entry)
@@ -1267,7 +1263,7 @@ impl DnsCache {
     ///   cached and removes any stale prior entry for `key`.
     /// - Whole-RRset replacement: existing cached data for `key` is replaced
     ///   rather than merged (RFC 2181 §5.4).
-    pub(crate) fn insert_positive(
+    pub fn insert_positive(
         &mut self,
         key: CacheKey,
         input: PositiveEntryInput,
@@ -1280,7 +1276,7 @@ impl DnsCache {
     /// Inserts a validated positive RRset for `key` at `now` with an explicit
     /// IPv6 link-local interface `scope_id` (used for mDNS answers where an
     /// IPv4 or global-IPv6 responder answers with an `fe80::` `AAAA` record).
-    pub(crate) fn insert_positive_with_scope(
+    pub fn insert_positive_with_scope(
         &mut self,
         key: CacheKey,
         input: PositiveEntryInput,
@@ -1308,7 +1304,7 @@ impl DnsCache {
     /// - Never violates CNAME exclusivity against retained Answer-rank entries
     ///   at the same `(name, scope)`.
     /// - Never evicts a retained Answer-rank entry when the cache is full.
-    pub(crate) fn insert_additional_positive(
+    pub fn insert_additional_positive(
         &mut self,
         key: CacheKey,
         mut input: PositiveEntryInput,
@@ -1335,7 +1331,7 @@ impl DnsCache {
     /// `(name, scope)` across `A`, `AAAA`, `CNAME`, `SVCB`, and `HTTPS`
     /// (for example when an authoritative Answer-rank `NXDOMAIN` arrives for
     /// `name`), leaving Answer-rank entries untouched.
-    pub(crate) fn invalidate_additional_for_owner(&mut self, name: &Name, scope: &CacheScope) {
+    pub fn invalidate_additional_for_owner(&mut self, name: &Name, scope: &CacheScope) {
         if self.additional_entries == 0 {
             return;
         }
@@ -1353,7 +1349,7 @@ impl DnsCache {
     /// Returns `true` if `DnsCache` currently holds any **fresh** trusted
     /// Answer-rank `NXDOMAIN` entry at `(name, scope)` across `A`, `AAAA`,
     /// `CNAME`, `SVCB`, or `HTTPS` (RFC 2308 §2.1).
-    pub(crate) fn has_fresh_answer_rank_nxdomain_for_owner(
+    pub fn has_fresh_answer_rank_nxdomain_for_owner(
         &self,
         name: &Name,
         scope: &CacheScope,
@@ -1371,7 +1367,7 @@ impl DnsCache {
     /// Returns `true` if `DnsCache` currently holds a **fresh** Answer-rank
     /// entry that conflicts with accepting a lower-rank Additional-section
     /// record for `key` (RFC 2181 §5.4.1, RFC 1034 §3.6.2, RFC 2308 §2.1).
-    pub(crate) fn has_fresh_answer_rank_conflict(&self, key: &CacheKey, now: MonoTime) -> bool {
+    pub fn has_fresh_answer_rank_conflict(&self, key: &CacheKey, now: MonoTime) -> bool {
         self.check_answer_rank_conflict(key, now, ConflictWindow::FreshOnly)
     }
 
@@ -1379,11 +1375,7 @@ impl DnsCache {
     /// stale-grace) Answer-rank or negative entry that prevents caching a
     /// lower-rank Additional-section record for `key` (RFC 2181 §5.4.1,
     /// RFC 1034 §3.6.2, RFC 2308 §2.1, RFC 8767 §7).
-    pub(crate) fn additional_conflicts_with_answer_rank(
-        &self,
-        key: &CacheKey,
-        now: MonoTime,
-    ) -> bool {
+    pub fn additional_conflicts_with_answer_rank(&self, key: &CacheKey, now: MonoTime) -> bool {
         self.check_answer_rank_conflict(key, now, ConflictWindow::RetainedSlots)
     }
 
@@ -1515,7 +1507,7 @@ impl DnsCache {
     /// as well as conflicting lower-rank Additional entries (`CNAME` vs
     /// non-`CNAME`) at `(key.name(), key.scope())`, leaving all Answer-rank and
     /// negative entries untouched.
-    pub(crate) fn evict_additional_for_key_and_conflicts(&mut self, key: &CacheKey) {
+    pub fn evict_additional_for_key_and_conflicts(&mut self, key: &CacheKey) {
         if self.additional_entries == 0 {
             return;
         }
@@ -1646,7 +1638,7 @@ impl DnsCache {
     /// - If SOA validation fails or the computed TTL is zero, does not cache
     ///   and removes any stale prior entry for `key` (and, when trusted,
     ///   invalidates contradicted lower-rank Additional entries).
-    pub(crate) fn insert_negative(
+    pub fn insert_negative(
         &mut self,
         key: CacheKey,
         input: NegativeEntryInput<'_>,
@@ -1733,7 +1725,7 @@ impl DnsCache {
     /// and [`DnsCacheConfig::max_negative_ttl`], marks
     /// `trust_negative_responses = true` and `authenticated_data = false`, and
     /// evicts any contradicted lower-rank Additional CNAME entry.
-    pub(crate) fn insert_mdns_nsec_negative(
+    pub fn insert_mdns_nsec_negative(
         &mut self,
         name: Name,
         rtype: RecordType,
@@ -1781,7 +1773,7 @@ impl DnsCache {
 /// module boundaries or `.await` points.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
-pub(crate) struct SharedDnsCache {
+pub struct SharedDnsCache {
     inner: parking_lot::Mutex<DnsCache>,
 }
 
@@ -1795,13 +1787,13 @@ impl Default for SharedDnsCache {
 #[cfg(not(target_arch = "wasm32"))]
 impl SharedDnsCache {
     /// Creates a new shared DNS cache with `config` at topology generation `0`.
-    pub(crate) fn new(config: DnsCacheConfig) -> Self {
+    pub fn new(config: DnsCacheConfig) -> Self {
         Self::with_generation(config, 0)
     }
 
     /// Creates a new shared DNS cache with `config` and initial topology
     /// `generation`.
-    pub(crate) fn with_generation(config: DnsCacheConfig, generation: u64) -> Self {
+    pub fn with_generation(config: DnsCacheConfig, generation: u64) -> Self {
         Self {
             inner: parking_lot::Mutex::new(DnsCache::with_generation(config, generation)),
         }
@@ -1809,65 +1801,65 @@ impl SharedDnsCache {
 
     /// Executes a short synchronous closure against the underlying [`DnsCache`]
     /// without exposing the lock guard outside this owner.
-    pub(crate) fn with_cache<R>(&self, f: impl FnOnce(&mut DnsCache) -> R) -> R {
+    pub fn with_cache<R>(&self, f: impl FnOnce(&mut DnsCache) -> R) -> R {
         let mut guard = self.inner.lock();
         f(&mut guard)
     }
 
     /// Returns the normalized cache configuration.
-    pub(crate) fn config(&self) -> DnsCacheConfig {
+    pub fn config(&self) -> DnsCacheConfig {
         self.inner.lock().config()
     }
 
     /// Returns the currently tracked topology generation.
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.inner.lock().generation()
     }
 
     /// Synchronizes topology `generation`, clearing all entries if changed.
-    pub(crate) fn sync_generation(&self, generation: u64) -> bool {
+    pub fn sync_generation(&self, generation: u64) -> bool {
         self.inner.lock().sync_generation(generation)
     }
 
     /// Returns the current number of stored entries.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.inner.lock().len()
     }
 
     /// Returns `true` if the cache holds no entries.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.inner.lock().is_empty()
     }
 
     /// Clears all entries while preserving `config` and `generation`.
-    pub(crate) fn clear(&self) {
+    pub fn clear(&self) {
         self.inner.lock().clear();
     }
 
     /// Removes the entry for `key`, if present.
-    pub(crate) fn invalidate(&self, key: &CacheKey) -> bool {
+    pub fn invalidate(&self, key: &CacheKey) -> bool {
         self.inner.lock().invalidate(key)
     }
 
     /// Evicts all entries past freshness and `stale_grace` at `now`.
-    pub(crate) fn purge_expired(&self, now: MonoTime) -> usize {
+    pub fn purge_expired(&self, now: MonoTime) -> usize {
         self.inner.lock().purge_expired(now)
     }
 
     /// Looks up a fresh (`now < valid_until`) entry for `key`, returning an
     /// owned clone after releasing the internal lock.
-    pub(crate) fn lookup(&self, key: &CacheKey, now: MonoTime) -> Option<CacheEntry> {
+    pub fn lookup(&self, key: &CacheKey, now: MonoTime) -> Option<CacheEntry> {
         self.inner.lock().lookup(key, now).cloned()
     }
 
     /// Looks up an expired entry inside the RFC 8767 serve-stale grace window,
     /// returning an owned clone after releasing the internal lock.
-    pub(crate) fn lookup_stale(&self, key: &CacheKey, now: MonoTime) -> Option<CacheEntry> {
+    pub fn lookup_stale(&self, key: &CacheKey, now: MonoTime) -> Option<CacheEntry> {
         self.inner.lock().lookup_stale(key, now).cloned()
     }
 
     /// Inserts a validated positive RRset for `key` at `now`.
-    pub(crate) fn insert_positive(
+    pub fn insert_positive(
         &self,
         key: CacheKey,
         input: PositiveEntryInput,
@@ -1877,7 +1869,7 @@ impl SharedDnsCache {
     }
 
     /// Inserts a negative (`NXDOMAIN` or `NODATA`) entry for `key` at `now`.
-    pub(crate) fn insert_negative(
+    pub fn insert_negative(
         &self,
         key: CacheKey,
         input: NegativeEntryInput<'_>,

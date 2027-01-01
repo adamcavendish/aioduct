@@ -2,11 +2,11 @@ use super::message::MAX_DNS_MESSAGE_LEN;
 use crate::dns::{DnsError, DnsWireKind};
 
 /// Length in octets of the DNS-over-TCP message length prefix (RFC 1035 §4.2.2).
-pub(crate) const TCP_LENGTH_PREFIX_LEN: usize = 2;
+pub const TCP_LENGTH_PREFIX_LEN: usize = 2;
 
 /// Outcome of attempting to decode one DNS-over-TCP frame from a byte buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TcpFrameDecode<'a> {
+pub enum TcpFrameDecode<'a> {
     /// More bytes are needed before a complete frame is available.
     Incomplete { needed: usize },
     /// A complete DNS message payload was decoded; advance the read buffer by
@@ -19,7 +19,7 @@ pub(crate) enum TcpFrameDecode<'a> {
 /// Encode `payload` with its 2-byte big-endian DNS-over-TCP length prefix into
 /// a single contiguous buffer so callers can write length and message together
 /// (RFC 1035 §4.2.2, RFC 7766 §8).
-pub(crate) fn encode_tcp_frame(payload: &[u8]) -> Result<Vec<u8>, DnsError> {
+pub fn encode_tcp_frame(payload: &[u8]) -> Result<Vec<u8>, DnsError> {
     let mut out = Vec::with_capacity(TCP_LENGTH_PREFIX_LEN.saturating_add(payload.len()));
     encode_tcp_frame_into(payload, &mut out)?;
     Ok(out)
@@ -27,7 +27,7 @@ pub(crate) fn encode_tcp_frame(payload: &[u8]) -> Result<Vec<u8>, DnsError> {
 
 /// Append a 2-byte big-endian length prefix and `payload` into `out`
 /// (RFC 1035 §4.2.2, RFC 7766 §8).
-pub(crate) fn encode_tcp_frame_into(payload: &[u8], out: &mut Vec<u8>) -> Result<(), DnsError> {
+pub fn encode_tcp_frame_into(payload: &[u8], out: &mut Vec<u8>) -> Result<(), DnsError> {
     //= references/rfc/rfc7766.txt#section-8
     //# DNS clients and servers SHOULD pass the two-octet length field, and
     //# the message described by that length field, to the TCP layer at the
@@ -50,7 +50,7 @@ pub(crate) fn encode_tcp_frame_into(payload: &[u8], out: &mut Vec<u8>) -> Result
 
 /// Decode one length-prefixed DNS-over-TCP frame from the front of `buf`
 /// (RFC 1035 §4.2.2, RFC 7766 §8).
-pub(crate) fn decode_tcp_frame(buf: &[u8]) -> TcpFrameDecode<'_> {
+pub fn decode_tcp_frame(buf: &[u8]) -> TcpFrameDecode<'_> {
     if buf.len() < TCP_LENGTH_PREFIX_LEN {
         return TcpFrameDecode::Incomplete {
             needed: TCP_LENGTH_PREFIX_LEN - buf.len(),

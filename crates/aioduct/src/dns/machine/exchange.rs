@@ -39,7 +39,7 @@ use crate::dns::{DnsError, DnsQuicKind, DnsResponseMismatchKind};
 ///
 /// Production drivers supply cryptographic entropy; deterministic tests and
 /// Miri runs use [`SeededDnsRng`].
-pub(crate) trait DnsRng {
+pub trait DnsRng {
     /// Generate a 16-bit random value (used for DNS transaction IDs).
     fn next_u16(&mut self) -> Result<u16, DnsError>;
     /// Generate a 64-bit random value (used for DNS 0x20 case entropy).
@@ -52,13 +52,13 @@ pub(crate) trait DnsRng {
 /// Not cryptographically secure; network drivers must inject a cryptographic
 /// [`DnsRng`] implementation for live traffic.
 #[derive(Clone, Debug)]
-pub(crate) struct SeededDnsRng {
+pub struct SeededDnsRng {
     inner: SplitMix64,
 }
 
 impl SeededDnsRng {
     /// Create a new deterministic RNG seeded with `seed`.
-    pub(crate) const fn new(seed: u64) -> Self {
+    pub const fn new(seed: u64) -> Self {
         Self {
             inner: SplitMix64::new(seed),
         }
@@ -77,7 +77,7 @@ impl DnsRng for SeededDnsRng {
 
 /// Apply DNS 0x20 ASCII case randomization to `name` using fresh bits from
 /// `rng`, preserving exact wire structure and non-alphabetic octets.
-pub(crate) fn randomize_name_case(
+pub fn randomize_name_case(
     name: &Name,
     rng: &mut (impl DnsRng + ?Sized),
 ) -> Result<Name, DnsError> {
@@ -104,27 +104,27 @@ pub(crate) fn randomize_name_case(
 
 /// Configuration for a single-query Sans-IO DNS exchange.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ExchangeConfig {
+pub struct ExchangeConfig {
     /// Resolver options (`timeout`, `attempts`, `rotate`, `edns0`, `use_vc`,
     /// `trust_ad`).
-    pub(crate) options: LookupOptions,
+    pub options: LookupOptions,
     /// Randomize ASCII letter case on outbound QNAMEs (DNS 0x20) and enforce
     /// exact-case echo on responses (default `true`).
-    pub(crate) use_0x20: bool,
+    pub use_0x20: bool,
     /// Set the EDNS0 `DO` (DNSSEC OK) bit on outbound OPT records (default
     /// `false`).
-    pub(crate) dnssec_ok: bool,
+    pub dnssec_ok: bool,
     /// Enable client-side DNSSEC validation wire semantics on non-mDNS
     /// queries: always emit EDNS0 `DO=1` + `CD=1` (RFC 4035 §§3.2.1–3.2.2),
     /// omit `AD` and never downgrade past EDNS0 on `FORMERR`/`BADVERS`/`NOTIMP`,
     /// allow RFC 6672 `YXDOMAIN` responses to reach the validator, and treat
     /// server failures as cryptographically protected per RFC 9460 §3.1.
-    pub(crate) dnssec_validating: bool,
+    pub dnssec_validating: bool,
     /// Wire encoding/decoding mode (default [`WireMode::Unicast`]).
-    pub(crate) wire_mode: WireMode,
+    pub wire_mode: WireMode,
     /// Advertised EDNS0 UDP payload size in octets (default `1232`; clamped up
     /// to `512` per RFC 6891 §6.2.3).
-    pub(crate) edns_udp_payload_size: u16,
+    pub edns_udp_payload_size: u16,
 }
 
 impl Default for ExchangeConfig {
@@ -137,7 +137,7 @@ impl ExchangeConfig {
     /// Construct an [`ExchangeConfig`] from [`LookupOptions`] with safe
     /// defaults (`use_0x20: true`, `dnssec_ok: false`, `WireMode::Unicast`,
     /// `edns_udp_payload_size: 1232`).
-    pub(crate) fn from_options(options: LookupOptions) -> Self {
+    pub fn from_options(options: LookupOptions) -> Self {
         Self {
             options,
             use_0x20: true,
@@ -151,7 +151,7 @@ impl ExchangeConfig {
 
 /// Transport protocol to use when executing an [`ExchangeAction::SendQuery`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum QueryTransport {
+pub enum QueryTransport {
     /// Standard DNS over UDP (RFC 1035 §4.2.1).
     Udp,
     /// DNS over TCP (RFC 1035 §4.2.2, RFC 7766); stream drivers apply 2-byte
@@ -183,7 +183,7 @@ pub(crate) enum QueryTransport {
 
 impl QueryTransport {
     /// Return the discriminant [`QueryTransportKind`] for this transport.
-    pub(crate) fn kind(&self) -> QueryTransportKind {
+    pub fn kind(&self) -> QueryTransportKind {
         match self {
             Self::Udp => QueryTransportKind::Udp,
             Self::Tcp => QueryTransportKind::Tcp,
@@ -196,13 +196,13 @@ impl QueryTransport {
     }
 
     /// Returns `true` for connectionless datagram transports (`Udp`, `Mdns`).
-    pub(crate) fn is_datagram(&self) -> bool {
+    pub fn is_datagram(&self) -> bool {
         self.kind().is_datagram()
     }
 
     /// Returns `true` for connected stream/request-response transports
     /// (`Tcp`, `DoT`, `DoH`, `DoH3`, `DoQ`).
-    pub(crate) fn is_stream(&self) -> bool {
+    pub fn is_stream(&self) -> bool {
         self.kind().is_stream()
     }
 
@@ -210,7 +210,7 @@ impl QueryTransport {
     /// unambiguous query/response correlation with DNS Message ID `0` and
     /// without DNS 0x20 QNAME case randomization (DoH and DoH3 per RFC 8484
     /// §4.1; DoQ per RFC 9250 §4.2.1).
-    pub(crate) const fn uses_zero_message_id(&self) -> bool {
+    pub const fn uses_zero_message_id(&self) -> bool {
         matches!(
             self,
             Self::DoH { .. } | Self::DoH3 { .. } | Self::DoQ { .. }
@@ -262,7 +262,7 @@ impl QueryTransport {
 
 /// Tag identifying which transport delivered a response or transport error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum QueryTransportKind {
+pub enum QueryTransportKind {
     Udp,
     Tcp,
     DoT,
@@ -274,55 +274,55 @@ pub(crate) enum QueryTransportKind {
 
 impl QueryTransportKind {
     /// Returns `true` for connectionless datagram transports (`Udp`, `Mdns`).
-    pub(crate) const fn is_datagram(self) -> bool {
+    pub const fn is_datagram(self) -> bool {
         matches!(self, Self::Udp | Self::Mdns)
     }
 
     /// Returns `true` for connected stream/request-response transports
     /// (`Tcp`, `DoT`, `DoH`, `DoH3`, `DoQ`).
-    pub(crate) const fn is_stream(self) -> bool {
+    pub const fn is_stream(self) -> bool {
         !self.is_datagram()
     }
 }
 
 /// Validated response produced by a completed [`ExchangeMachine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ExchangeResponse {
+pub struct ExchangeResponse {
     /// Decoded and RFC 5452-validated DNS response message.
-    pub(crate) message: Message,
+    pub message: Message,
     /// Upstream server that answered (preserving `trust_negative_responses`).
-    pub(crate) server: NameServer,
+    pub server: NameServer,
     /// Concrete sender socket address that delivered this response (equals
     /// `server.addr` for unicast transports; carries the responder's unicast
     /// address including any IPv6 `scope_id` for Multicast DNS).
-    pub(crate) responder_addr: SocketAddr,
+    pub responder_addr: SocketAddr,
     /// Resolved IPv6 interface `scope_id` for link-local `fe80::` answers
     /// returned over Multicast DNS (`0` when unavailable, ambiguous, or
     /// non-mDNS).
-    pub(crate) responder_scope_id: u32,
+    pub responder_scope_id: u32,
     /// Measured round-trip time of the successful transmission.
-    pub(crate) rtt: Duration,
+    pub rtt: Duration,
     /// `true` if the response arrived over plain DNS-over-TCP.
-    pub(crate) used_tcp: bool,
+    pub used_tcp: bool,
     /// `true` if an EDNS0 OPT record was advertised on the query that elicited
     /// this response.
-    pub(crate) edns0_used: bool,
+    pub edns0_used: bool,
     /// HTTP `Age` header value in seconds reported on a DoH response (`0` for
     /// non-DoH or unaged responses). When `dnssec_validating` is active, RR
     /// TTLs are aged immediately while `SOA` `MINIMUM` aging is deferred until
     /// after cryptographic verification completes.
-    pub(crate) age_secs: u32,
+    pub age_secs: u32,
     /// Fatal failure observed on a sibling protected server while retaining an
     /// untrusted negative fallback under `dnssec_validating`. If the fallback
     /// validates `Secure`, cryptographic proof supersedes this failure; if it
     /// validates `Insecure`, `ValidatedExchange` fails closed with this error
     /// per RFC 9460 §3.1.
-    pub(crate) suppressed_protected_failure: Option<Box<(SocketAddr, DnsError)>>,
+    pub suppressed_protected_failure: Option<Box<(SocketAddr, DnsError)>>,
     /// Per-server failed attempt counts accumulated before this response
     /// arrived under `dnssec_validating`, so failover after a `Bogus` verdict
     /// deducts already-consumed attempts instead of retrying dead servers past
     /// their configured attempt budget (`None` when zero prior attempts failed).
-    pub(crate) failed_server_attempts: Option<Box<[(NameServer, u8)]>>,
+    pub failed_server_attempts: Option<Box<[(NameServer, u8)]>>,
 }
 
 /// Dual monotonic timestamps separating per-lookup execution timers from
@@ -338,15 +338,15 @@ pub(crate) struct ExchangeResponse {
 /// When a resolver is bound to a single runtime (`DnsResolver<R>`), both fields
 /// carry the exact same `MonoTime` sampled from one clock read ([`Self::same`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LookupTime {
-    pub(crate) execution: MonoTime,
-    pub(crate) store: MonoTime,
+pub struct LookupTime {
+    pub execution: MonoTime,
+    pub store: MonoTime,
 }
 
 impl LookupTime {
     /// Constructs a [`LookupTime`] where both execution and persistent store
     /// share the same monotonic timestamp.
-    pub(crate) const fn same(now: MonoTime) -> Self {
+    pub const fn same(now: MonoTime) -> Self {
         Self {
             execution: now,
             store: now,
@@ -357,7 +357,7 @@ impl LookupTime {
 /// Action emitted by [`ExchangeMachine::start`] or
 /// [`ExchangeMachine::handle_event`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ExchangeAction {
+pub enum ExchangeAction {
     /// Transmit raw DNS wire `packet` (unframed; stream drivers apply 2-byte
     /// TCP length framing) to `server` via `transport`, waiting until
     /// `deadline` (in the lookup's `execution` clock domain).
@@ -373,7 +373,7 @@ pub(crate) enum ExchangeAction {
 
 /// I/O or timer event fed into [`ExchangeMachine::handle_event`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ExchangeEvent<'a> {
+pub enum ExchangeEvent<'a> {
     /// A raw DNS wire message (deframed for stream transports) arrived from
     /// `from` over `transport` at `now`.
     Response {
@@ -448,7 +448,7 @@ enum MachineState {
 
 /// Pure Sans-IO state machine for one `(QNAME, QTYPE, QCLASS)` DNS exchange.
 #[derive(Debug)]
-pub(crate) struct ExchangeMachine {
+pub struct ExchangeMachine {
     name: Name,
     qtype: RecordType,
     qclass: DnsClass,
@@ -473,7 +473,7 @@ pub(crate) struct ExchangeMachine {
 impl ExchangeMachine {
     /// Create a new idle exchange state machine for `(name, qtype, qclass)`
     /// against `servers` under `config` and optional overall `deadline`.
-    pub(crate) fn new(
+    pub fn new(
         name: Name,
         qtype: RecordType,
         qclass: DnsClass,
@@ -511,13 +511,13 @@ impl ExchangeMachine {
     }
 
     /// Returns `true` once the exchange has reached a terminal state.
-    pub(crate) fn is_complete(&self) -> bool {
+    pub fn is_complete(&self) -> bool {
         matches!(self.state, MachineState::Completed)
     }
 
     /// Start the exchange at `now`, returning the first [`ExchangeAction`]
     /// (`SendQuery` or immediate `Complete`).
-    pub(crate) fn start(
+    pub fn start(
         &mut self,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
@@ -545,7 +545,7 @@ impl ExchangeMachine {
     /// Returns `None` when the event is ignored (for example, a spoofed or
     /// malformed UDP packet, a stale event from an earlier server, or any
     /// event delivered after completion) so the driver continues waiting.
-    pub(crate) fn handle_event(
+    pub fn handle_event(
         &mut self,
         event: ExchangeEvent<'_>,
         tracker: &mut ServerTracker,

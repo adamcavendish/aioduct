@@ -1,49 +1,51 @@
 //! DNSSEC cryptographic algorithm registry, DS digest selection, RFC 3110
 //! RSA public key parsing, and backend-neutral [`DnssecCrypto`] trait.
 
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use crate::dns::wire::DsRecord;
 
 /// DNSSEC signing algorithm 8: `RSASHA256` (RFC 5702 §2.1, RFC 8624 §3.1 MUST).
-pub(crate) const DNSSEC_ALG_RSASHA256: u8 = 8;
+pub const DNSSEC_ALG_RSASHA256: u8 = 8;
 
 /// DNSSEC signing algorithm 10: `RSASHA512` (RFC 5702 §2.2, RFC 8624 §3.1 MUST).
-pub(crate) const DNSSEC_ALG_RSASHA512: u8 = 10;
+pub const DNSSEC_ALG_RSASHA512: u8 = 10;
 
 /// DNSSEC signing algorithm 13: `ECDSAP256SHA256` (RFC 6605 §4, RFC 8624 §3.1 MUST).
-pub(crate) const DNSSEC_ALG_ECDSAP256SHA256: u8 = 13;
+pub const DNSSEC_ALG_ECDSAP256SHA256: u8 = 13;
 
 /// DNSSEC signing algorithm 14: `ECDSAP384SHA384` (RFC 6605 §4, RFC 8624 §3.1 RECOMMENDED).
-pub(crate) const DNSSEC_ALG_ECDSAP384SHA384: u8 = 14;
+pub const DNSSEC_ALG_ECDSAP384SHA384: u8 = 14;
 
 /// DNSSEC signing algorithm 15: `ED25519` (RFC 8080 §5, RFC 8624 §3.1 RECOMMENDED).
-pub(crate) const DNSSEC_ALG_ED25519: u8 = 15;
+pub const DNSSEC_ALG_ED25519: u8 = 15;
 
 /// DS digest type 1: `SHA-1` (RFC 4034 §5.1.3, RFC 8624 §3.3; ignored when a
 /// stronger supported DS digest type is present per RFC 4509 §3).
-pub(crate) const DS_DIGEST_SHA1: u8 = 1;
+pub const DS_DIGEST_SHA1: u8 = 1;
 
 /// DS digest type 2: `SHA-256` (RFC 4509 §2, RFC 8624 §3.3 MUST).
-pub(crate) const DS_DIGEST_SHA256: u8 = 2;
+pub const DS_DIGEST_SHA256: u8 = 2;
 
 /// DS digest type 4: `SHA-384` (RFC 6605 §2, RFC 8624 §3.3 RECOMMENDED).
-pub(crate) const DS_DIGEST_SHA384: u8 = 4;
+pub const DS_DIGEST_SHA384: u8 = 4;
 
 /// Minimum RSA public-key modulus length accepted for DNSSEC verification
 /// (`1024` bits; accepts real-world 1024-bit ZSKs while rejecting weak 512-bit
 /// factored keys).
-pub(crate) const RSA_MIN_MODULUS_BITS: usize = 1024;
+pub const RSA_MIN_MODULUS_BITS: usize = 1024;
 
 /// Maximum RSA public-key modulus and exponent bit length accepted for DNSSEC
 /// verification (`4096` bits per RFC 3110 §2 and RFC 5702 §§2.1–2.2).
-pub(crate) const RSA_MAX_MODULUS_BITS: usize = 4096;
+pub const RSA_MAX_MODULUS_BITS: usize = 4096;
 
 /// Wildcard label octet slice (`"*"`) shared across NSEC/NSEC3 wildcard proofs.
-pub(crate) const WILDCARD_LABEL: &[u8] = b"*";
+pub const WILDCARD_LABEL: &[u8] = b"*";
 
 /// Stack-allocated DS cryptographic digest (20, 32, or 48 octets) avoiding
 /// heap allocations during per-key `DS` matching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DsDigest {
+pub enum DsDigest {
     /// 20-octet SHA-1 digest.
     Sha1([u8; 20]),
     /// 32-octet SHA-256 digest.
@@ -54,7 +56,7 @@ pub(crate) enum DsDigest {
 
 impl DsDigest {
     /// Borrow the raw digest octets.
-    pub(crate) fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(&self) -> &[u8] {
         match self {
             Self::Sha1(bytes) => bytes,
             Self::Sha256(bytes) => bytes,
@@ -66,7 +68,7 @@ impl DsDigest {
 /// Supported Delegation Signer (`DS`) digest algorithms (RFC 4034 §5.1.3,
 /// RFC 4509 §2, RFC 6605 §2, RFC 8624 §3.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum DsDigestAlgorithm {
+pub enum DsDigestAlgorithm {
     /// SHA-1 (`1`, 20 octets; ignored when a SHA-2 DS is present per RFC 4509 §3).
     Sha1,
     /// SHA-256 (`2`, 32 octets).
@@ -77,7 +79,7 @@ pub(crate) enum DsDigestAlgorithm {
 
 impl DsDigestAlgorithm {
     /// Parse a wire `DS` `Digest Type` code into a supported digest algorithm.
-    pub(crate) const fn from_u8(code: u8) -> Option<Self> {
+    pub const fn from_u8(code: u8) -> Option<Self> {
         //= references/rfc/rfc8624.txt#section-3.3
         //# | 1      | SHA-1           | MUST NOT          | MUST              |
         //# | 2      | SHA-256         | MUST              | MUST              |
@@ -93,12 +95,12 @@ impl DsDigestAlgorithm {
 
     /// Return `true` for SHA-2 family DS digests (`SHA-256` and `SHA-384`),
     /// which take precedence over `SHA-1` per RFC 4509 §§3, 6.1.
-    pub(crate) const fn is_sha2(self) -> bool {
+    pub const fn is_sha2(self) -> bool {
         matches!(self, Self::Sha256 | Self::Sha384)
     }
 
     /// Return a dense `0..3` array index for per-key digest memoization.
-    pub(crate) const fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             Self::Sha1 => 0,
             Self::Sha256 => 1,
@@ -109,7 +111,7 @@ impl DsDigestAlgorithm {
     /// Compute the stack-allocated RFC 4034 §5.1.4 / RFC 4509 §2.1 /
     /// RFC 6605 §2 DS digest `H(canonical_owner_wire || DNSKEY_RDATA)` from
     /// pre-assembled `input` using `crypto`.
-    pub(crate) fn compute(self, crypto: &dyn DnssecCrypto, input: &[u8]) -> DsDigest {
+    pub fn compute(self, crypto: &dyn DnssecCrypto, input: &[u8]) -> DsDigest {
         //= references/rfc/rfc4034.txt#section-5.1.4
         //# digest = digest_algorithm( DNSKEY owner name | DNSKEY RDATA);
         //#
@@ -136,7 +138,7 @@ impl DsDigestAlgorithm {
 /// Supported DNSSEC signing algorithms (RFC 5702, RFC 6605, RFC 8080,
 /// RFC 8624 §3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum SigningAlgorithm {
+pub enum SigningAlgorithm {
     /// `RSASHA256` (`8`, RFC 5702 §2.1, RFC 8624 §3.1 MUST).
     RsaSha256,
     /// `RSASHA512` (`10`, RFC 5702 §2.2, RFC 8624 §3.1 MUST).
@@ -151,7 +153,7 @@ pub(crate) enum SigningAlgorithm {
 
 impl SigningAlgorithm {
     /// Parse a wire DNSSEC algorithm number into a supported signing algorithm.
-    pub(crate) const fn from_u8(algorithm: u8) -> Option<Self> {
+    pub const fn from_u8(algorithm: u8) -> Option<Self> {
         //= references/rfc/rfc8624.txt#section-3.1
         //# | 1      | RSAMD5             | MUST NOT        | MUST NOT          |
         //# | 3      | DSA                | MUST NOT        | MUST NOT          |
@@ -202,23 +204,23 @@ impl SigningAlgorithm {
 
 /// Return `true` if `algorithm` is a supported DNSSEC signing algorithm
 /// (`RSASHA256`, `RSASHA512`, `ECDSAP256SHA256`, `ECDSAP384SHA384`, `ED25519`).
-pub(crate) const fn is_supported_signing_algorithm(algorithm: u8) -> bool {
+pub const fn is_supported_signing_algorithm(algorithm: u8) -> bool {
     SigningAlgorithm::from_u8(algorithm).is_some()
 }
 
 /// Supported `DS` record paired with its already-validated [`DsDigestAlgorithm`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SelectedDs<'a> {
+pub struct SelectedDs<'a> {
     /// Borrowed `DS` record from the authenticated `DS` RRset or trust anchor store.
-    pub(crate) record: &'a DsRecord,
+    pub record: &'a DsRecord,
     /// Validated digest algorithm parsed from `record.digest_type`.
-    pub(crate) digest_alg: DsDigestAlgorithm,
+    pub digest_alg: DsDigestAlgorithm,
 }
 
 /// Outcome of filtering an authenticated `DS` RRset per RFC 6840 §5.2 and
 /// RFC 4509 §3.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DsSelection<'a> {
+pub enum DsSelection<'a> {
     /// At least one supported `(algorithm, digest_type)` DS record was found
     /// (with SHA-1 DS records excluded whenever SHA-256 or SHA-384 DS records
     /// are present).
@@ -233,7 +235,7 @@ pub(crate) enum DsSelection<'a> {
 /// unsupported signing algorithms and unsupported DS digest algorithms) and
 /// RFC 4509 §3 / §6.1 (ignore SHA-1 DS records whenever stronger SHA-256 or
 /// SHA-384 DS records are present to prevent digest downgrade attacks).
-pub(crate) fn select_preferred_ds_records<'a, I>(ds_rrset: I) -> DsSelection<'a>
+pub fn select_preferred_ds_records<'a, I>(ds_rrset: I) -> DsSelection<'a>
 where
     I: IntoIterator<Item = &'a DsRecord>,
 {
@@ -307,7 +309,7 @@ fn big_endian_bit_len(bytes: &[u8]) -> Option<usize> {
 /// - exponent bit length `<= 4096` bits (RFC 3110 §2),
 /// - modulus bit length within `RSA_MIN_MODULUS_BITS..=RSA_MAX_MODULUS_BITS`
 ///   (`1024..=4096` bits; RFC 5702 §2.2 and intentional 1024-bit floor on §2.1).
-pub(crate) fn parse_rsa_dnskey_components(public_key: &[u8]) -> Option<(&[u8], &[u8])> {
+pub fn parse_rsa_dnskey_components(public_key: &[u8]) -> Option<(&[u8], &[u8])> {
     let &first = public_key.first()?;
     let (exp_start, exp_len) = if first == 0 {
         let hi = *public_key.get(1)?;
@@ -351,7 +353,7 @@ pub(crate) fn parse_rsa_dnskey_components(public_key: &[u8]) -> Option<(&[u8], &
 
 /// Outcome of a single cryptographic signature verification attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SignatureVerifyOutcome {
+pub enum SignatureVerifyOutcome {
     /// Cryptographic signature verified cleanly.
     Valid,
     /// Cryptographic signature did not verify against the key and message.
@@ -368,7 +370,7 @@ pub(crate) enum SignatureVerifyOutcome {
 /// Production code implements this via `DefaultDnssecCrypto` (backed by
 /// `ring` under `rustls-ring` or `aws-lc-rs` under `rustls-aws-lc-rs`), while
 /// Miri and fuzz tests inject deterministic pure-Rust implementations.
-pub(crate) trait DnssecCrypto: Send + Sync + 'static {
+pub trait DnssecCrypto: Send + Sync + 'static {
     /// Compute the 20-byte SHA-1 digest of `data` (used for NSEC3 hash
     /// algorithm 1 and legacy DS digest type 1).
     fn sha1(&self, data: &[u8]) -> [u8; 20];
@@ -391,7 +393,7 @@ pub(crate) trait DnssecCrypto: Send + Sync + 'static {
 }
 
 /// Constant-time byte-slice equality for cryptographic digest comparisons.
-pub(crate) fn ct_eq(lhs: &[u8], rhs: &[u8]) -> bool {
+pub fn ct_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     if lhs.len() != rhs.len() {
         return false;
     }
@@ -471,14 +473,14 @@ pub(super) fn pure_sha1(data: &[u8]) -> [u8; 20] {
 /// libFuzzer harness: real pure-Rust SHA-1 / SHA-256 digests with tagged
 /// SHA-256 signatures (optional permissive accept mode for fuzzing).
 #[cfg(any(test, feature = "__fuzz"))]
-pub(crate) struct MockDnssecCrypto {
+pub struct MockDnssecCrypto {
     #[cfg(feature = "__fuzz")]
     accept_all_supported: bool,
 }
 
 #[cfg(any(test, feature = "__fuzz"))]
 impl MockDnssecCrypto {
-    pub(crate) const fn strict() -> Self {
+    pub const fn strict() -> Self {
         Self {
             #[cfg(feature = "__fuzz")]
             accept_all_supported: false,
@@ -486,7 +488,7 @@ impl MockDnssecCrypto {
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) const fn permissive() -> Self {
+    pub const fn permissive() -> Self {
         Self {
             accept_all_supported: true,
         }
@@ -501,7 +503,7 @@ impl MockDnssecCrypto {
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn sign(algorithm: u8, public_key: &[u8], signed_data: &[u8]) -> Vec<u8> {
+    pub fn sign(algorithm: u8, public_key: &[u8], signed_data: &[u8]) -> Vec<u8> {
         Self::compute_mock_tag(algorithm, public_key, signed_data).to_vec()
     }
 }

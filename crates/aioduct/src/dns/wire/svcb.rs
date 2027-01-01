@@ -14,7 +14,7 @@ use super::record::RecordType;
 use crate::dns::{DnsError, DnsRdataLengthExpectation, DnsWireKind};
 
 /// Reserved `SvcParamKey` code point `"Invalid key"` (RFC 9460 §14.3.2).
-pub(crate) const INVALID_SVC_PARAM_KEY: u16 = 65_535;
+pub const INVALID_SVC_PARAM_KEY: u16 = 65_535;
 
 /// Start of the IANA Private Use `SvcParamKey` range (RFC 9460 §14.3.2).
 const PRIVATE_USE_KEY_START: u16 = 65_280;
@@ -25,35 +25,35 @@ const PRIVATE_USE_KEY_START: u16 = 65_280;
 /// Orders strictly by numeric wire value so ascending key invariants match
 /// `Ord` directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct SvcParamKey(u16);
+pub struct SvcParamKey(u16);
 
 impl SvcParamKey {
     /// Key `0`: `mandatory` (RFC 9460 §8).
-    pub(crate) const MANDATORY: Self = Self(0);
+    pub const MANDATORY: Self = Self(0);
     /// Key `1`: `alpn` (RFC 9460 §7.1).
-    pub(crate) const ALPN: Self = Self(1);
+    pub const ALPN: Self = Self(1);
     /// Key `2`: `no-default-alpn` (RFC 9460 §7.1).
-    pub(crate) const NO_DEFAULT_ALPN: Self = Self(2);
+    pub const NO_DEFAULT_ALPN: Self = Self(2);
     /// Key `3`: `port` (RFC 9460 §7.2).
-    pub(crate) const PORT: Self = Self(3);
+    pub const PORT: Self = Self(3);
     /// Key `4`: `ipv4hint` (RFC 9460 §7.3).
-    pub(crate) const IPV4HINT: Self = Self(4);
+    pub const IPV4HINT: Self = Self(4);
     /// Key `5`: `ech` (RFC 9848 §3).
     //= references/rfc/rfc9848.txt#section-9
     //# | 5      | ech  | TLS Encrypted      | IETF       | RFC 9848  |
     //# |        |      | ClientHello Config |            |           |
-    pub(crate) const ECH: Self = Self(5);
+    pub const ECH: Self = Self(5);
     /// Key `6`: `ipv6hint` (RFC 9460 §7.3).
-    pub(crate) const IPV6HINT: Self = Self(6);
+    pub const IPV6HINT: Self = Self(6);
     /// Key `7`: `dohpath` (RFC 9461 §5).
     //= references/rfc/rfc9461.txt#section-9
     //# |  7   |dohpath| DNS-over-HTTPS |RFC 9461 | IETF       | RFC 9461  |
     //# |      |       | path template  |         |            |           |
-    pub(crate) const DOHPATH: Self = Self(7);
+    pub const DOHPATH: Self = Self(7);
 
     /// Construct a validated `SvcParamKey`, rejecting reserved `"Invalid key"`
     /// `65535` (RFC 9460 §14.3.2).
-    pub(crate) const fn from_u16(raw: u16) -> Result<Self, DnsError> {
+    pub const fn from_u16(raw: u16) -> Result<Self, DnsError> {
         //= references/rfc/rfc9460.txt#section-14.3.2
         //# |   65535   | N/A             | Reserved       |RFC 9460 |IETF      |
         //# |           |                 | ("Invalid      |         |          |
@@ -67,18 +67,18 @@ impl SvcParamKey {
     }
 
     /// Return the 16-bit wire numeric value of this key.
-    pub(crate) const fn to_u16(self) -> u16 {
+    pub const fn to_u16(self) -> u16 {
         self.0
     }
 
     /// Return `true` if this key has a typed representation in [`SvcParam`].
-    pub(crate) const fn is_known(self) -> bool {
+    pub const fn is_known(self) -> bool {
         self.0 <= Self::DOHPATH.0
     }
 
     /// Return `true` if this key lies in the IANA Private Use range
     /// `65280..=65534` (RFC 9460 §14.3.2).
-    pub(crate) const fn is_private_use(self) -> bool {
+    pub const fn is_private_use(self) -> bool {
         // `SvcParamKey` never holds `INVALID_SVC_PARAM_KEY` (65535).
         self.0 >= PRIVATE_USE_KEY_START
     }
@@ -103,7 +103,7 @@ impl fmt::Display for SvcParamKey {
 /// Parsed SVCB / HTTPS service parameter (`SvcParamKey=SvcParamValue`,
 /// RFC 9460 §§2.2, 7, 8, RFC 9461 §5, RFC 9848 §3).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SvcParam {
+pub enum SvcParam {
     /// Key `0` (`mandatory`): strictly ascending non-empty list of mandatory
     /// keys (never contains `0` or `65535`).
     Mandatory(Vec<SvcParamKey>),
@@ -131,7 +131,7 @@ pub(crate) enum SvcParam {
 
 impl SvcParam {
     /// Return the wire [`SvcParamKey`] for this parameter.
-    pub(crate) const fn key(&self) -> SvcParamKey {
+    pub const fn key(&self) -> SvcParamKey {
         match self {
             Self::Mandatory(_) => SvcParamKey::MANDATORY,
             Self::Alpn(_) => SvcParamKey::ALPN,
@@ -173,24 +173,24 @@ impl SvcParam {
 /// Parsed SVCB (`TYPE64`) or HTTPS (`TYPE65`) resource record payload
 /// (RFC 9460 §§2.2, 2.4, 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SvcbRecord {
+pub struct SvcbRecord {
     /// Relative priority (`0` = AliasMode, `1..=65535` = ServiceMode;
     /// smaller values are preferred, RFC 9460 §2.4.1).
-    pub(crate) priority: u16,
+    pub priority: u16,
     /// Uncompressed target domain name (`.`, alias target, or alternative
     /// endpoint host, RFC 9460 §§2.2, 2.5).
-    pub(crate) target_name: Name,
+    pub target_name: Name,
     /// Wire-ordered `SvcParams` in strictly increasing [`SvcParamKey`] order.
     ///
     /// Per RFC 9460 §2.4.2, recipients MUST ignore any `SvcParams` on
     /// AliasMode records (`priority == 0`). Prefer [`Self::service_params`]
     /// and the typed getters when interpreting a record semantically.
-    pub(crate) params: Vec<SvcParam>,
+    pub params: Vec<SvcParam>,
 }
 
 impl SvcbRecord {
     /// Construct an AliasMode record (`priority = 0`) with no parameters.
-    pub(crate) const fn alias(target_name: Name) -> Self {
+    pub const fn alias(target_name: Name) -> Self {
         Self {
             priority: 0,
             target_name,
@@ -200,7 +200,7 @@ impl SvcbRecord {
 
     /// Return `true` when this record is in AliasMode (`SvcPriority == 0`,
     /// RFC 9460 §2.4.1).
-    pub(crate) const fn is_alias_mode(&self) -> bool {
+    pub const fn is_alias_mode(&self) -> bool {
         //= references/rfc/rfc9460.txt#section-2.4.1
         //# When SvcPriority is 0, the SVCB record is in AliasMode
         //# (Section 2.4.2).  Otherwise, it is in ServiceMode (Section 2.4.3).
@@ -209,7 +209,7 @@ impl SvcbRecord {
 
     /// Return `true` when this record is in ServiceMode (`SvcPriority >= 1`,
     /// RFC 9460 §2.4.1).
-    pub(crate) const fn is_service_mode(&self) -> bool {
+    pub const fn is_service_mode(&self) -> bool {
         self.priority != 0
     }
 
@@ -220,7 +220,7 @@ impl SvcbRecord {
     /// - In **AliasMode**: returns `None` when `target_name` is `"."`
     ///   (advisory service-unavailable indicator, RFC 9460 §2.5.1), otherwise
     ///   `Some(&self.target_name)`.
-    pub(crate) fn effective_target<'a>(&'a self, owner: &'a Name) -> Option<&'a Name> {
+    pub fn effective_target<'a>(&'a self, owner: &'a Name) -> Option<&'a Name> {
         if self.target_name.is_root() {
             if self.is_service_mode() {
                 //= references/rfc/rfc9460.txt#section-2.5.2
@@ -239,7 +239,7 @@ impl SvcbRecord {
     ///
     /// In AliasMode (`priority == 0`), returns an empty slice because
     /// RFC 9460 §2.4.2 requires recipients to ignore any `SvcParams` present.
-    pub(crate) fn service_params(&self) -> &[SvcParam] {
+    pub fn service_params(&self) -> &[SvcParam] {
         //= references/rfc/rfc9460.txt#section-2.4.2
         //# In AliasMode, recipients MUST ignore any SvcParams that are present.
         if self.is_alias_mode() {
@@ -251,14 +251,14 @@ impl SvcbRecord {
 
     /// Look up a semantically active parameter by key (always `None` in
     /// AliasMode).
-    pub(crate) fn param(&self, key: SvcParamKey) -> Option<&SvcParam> {
+    pub fn param(&self, key: SvcParamKey) -> Option<&SvcParam> {
         self.service_params()
             .iter()
             .find(|param| param.key() == key)
     }
 
     /// Return the `mandatory` key list, if active in ServiceMode.
-    pub(crate) fn mandatory(&self) -> Option<&[SvcParamKey]> {
+    pub fn mandatory(&self) -> Option<&[SvcParamKey]> {
         match self.param(SvcParamKey::MANDATORY) {
             Some(SvcParam::Mandatory(keys)) => Some(keys.as_slice()),
             _ => None,
@@ -266,7 +266,7 @@ impl SvcbRecord {
     }
 
     /// Return the `alpn` protocol IDs, if active in ServiceMode.
-    pub(crate) fn alpn(&self) -> Option<&[Vec<u8>]> {
+    pub fn alpn(&self) -> Option<&[Vec<u8>]> {
         match self.param(SvcParamKey::ALPN) {
             Some(SvcParam::Alpn(ids)) => Some(ids.as_slice()),
             _ => None,
@@ -274,7 +274,7 @@ impl SvcbRecord {
     }
 
     /// Return `true` if `no-default-alpn` is active in ServiceMode.
-    pub(crate) fn no_default_alpn(&self) -> bool {
+    pub fn no_default_alpn(&self) -> bool {
         matches!(
             self.param(SvcParamKey::NO_DEFAULT_ALPN),
             Some(SvcParam::NoDefaultAlpn)
@@ -282,7 +282,7 @@ impl SvcbRecord {
     }
 
     /// Return the `port` value, if active in ServiceMode.
-    pub(crate) fn port(&self) -> Option<u16> {
+    pub fn port(&self) -> Option<u16> {
         match self.param(SvcParamKey::PORT) {
             Some(SvcParam::Port(port)) => Some(*port),
             _ => None,
@@ -290,7 +290,7 @@ impl SvcbRecord {
     }
 
     /// Return the `ipv4hint` addresses, if active in ServiceMode.
-    pub(crate) fn ipv4_hints(&self) -> Option<&[Ipv4Addr]> {
+    pub fn ipv4_hints(&self) -> Option<&[Ipv4Addr]> {
         match self.param(SvcParamKey::IPV4HINT) {
             Some(SvcParam::Ipv4Hint(addrs)) => Some(addrs.as_slice()),
             _ => None,
@@ -299,7 +299,7 @@ impl SvcbRecord {
 
     /// Return the raw `ECHConfigList` bytes from `ech`, if active in
     /// ServiceMode.
-    pub(crate) fn ech(&self) -> Option<&[u8]> {
+    pub fn ech(&self) -> Option<&[u8]> {
         match self.param(SvcParamKey::ECH) {
             Some(SvcParam::Ech(bytes)) => Some(bytes.as_slice()),
             _ => None,
@@ -307,7 +307,7 @@ impl SvcbRecord {
     }
 
     /// Return the `ipv6hint` addresses, if active in ServiceMode.
-    pub(crate) fn ipv6_hints(&self) -> Option<&[Ipv6Addr]> {
+    pub fn ipv6_hints(&self) -> Option<&[Ipv6Addr]> {
         match self.param(SvcParamKey::IPV6HINT) {
             Some(SvcParam::Ipv6Hint(addrs)) => Some(addrs.as_slice()),
             _ => None,
@@ -315,7 +315,7 @@ impl SvcbRecord {
     }
 
     /// Return the `dohpath` URI Template, if active in ServiceMode.
-    pub(crate) fn dohpath(&self) -> Option<&str> {
+    pub fn dohpath(&self) -> Option<&str> {
         match self.param(SvcParamKey::DOHPATH) {
             Some(SvcParam::DohPath(template)) => Some(template.as_str()),
             _ => None,
@@ -329,7 +329,7 @@ impl SvcbRecord {
     /// Protocol-level value checks (such as ALPN transport intersection) are
     /// performed separately by client resolution layers. Always returns `false`
     /// for AliasMode records.
-    pub(crate) fn supports_mandatory_keys(
+    pub fn supports_mandatory_keys(
         &self,
         supported_keys: &[SvcParamKey],
         automatically_mandatory: &[SvcParamKey],
@@ -357,7 +357,7 @@ impl SvcbRecord {
 
 /// Decode SVCB (`TYPE64`) or HTTPS (`TYPE65`) RDATA from `packet[rdata_start..rdata_end]`
 /// per RFC 9460 §§2.2, 2.4.2, 2.4.3, 6, 7, 8, RFC 9461 §5, and RFC 9848 §3.
-pub(crate) fn decode_svcb_rdata(
+pub fn decode_svcb_rdata(
     packet: &[u8],
     rtype: RecordType,
     rdata_start: usize,
@@ -464,7 +464,7 @@ pub(crate) fn decode_svcb_rdata(
 /// wire-format `SvcParams` (RFC 9460 §2.2, RFC 3597 §§3–4).
 ///
 /// Validates all parameters and value lengths before mutating `out`.
-pub(crate) fn encode_svcb_rdata(record: &SvcbRecord, out: &mut Vec<u8>) -> Result<(), DnsError> {
+pub fn encode_svcb_rdata(record: &SvcbRecord, out: &mut Vec<u8>) -> Result<(), DnsError> {
     validate_record_params(record)?;
     validate_service_mode_consistency(record)?;
 
