@@ -412,6 +412,7 @@ pub(crate) mod fuzz_harness {
     };
     use crate::body::BoxBodySend;
     use crate::core::time::MonoTime;
+    use crate::endpoint_discovery::evidence::FamilyCoverage;
     use crate::endpoint_discovery::membership::Member;
     use crate::observer::ConnectionAssociation;
     use crate::pool::fuzz_mock::{MockDriver, make_h1_conn, make_h2_conn};
@@ -420,7 +421,6 @@ pub(crate) mod fuzz_harness {
         ConnectionPool, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
     };
     use crate::proxy::ProxyConfig;
-    use crate::runtime::endpoint_resolution::evidence::FamilyCoverage;
     use crate::runtime::time::MonoClock;
 
     thread_local! {

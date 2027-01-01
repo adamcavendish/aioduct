@@ -26,6 +26,7 @@ use super::{
 use crate::AddressFamily;
 use crate::body::BoxBodySend;
 use crate::client::{AttemptTimeouts, ConnectionDeadline};
+use crate::endpoint_discovery::evidence::FamilyCoverage;
 use crate::endpoint_discovery::membership::Member;
 use crate::error::{AioductError, HttpProtocolError, IoError, PoolLimitKind};
 use crate::mode::SendMode;
@@ -36,7 +37,6 @@ use crate::pool::{
     TcpAdmission, TcpFailover, TcpReuse,
 };
 use crate::runtime::RuntimeCompletion;
-use crate::runtime::endpoint_resolution::evidence::FamilyCoverage;
 use crate::runtime::transport::DialTicket;
 use crate::tls::TlsError;
 

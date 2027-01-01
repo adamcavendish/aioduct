@@ -9,11 +9,11 @@ mod schedule;
 pub(crate) use refresh::{RefreshFailures, RefreshStep};
 pub(crate) use schedule::{NextRefresh, Schedule};
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::core::time::MonoTime;
-use crate::runtime::endpoint_resolution::evidence::{
+use crate::endpoint_discovery::evidence::{
     BufferedAnswer, FamilyCoverage, ScopeEvidence, has_address, project_answer,
 };
 use crate::{
@@ -73,7 +73,7 @@ impl View {
         for item in evidence.confirmed() {
             confirmed.record(item.answer.families);
         }
-        let mut positions = HashMap::with_capacity(self.members.len());
+        let mut positions = BTreeMap::new();
         for (index, member) in self.members.iter_mut().enumerate() {
             positions.insert(member.address, index);
             if switching {
@@ -240,6 +240,16 @@ impl Membership {
 
     pub(crate) fn members(&self) -> &[Member] {
         &self.view.members
+    }
+
+    pub(crate) fn active_round(&self) -> Option<RoundId> {
+        self.round.as_ref().map(|_| self.id)
+    }
+
+    // Cancellation discards only unconfirmed evidence. Keep the published
+    // view and the generation counter so late replies cannot revive a round.
+    pub(crate) fn cancel_round(&mut self) {
+        self.round = None;
     }
 
     // A caller that arrives after an early answer expired needs a lookup

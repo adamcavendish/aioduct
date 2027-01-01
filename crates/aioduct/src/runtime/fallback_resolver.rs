@@ -14,15 +14,15 @@ use super::{
     EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointPlan, EndpointQuery, EndpointScope,
     EndpointSelection, Resolve, ResolvePlan, ResolveRequest, RuntimeCompletion, ServiceBindingPlan,
     ServiceBindingQuery,
-    endpoint_resolution::{
-        ResolutionBranch,
-        evidence::{BufferedAnswer, FamilyCoverage, ScopeEvidence, has_address, project_answer},
-    },
+    endpoint_resolution::ResolutionBranch,
     resolve_plan::{EndpointStream, remaining_timeout},
     time::SleepUntilMono,
 };
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
+use crate::endpoint_discovery::evidence::{
+    BufferedAnswer, FamilyCoverage, ScopeEvidence, has_address, project_answer,
+};
 use crate::{AddressFamily, AioductError};
 
 /// Chains two resolvers: tries the primary first, falls back to the

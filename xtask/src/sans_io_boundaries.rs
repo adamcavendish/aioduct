@@ -62,14 +62,16 @@ const REGISTERED_TARGETS: &[SansIoTarget] = &[
     SansIoTarget::strict("quic/driver_state.rs"),
     SansIoTarget::strict("sse"),
     // Endpoint discovery and RFC 9460 service-binding planning
+    SansIoTarget::strict("client/discovery/machine.rs"),
     SansIoTarget::strict("client/proxy_connect/policy.rs"),
     SansIoTarget::strict("client/service_binding.rs"),
+    SansIoTarget::strict("endpoint_discovery/evidence.rs"),
+    SansIoTarget::strict("endpoint_discovery/membership.rs"),
     SansIoTarget::strict("endpoint_discovery/membership/refresh.rs"),
     SansIoTarget::strict("endpoint_discovery/membership/schedule.rs"),
     SansIoTarget::strict("endpoint_discovery/service_binding.rs"),
     SansIoTarget::strict("endpoint_discovery/types.rs"),
     SansIoTarget::strict("pool/scheduler/membership/observation.rs"),
-    SansIoTarget::strict("runtime/endpoint_resolution/evidence.rs"),
     // Forwarding, proxy planning, and Wasmtime pure policy cores
     SansIoTarget::strict("forward/dispatch_plan.rs"),
     SansIoTarget::strict("forward/hop_by_hop.rs"),
