@@ -2793,6 +2793,49 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
                 engine.inner.core.h2c_probe_cache.lookup_endpoint(&key),
                 None
             );
+
+            // Verify AltSvcCache shares the exact same LazyMonoClock (identical
+            // post-advance MonoTime anchor and runtime-coherent withdrawal).
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            {
+                let reads_before_alt = rt.mono_reads();
+                let alt_now = engine.inner.core.alt_svc_cache.now();
+                assert_eq!(
+                    rt.mono_reads(),
+                    reads_before_alt + 1,
+                    "alt_svc_cache.now() must sample R::now() exactly once"
+                );
+                assert_eq!(
+                    alt_now,
+                    core_clock.now(),
+                    "alt_svc_cache must share HttpEngineCore.clock's already-anchored timeline"
+                );
+
+                let origin =
+                    PoolOrigin::new(Scheme::HTTPS, &Authority::from_static("shared-h3.example"));
+                let entries = crate::alt_svc::parse_alt_svc_headers_at(
+                    [r#"h3=":443"; ma=10"#],
+                    Duration::ZERO,
+                    alt_now,
+                )
+                .unwrap();
+                engine
+                    .inner
+                    .core
+                    .alt_svc_cache
+                    .insert(origin.clone(), entries);
+                let mut withdrawn = std::pin::pin!(
+                    engine
+                        .inner
+                        .core
+                        .alt_svc_cache
+                        .origin_h3_withdrawn::<R>(&origin)
+                );
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+                rt.advance(Duration::from_secs(10));
+                assert!(withdrawn.as_mut().poll(&mut cx).is_ready());
+            }
         }));
     }
 
@@ -2800,6 +2843,131 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
     check::<FakeLocalRuntime, _, LocalMode>(LocalNoopConnector::default(), |f| {
         FakeLocalRuntime::enter(f)
     });
+
+    // Verify HTTP/3 endpoint assembly (`Endpoints` on SendMode and
+    // `LocalEndpoints` on LocalMode, covering both Exclusive and Shared modes)
+    // skips eager `R::now()` reads on `build()` and shares `HttpEngineCore.clock`
+    // without touching any OS UDP sockets.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    {
+        use crate::quic::{H3UdpSender, H3UdpSocket, H3UdpSocketFactory, UdpRecvMeta, UdpTransmit};
+
+        #[derive(Debug)]
+        struct PendingStubSender;
+        impl H3UdpSender for PendingStubSender {
+            fn poll_send(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _transmit: &UdpTransmit<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        #[derive(Debug)]
+        struct PendingStubSocket(std::net::SocketAddr);
+        impl H3UdpSocket for PendingStubSocket {
+            fn create_sender(self: Arc<Self>) -> std::pin::Pin<Box<dyn H3UdpSender>> {
+                Box::pin(PendingStubSender)
+            }
+            fn poll_recv(
+                &self,
+                _cx: &mut std::task::Context<'_>,
+                _bufs: &mut [std::io::IoSliceMut<'_>],
+                _meta: &mut [UdpRecvMeta],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+                Ok(self.0)
+            }
+        }
+
+        struct StubUdpFactory;
+        impl H3UdpSocketFactory for StubUdpFactory {
+            fn bind_shared(
+                &self,
+                local: std::net::IpAddr,
+            ) -> std::io::Result<Arc<dyn H3UdpSocket>> {
+                Ok(Arc::new(PendingStubSocket(std::net::SocketAddr::new(
+                    local, 44444,
+                ))))
+            }
+            fn bind_exclusive(
+                &self,
+                local: std::net::IpAddr,
+                _remote: std::net::SocketAddr,
+            ) -> std::io::Result<Box<dyn H3UdpSocket>> {
+                Ok(Box::new(PendingStubSocket(std::net::SocketAddr::new(
+                    local, 44445,
+                ))))
+            }
+        }
+
+        fn check_h3<R, C, M>(
+            make_connector: fn() -> C,
+            is_shared: fn(&M::H3Endpoints) -> bool,
+            read_quic_now: fn(&M::H3Endpoints) -> crate::core::time::MonoTime,
+            enter: EnterFake,
+        ) where
+            R: RuntimeCompletion<Mode = M>,
+            C: 'static,
+            M: BuildEngineMode<R> + EngineMode<R, C, NoopObserver>,
+        {
+            for max_per_key in [2usize, 0usize] {
+                enter(Box::new(move |rt| {
+                    let reads_before = rt.mono_reads();
+                    let engine = HttpEngineBuilder::<R, C, NoopObserver, M>::new(make_connector())
+                        .http3(true)
+                        .h3_udp_socket_factory(Arc::new(StubUdpFactory))
+                        .pool_max_connections_per_key(max_per_key)
+                        .build()
+                        .expect("HTTP/3 engine should build without eagerly reading R::now()");
+                    assert_eq!(
+                        rt.mono_reads(),
+                        reads_before,
+                        "HTTP/3 build(max_per_key={max_per_key}) must not eagerly call R::now()"
+                    );
+                    let endpoint = engine
+                        .inner
+                        .h3_endpoint
+                        .as_ref()
+                        .expect("HTTP/3 endpoint must be built");
+                    assert_eq!(
+                        is_shared(endpoint),
+                        max_per_key == 0,
+                        "max_per_key={max_per_key} must select the expected Shared/Exclusive endpoint variant"
+                    );
+                    // Anchor `HttpEngineCore.clock`, advance virtual time, then
+                    // read the QUIC runtime clock: a separate unshared
+                    // `LazyMonoClock` would anchor at `+7s` and return
+                    // `MonoTime::ZERO`, whereas sharing `HttpEngineCore.clock`
+                    // returns `MonoTime::ZERO + 7s`.
+                    let core_clock = engine.inner.core.clock.clock_for_runtime::<R>();
+                    assert_eq!(core_clock.now(), crate::core::time::MonoTime::ZERO);
+                    rt.advance(Duration::from_secs(7));
+                    assert_eq!(
+                        read_quic_now(endpoint),
+                        core_clock.now(),
+                        "H3 endpoint (max_per_key={max_per_key}) must share HttpEngineCore.clock"
+                    );
+                }));
+            }
+        }
+
+        check_h3::<FakeRuntime, _, SendMode>(
+            || NoopSendConnector,
+            |ep| matches!(ep, crate::h3_transport::Endpoints::Shared(_)),
+            crate::h3_transport::Endpoints::quic_now,
+            |f| FakeRuntime::enter(f),
+        );
+        check_h3::<FakeLocalRuntime, _, LocalMode>(
+            LocalNoopConnector::default,
+            |ep| matches!(ep, crate::h3_transport::LocalEndpoints::Shared(_)),
+            crate::h3_transport::LocalEndpoints::quic_now,
+            |f| FakeLocalRuntime::enter(f),
+        );
+    }
 }
 
 #[cfg(feature = "dns")]

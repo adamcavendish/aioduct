@@ -550,6 +550,14 @@ mod transport_impl {
             admission_family_for(self.families(), preference)
         }
 
+        #[cfg(test)]
+        pub(crate) fn quic_now(&self) -> MonoTime {
+            match self {
+                Self::Shared(shared) => shared.quic_now(),
+                Self::Exclusive(config) => config.runtime.now(),
+            }
+        }
+
         #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
         pub(crate) fn new<R: RuntimePoll>(
             tls: Arc<rustls::ClientConfig>,
@@ -638,6 +646,14 @@ mod transport_impl {
 
         pub(crate) fn admission_family(&self, preference: AddressFamily) -> AddressFamily {
             admission_family_for(self.families(), preference)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn quic_now(&self) -> MonoTime {
+            match self {
+                Self::Shared(shared) => shared.quic_now(),
+                Self::Exclusive(config) => config.runtime.now(),
+            }
         }
 
         #[cfg(all(test, feature = "compio"))]
@@ -1639,6 +1655,22 @@ mod transport_impl {
             });
         }
 
+        #[test]
+        fn custom_local_runtime_selects_runtime_native_quic_adapter() {
+            crate::runtime::fake::FakeLocalRuntime::enter(|rt| {
+                let runtime: Rc<dyn crate::quic::LocalQuicRuntime> =
+                    Rc::new(crate::quic::RuntimeLocalQuic::<
+                        crate::runtime::fake::FakeLocalRuntime,
+                    >::new());
+                let t0 = runtime.now();
+                rt.advance(std::time::Duration::from_secs(5));
+                assert_eq!(
+                    runtime.now().saturating_duration_since(t0),
+                    std::time::Duration::from_secs(5)
+                );
+            });
+        }
+
         #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn prepared_h3_connection_retired_or_cancelled_before_activate_closes_with_h3_no_error()
@@ -1792,7 +1824,7 @@ mod transport_impl {
                 tokio::join!(super::super::finish_connect(connecting), async {
                     endpoint.accept().await.unwrap().await.unwrap()
                 });
-            let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
+            let clock = pool.clock();
             let mut prepared = prepare_h3_with_group::<SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn.unwrap()),
                 None,

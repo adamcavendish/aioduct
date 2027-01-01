@@ -150,7 +150,7 @@ pub(crate) struct AltSvcCache {
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl AltSvcCache {
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::new_with_clock(MonoClock::system())
     }
@@ -1487,6 +1487,34 @@ mod tests {
             assert_eq!(RequestTime::delay(&response), Duration::from_secs(4));
             rt.advance(Duration::from_secs(2));
             assert_eq!(RequestTime::delay(&response), Duration::from_secs(6));
+        });
+
+        // RequestTime::measure also works cleanly on LocalMode / FakeLocalRuntime.
+        crate::runtime::fake::FakeLocalRuntime::enter(|rt| {
+            let clock = MonoClock::for_runtime::<crate::runtime::fake::FakeLocalRuntime>();
+            let response = rt
+                .block_on(RequestTime::measure::<
+                    crate::ResponseBody<crate::mode::LocalMode>,
+                    crate::AioductError,
+                >(true, clock, async {
+                    use http_body_util::BodyExt as _;
+                    crate::runtime::fake::FakeLocalRuntime::sleep(Duration::from_secs(3)).await;
+                    let body: crate::body::BoxBodyLocal =
+                        Box::pin(http_body_util::Empty::new().map_err(|never| match never {}));
+                    let mut raw = http::Response::new(body);
+                    raw.headers_mut().insert(
+                        http::header::ALT_SVC,
+                        http::HeaderValue::from_static(r#"h3=":443"; ma=60"#),
+                    );
+                    Ok(crate::Response::from_boxed(
+                        raw,
+                        "https://example.com/".parse().unwrap(),
+                    ))
+                }))
+                .unwrap();
+            assert_eq!(RequestTime::delay(&response), Duration::from_secs(3));
+            rt.advance(Duration::from_secs(5));
+            assert_eq!(RequestTime::delay(&response), Duration::from_secs(8));
         });
     }
 

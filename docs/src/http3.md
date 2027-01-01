@@ -36,7 +36,7 @@ The supported built-in HTTP/3 setups cover all three native async runtimes —
 (`compio` / custom `RuntimeLocal`) — plus `BlockingTokioClient`,
 `BlockingSmolClient`, and `BlockingCompioClient`. Each runtime drives
 `quinn-proto` directly through aioduct's runtime clock/timer
-(`RuntimeCompletion::now` / `SleepUntil`) and native UDP adapters
+(`MonoClock` / `SleepUntilMono`) and native UDP adapters
 (`tokio::net::UdpSocket` on `TokioRuntime`, `async-io` on `SmolRuntime` and
 custom `RuntimePoll` runtimes, and native completion-based
 `compio_net::UdpSocket` on `CompioRuntime`) with zero ambient runtime sniffing.

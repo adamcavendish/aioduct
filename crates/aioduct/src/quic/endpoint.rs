@@ -116,6 +116,9 @@ impl fmt::Debug for EndpointCore {
 
 struct EndpointInner {
     endpoint: Endpoint,
+    endpoint_config: Arc<EndpointConfig>,
+    allow_mtud: bool,
+    rng_seed: Option<[u8; 32]>,
     bridge: Option<QuinnInstantBridge>,
     default_client_config: Option<ClientConfig>,
     connections: HashMap<ConnectionHandle, Arc<ConnectionShared>>,
@@ -132,6 +135,21 @@ struct EndpointInner {
 impl EndpointInner {
     #[inline]
     fn quinn_now(&mut self, now: MonoTime) -> (QuinnInstantBridge, Instant) {
+        if self.connections.is_empty() && self.bridge.is_some_and(|b| b.should_reanchor(now)) {
+            if let Some(seed) = self.rng_seed.as_mut() {
+                seed[0] = seed[0].wrapping_add(1);
+            }
+            // Reconstruct `quinn_proto::Endpoint` with the same `Arc<EndpointConfig>`
+            // (preserving `reset_key` for RFC 9000 §10.3 stateless reset tokens) so
+            // `last_stateless_reset` cannot outlive the re-anchored `base` Instant.
+            self.endpoint = Endpoint::new(
+                Arc::clone(&self.endpoint_config),
+                None,
+                self.allow_mtud,
+                self.rng_seed,
+            );
+            self.bridge = Some(QuinnInstantBridge::new(now));
+        }
         let bridge = *self
             .bridge
             .get_or_insert_with(|| QuinnInstantBridge::new(now));
@@ -201,11 +219,15 @@ impl EndpointCore {
         local_is_ipv4: Option<bool>,
         rng_seed: Option<[u8; 32]>,
     ) -> Arc<Self> {
-        let endpoint = Endpoint::new(Arc::new(config), None, allow_mtud, rng_seed);
+        let endpoint_config = Arc::new(config);
+        let endpoint = Endpoint::new(Arc::clone(&endpoint_config), None, allow_mtud, rng_seed);
         let driver = Driver::endpoint();
         Arc::new(Self {
             inner: Mutex::new(EndpointInner {
                 endpoint,
+                endpoint_config,
+                allow_mtud,
+                rng_seed,
                 bridge: None,
                 default_client_config: None,
                 connections: HashMap::new(),
@@ -599,7 +621,7 @@ impl QuicEndpoint {
     }
 
     /// Wait until all active connections on this endpoint have drained.
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, feature = "http3", feature = "rustls"))]
     pub(crate) async fn wait_idle(&self) {
         self.handle.0.wait_idle().await;
     }

@@ -275,6 +275,11 @@ impl SharedEndpoints {
         matches!(&*slot.lock(), SharedSlot::Attached(_))
     }
 
+    #[cfg(test)]
+    pub(crate) fn quic_now(&self) -> crate::core::time::MonoTime {
+        self.runtime.now()
+    }
+
     /// Return the [`QuicEndpoint`] for `addr`'s address family, lazily
     /// attaching the pre-bound socket and spawning its background receive shell
     /// once on first use.
@@ -581,6 +586,11 @@ impl LocalSharedEndpoints {
     pub(crate) fn is_attached(&self, ipv4: bool) -> bool {
         let slot = if ipv4 { &self.ipv4 } else { &self.ipv6 };
         matches!(&*slot.borrow(), LocalSharedSlot::Attached(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quic_now(&self) -> crate::core::time::MonoTime {
+        self.runtime.now()
     }
 
     /// Return the thread-local [`LocalQuicEndpoint`] for `addr`'s address

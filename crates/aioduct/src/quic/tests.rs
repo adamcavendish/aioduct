@@ -117,6 +117,19 @@ impl VirtualUdpSocket {
         }
         item
     }
+
+    fn take_tx(&self) -> Vec<SentDatagram> {
+        let items: Vec<_> = self.tx.lock().drain(..).collect();
+        if !items.is_empty() {
+            self.tx_waker.wake();
+        }
+        items
+    }
+}
+
+fn driver_is_disposed(driver: &super::driver_state::Driver) -> bool {
+    let mut cx = Context::from_waker(Waker::noop());
+    std::pin::pin!(driver.disposed()).poll(&mut cx).is_ready()
 }
 
 #[derive(Debug)]
@@ -2652,25 +2665,647 @@ fn quinn_instant_bridge_preserves_offsets_and_saturates_monotonically() {
     let origin = MonoTime::ZERO.plus(Duration::from_secs(500 * 365 * 86_400));
     let bridge = QuinnInstantBridge::new(origin);
 
-    let t0 = bridge.to_quinn(origin);
+    let (t0, sat0) = bridge.to_quinn_checked(origin);
+    assert!(!sat0);
     let step = Duration::from_millis(137);
-    let t1 = bridge.to_quinn(origin.plus(step));
+    let (t1, sat1) = bridge.to_quinn_checked(origin.plus(step));
+    assert!(!sat1);
     assert_eq!(t1.duration_since(t0), step);
-    assert_eq!(bridge.to_mono(t0), origin);
-    assert_eq!(bridge.to_mono(t1), origin.plus(step));
+    assert_eq!(bridge.to_mono_checked(t0), Some(origin));
+    assert_eq!(bridge.to_mono_checked(t1), Some(origin.plus(step)));
 
     // Samples slightly before `origin` clamp monotonically to `t0` without
-    // underflowing host `Instant`.
-    let before = bridge.to_quinn(origin.minus(Duration::from_secs(10)));
+    // underflowing host `Instant` and must NOT trigger idle re-anchoring
+    // (avoiding spurious endpoint resets under concurrent multi-threaded reads).
+    let before_mono = origin.minus(Duration::from_secs(10));
+    let before = bridge.to_quinn(before_mono);
     assert_eq!(before, t0);
+    assert!(!bridge.should_reanchor(before_mono));
 
-    // Multi-century synthetic jumps saturate monotonically without stepping
-    // backwards to `t0`.
-    let huge = bridge.to_quinn(MonoTime::MAX);
+    // Multi-century synthetic jumps saturate monotonically while retaining
+    // at least `max_delta` (~half the host Instant range) headroom below host
+    // `Instant::MAX` so `quinn-proto`'s unchecked `now + duration` arithmetic
+    // never panics.
+    let (huge, huge_sat) = bridge.to_quinn_checked(MonoTime::MAX);
+    assert!(huge_sat);
     assert!(huge >= t1);
+    #[cfg(target_pointer_width = "64")]
+    assert!(
+        bridge.max_delta() >= Duration::from_secs(100 * 365 * 86_400),
+        "bridge should offer at least a century of lossless span on 64-bit targets"
+    );
+    assert!(
+        bridge.max_delta() >= Duration::from_secs(10 * 365 * 86_400),
+        "bridge should offer at least a decade of lossless span"
+    );
+    assert!(
+        huge.checked_add(bridge.max_delta()).is_some(),
+        "saturated quinn Instant must retain at least max_delta headroom below host Instant::MAX"
+    );
     let larger = bridge.to_quinn(origin.saturating_add(Duration::MAX));
     assert!(larger >= t1);
     assert!(huge >= larger);
+
+    // Deadlines mapping past `MonoTime::MAX` return `None` instead of
+    // saturating to `MonoTime::MAX` and causing timer livelocks.
+    let near_max = QuinnInstantBridge::new(MonoTime::MAX.minus(Duration::from_secs(5)));
+    let future_quinn =
+        near_max.to_quinn(MonoTime::MAX.minus(Duration::from_secs(5))) + Duration::from_secs(30);
+    assert_eq!(near_max.to_mono_checked(future_quinn), None);
+}
+
+#[test]
+fn multi_century_jump_to_mono_time_max_does_not_panic_or_livelock_active_connection() {
+    let (client_cfg, server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43201).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43243).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([95u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg.clone());
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([97u8; 32]),
+    );
+    let mut server_conn = None;
+
+    // Establish a live QUIC connection at `t = 0`.
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+
+    // Jump straight to `MonoTime::MAX` while the connection is active with
+    // idle/loss timers armed, then close and pump: `quinn-proto` must neither
+    // panic on `now + duration` nor livelock. (`MonoTime`'s 96-bit span above
+    // `MonoTime::ZERO` exceeds one `Duration::MAX`, so advance until it
+    // saturates at `MonoTime::MAX`.)
+    for _ in 0..3 {
+        rt_inner.advance(Duration::MAX);
+    }
+    assert_eq!(*rt_inner.now.lock(), MonoTime::MAX);
+    rt_inner.poll_all();
+    assert!(
+        matches!(client_conn.close_reason(), Some(ConnectionError::TimedOut)),
+        "active connection should time out cleanly without panicking, got {:?}",
+        client_conn.close_reason()
+    );
+    drop(client_conn);
+    rt_inner.poll_all();
+
+    // Once connections drain, a fresh `connect()` on the same `QuicEndpoint`
+    // at `MonoTime::MAX` re-anchors cleanly without panicking inside
+    // `quinn_proto::Endpoint::connect`.
+    let next_connecting = client_ep.connect(server_addr, "localhost").unwrap();
+    rt_inner.poll_all();
+    drop(next_connecting);
+    rt_inner.poll_all();
+}
+
+#[test]
+fn near_mono_time_max_origin_parks_unreachable_quinn_timeout_without_livelock() {
+    let (mut client_cfg, _server_cfg) = make_tls_pair();
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+    client_cfg.transport_config(Arc::new(transport));
+
+    let rt_inner = ManualQuicRuntime::new();
+    // Start 5s before `MonoTime::MAX` so `quinn-proto`'s 30s idle timeout lies
+    // beyond `MonoTime::MAX`.
+    *rt_inner.now.lock() = MonoTime::MAX.minus(Duration::from_secs(5));
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43301).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43343).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([99u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let connecting = client_ep.connect(server_addr, "localhost").unwrap();
+    // Advance 5s so `now == MonoTime::MAX` while the handshake's future timer
+    // exceeds `MonoTime::MAX`.
+    rt_inner.advance(Duration::from_secs(5));
+    assert_eq!(*rt_inner.now.lock(), MonoTime::MAX);
+
+    // Drain any initial handshake packets/PTOs that are due at `origin + 5s`,
+    // then verify the connection driver (task 1) parks with ZERO self-wakes
+    // rather than spinning at 100% CPU when `poll_timeout()` maps past
+    // `MonoTime::MAX`.
+    rt_inner.poll_all();
+
+    let wakes = Arc::new(FlagWaker::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut wake_cx = Context::from_waker(&waker);
+    let mut conn_task = rt_inner.tasks.lock()[1]
+        .take()
+        .expect("connection driver task");
+    let poll = conn_task.as_mut().poll(&mut wake_cx);
+    assert!(
+        poll.is_pending(),
+        "connection driver must stay pending while handshake timer exceeds MonoTime::MAX"
+    );
+    assert!(
+        !wakes.0.load(Ordering::Acquire),
+        "unreachable timeout past MonoTime::MAX must park cleanly without self-waking"
+    );
+    rt_inner.tasks.lock()[1] = Some(conn_task);
+    let conn_driver = connecting.driver().clone();
+    drop(connecting);
+    rt_inner.poll_all();
+    assert!(
+        driver_is_disposed(&conn_driver),
+        "closing a connection at MonoTime::MAX must still drain cleanly instead of leaking"
+    );
+}
+
+#[test]
+fn saturated_connection_local_close_drains_deterministically_and_reanchors_endpoint() {
+    let (mut client_cfg, mut server_cfg) = make_tls_pair();
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(None);
+    let transport = Arc::new(transport);
+    client_cfg.transport_config(Arc::clone(&transport));
+    server_cfg.transport_config(transport);
+
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43401).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43443).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([101u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([103u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+    let conn_driver = client_conn.driver().clone();
+
+    // Jump past the bridge's saturation point (still far below `MonoTime::MAX`)
+    // while `max_idle_timeout(None)` keeps the connection alive.
+    let probe_bridge = QuinnInstantBridge::new(MonoTime::ZERO);
+    let sat_jump = probe_bridge
+        .max_delta()
+        .saturating_add(Duration::from_secs(60));
+    rt_inner.advance(sat_jump);
+    rt_inner.poll_all();
+    assert!(
+        !driver_is_disposed(&conn_driver),
+        "connection with max_idle_timeout(None) should remain alive until closed"
+    );
+
+    // Local close after saturation must send `CONNECTION_CLOSE`, wait for
+    // `Timer::Close` on `MonoTime`, drain cleanly, and allow endpoint re-anchor.
+    let tx_before_close = client_sock.tx_count.load(Ordering::Acquire);
+    client_conn.close(0u32.into(), b"bye");
+    rt_inner.poll_all();
+    assert!(
+        client_sock.tx_count.load(Ordering::Acquire) > tx_before_close,
+        "local close after saturation must transmit CONNECTION_CLOSE before draining"
+    );
+    assert!(
+        !driver_is_disposed(&conn_driver),
+        "Timer::Close should wait its 3*PTO drain duration before disposing"
+    );
+
+    // Advance past 3*PTO: `overflowed_close` must fire and drain the driver.
+    rt_inner.advance(Duration::from_secs(5));
+    rt_inner.poll_all();
+    assert!(
+        driver_is_disposed(&conn_driver),
+        "saturated connection's Timer::Close must drain deterministically"
+    );
+    drop(client_conn);
+    rt_inner.poll_all();
+
+    // Endpoint must now be idle and re-anchor cleanly for a fresh connection.
+    let mut idle = std::pin::pin!(client_ep.wait_idle());
+    assert!(
+        idle.as_mut().poll(&mut cx).is_ready(),
+        "endpoint must reach idle once saturated connection drains"
+    );
+    let next_connecting = client_ep.connect(server_addr, "localhost").unwrap();
+    rt_inner.poll_all();
+    drop(next_connecting);
+    rt_inner.poll_all();
+}
+
+#[test]
+fn blocked_tx_with_max_pto_backoff_does_not_livelock_or_flood_loss_probes() {
+    let (mut client_cfg, mut server_cfg) = make_tls_pair();
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(None);
+    transport.initial_rtt(Duration::from_millis(1));
+    let transport = Arc::new(transport);
+    client_cfg.transport_config(Arc::clone(&transport));
+    server_cfg.transport_config(transport);
+
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43501).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43543).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([105u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([107u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+
+    // Send an ACK-eliciting stream frame and drop it on the floor so an
+    // unacked packet stays in flight while we block outbound UDP sends.
+    let mut open_uni = std::pin::pin!(client_conn.open_uni());
+    let mut uni = match open_uni.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(s)) => s,
+        other => panic!("expected open_uni Ready(Ok), got {other:?}"),
+    };
+    {
+        let mut write_fut = std::pin::pin!(uni.write_all(b"unacked-probe-payload"));
+        assert!(matches!(
+            write_fut.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    rt_inner.poll_all();
+    let _dropped_pkts = client_sock.take_tx();
+
+    // Now block outbound TX and queue a second write so `drive_transmits` hits
+    // `PollTxOutcome::Blocked`, then jump past max PTO backoff (`pto * 2^16`).
+    client_sock.tx_blocked.store(true, Ordering::Release);
+    {
+        let mut write2 = std::pin::pin!(uni.write_all(b"blocked-send"));
+        let _ = write2.as_mut().poll(&mut cx);
+    }
+    rt_inner.poll_all();
+
+    rt_inner.advance(Duration::from_secs(7200));
+
+    // Poll the connection driver (task 1) directly with a `FlagWaker`: it must
+    // fire `handle_timeout` once and park on the blocked socket waker with
+    // ZERO self-wakes instead of livelocking at 100% CPU.
+    let wakes = Arc::new(FlagWaker::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut wake_cx = Context::from_waker(&waker);
+    let mut conn_task = rt_inner.tasks.lock()[1]
+        .take()
+        .expect("connection driver task");
+    let poll = conn_task.as_mut().poll(&mut wake_cx);
+    assert!(poll.is_pending(), "blocked connection driver must park");
+    assert!(
+        !wakes.0.load(Ordering::Acquire),
+        "blocked TX with stuck Timer::LossDetection must not self-wake or spin"
+    );
+    rt_inner.tasks.lock()[1] = Some(conn_task);
+
+    // Unblock TX and verify clean close/teardown still works.
+    client_sock.tx_blocked.store(false, Ordering::Release);
+    client_sock.tx_waker.wake();
+    let conn_driver = client_conn.driver().clone();
+    drop(uni);
+    client_conn.close(0u32.into(), b"done");
+    rt_inner.poll_all();
+    rt_inner.advance(Duration::from_secs(5));
+    rt_inner.poll_all();
+    assert!(driver_is_disposed(&conn_driver));
+}
+
+#[test]
+fn blocked_tx_with_stuck_pto_still_fires_idle_timeout() {
+    let (mut client_cfg, mut server_cfg) = make_tls_pair();
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+    transport.initial_rtt(Duration::from_millis(10));
+    let transport = Arc::new(transport);
+    client_cfg.transport_config(Arc::clone(&transport));
+    server_cfg.transport_config(transport);
+
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43551).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43593).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([111u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([113u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+    let conn_driver = client_conn.driver().clone();
+
+    // Send an ACK-eliciting stream packet and drop it, then block outbound TX.
+    let mut open_uni = std::pin::pin!(client_conn.open_uni());
+    let mut uni = match open_uni.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(s)) => s,
+        other => panic!("expected open_uni Ready(Ok), got {other:?}"),
+    };
+    {
+        let mut write_fut = std::pin::pin!(uni.write_all(b"unacked-idle-check"));
+        assert!(matches!(
+            write_fut.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    rt_inner.poll_all();
+    let _dropped = client_sock.take_tx();
+
+    client_sock.tx_blocked.store(true, Ordering::Release);
+    {
+        let mut write2 = std::pin::pin!(uni.write_all(b"blocked-idle-check"));
+        let _ = write2.as_mut().poll(&mut cx);
+    }
+    rt_inner.poll_all();
+
+    // Advance 1s (past PTO so `Timer::LossDetection <= now` masks `Timer::Idle`
+    // in `quinn-proto::poll_timeout()`), and verify the driver parks cleanly
+    // with ZERO self-wakes while keeping a backed-off watchdog timer armed.
+    rt_inner.advance(Duration::from_secs(1));
+    let wakes = Arc::new(FlagWaker::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut wake_cx = Context::from_waker(&waker);
+    let mut conn_task = rt_inner.tasks.lock()[1]
+        .take()
+        .expect("connection driver task");
+    assert!(conn_task.as_mut().poll(&mut wake_cx).is_pending());
+    assert!(
+        !wakes.0.load(Ordering::Acquire),
+        "blocked TX with stuck PTO must park cleanly via backed-off timer without self-waking"
+    );
+
+    // An unrelated wakeup at +50ms must keep parking AND must not push out the
+    // already-armed +100ms watchdog deadline.
+    rt_inner.advance(Duration::from_millis(50));
+    assert!(
+        !wakes.0.load(Ordering::Acquire),
+        "100ms backed-off watchdog must not fire early at 50ms"
+    );
+    assert!(conn_task.as_mut().poll(&mut wake_cx).is_pending());
+    assert!(!wakes.0.load(Ordering::Acquire));
+
+    // Reaching +100ms must wake the driver via its armed timer on a wake-driven
+    // executor (proving we do not rely on blind polling).
+    rt_inner.advance(Duration::from_millis(50));
+    assert!(
+        wakes.0.swap(false, Ordering::AcqRel),
+        "100ms backed-off watchdog must wake the connection driver without pushing its deadline"
+    );
+    assert!(conn_task.as_mut().poll(&mut wake_cx).is_pending());
+    assert!(!wakes.0.load(Ordering::Acquire));
+
+    // Advance past the 30s idle timeout while TX stays blocked: the armed
+    // watchdog timer must wake `conn_task` directly, and polling `conn_task`
+    // once must fire `Timer::Idle` and dispose the connection promptly.
+    rt_inner.advance(Duration::from_secs(35));
+    assert!(
+        wakes.0.swap(false, Ordering::AcqRel),
+        "backed-off watchdog must wake the driver once time passes Timer::Idle"
+    );
+    assert!(
+        conn_task.as_mut().poll(&mut wake_cx).is_ready(),
+        "woken connection driver must fire Timer::Idle and exit cleanly"
+    );
+    assert!(
+        matches!(client_conn.close_reason(), Some(ConnectionError::TimedOut)),
+        "RFC 9000 idle timeout must still fire while TX is blocked, got {:?}",
+        client_conn.close_reason()
+    );
+    assert!(driver_is_disposed(&conn_driver));
+    drop(uni);
+}
+
+#[test]
+fn local_close_at_mono_time_max_while_tx_blocked_yields_once_then_drains() {
+    let (client_cfg, _server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    *rt_inner.now.lock() = MonoTime::MAX;
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43571).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43573).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([115u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let connecting = client_ep.connect(server_addr, "localhost").unwrap();
+    let conn_driver = connecting.driver().clone();
+    // Drain initial handshake TX, then block outbound TX before triggering a
+    // local close at `MonoTime::MAX`.
+    rt_inner.poll_all();
+    let _initial = client_sock.take_tx();
+    client_sock.tx_blocked.store(true, Ordering::Release);
+
+    let mut conn_task = rt_inner.tasks.lock()[1]
+        .take()
+        .expect("connection driver task");
+    drop(connecting);
+
+    // Poll 1: queues and submits `CONNECTION_CLOSE` into blocked TX, latches
+    // `overflowed_close` at `MonoTime::MAX`, and yields once (`YieldOnce`)
+    // instead of aborting the in-flight send synchronously inside Poll 1.
+    let wakes = Arc::new(FlagWaker::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut wake_cx = Context::from_waker(&waker);
+    assert!(
+        conn_task.as_mut().poll(&mut wake_cx).is_pending(),
+        "blocked TX close at MonoTime::MAX must yield once instead of aborting TX in the same poll"
+    );
+    assert!(
+        wakes.0.swap(false, Ordering::AcqRel),
+        "TimerAction::YieldOnce must schedule a wakeup so a permanently wedged socket still drains"
+    );
+    assert!(!driver_is_disposed(&conn_driver));
+
+    // Poll 2: `step_protocol` fires the latched `overflowed_close` and drains
+    // cleanly even if the blocked socket never becomes writable.
+    assert!(
+        conn_task.as_mut().poll(&mut wake_cx).is_ready(),
+        "second poll after YieldOnce must drain the closed connection at MonoTime::MAX"
+    );
+    assert!(driver_is_disposed(&conn_driver));
+}
+
+#[test]
+fn idle_endpoint_reanchor_resets_stateless_reset_rate_limiter() {
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43601).into();
+    let peer_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43643).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut ep_cfg = EndpointConfig::default();
+    ep_cfg.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::default()));
+    let client_ep = QuicEndpoint::new_with_rng_seed(
+        ep_cfg,
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([109u8; 32]),
+    );
+
+    // An unrecognized short-header packet (>= 43 bytes so `quinn-proto` can
+    // emit a smaller RFC 9000 §10.3 stateless reset).
+    let make_unknown_short_packet = || {
+        let mut pkt = vec![0x40u8; 64];
+        pkt[1..9].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4]);
+        pkt
+    };
+
+    // Anchor at `t = 0`, then jump to just below reanchor threshold and trigger
+    // a stateless reset so `Endpoint::last_stateless_reset` sits far in the
+    // future of `bridge.base`.
+    let probe_bridge = QuinnInstantBridge::new(MonoTime::ZERO);
+    let quarter_span = probe_bridge.max_delta() / 4;
+    client_sock.push_rx(peer_addr, make_unknown_short_packet(), None);
+    rt_inner.poll_all();
+    let first_tx = client_sock.take_tx();
+    assert!(
+        !first_tx.is_empty(),
+        "initial unknown short packet should emit a stateless reset"
+    );
+
+    rt_inner.advance(quarter_span);
+    client_sock.push_rx(peer_addr, make_unknown_short_packet(), None);
+    rt_inner.poll_all();
+    let second_tx = client_sock.take_tx();
+    assert!(
+        !second_tx.is_empty(),
+        "stateless reset at quarter_span should succeed and advance last_stateless_reset"
+    );
+
+    // Now advance past the reanchor threshold while the endpoint is idle:
+    // `EndpointInner::quinn_now` re-anchors `bridge` AND reconstructs the
+    // `quinn_proto::Endpoint` with the same `Arc<EndpointConfig>`, so stateless
+    // resets are NOT suppressed by the stale future `last_stateless_reset` and
+    // preserve the exact RFC 9000 §10.3 reset token derived from `reset_key`.
+    rt_inner.advance(probe_bridge.max_delta());
+    client_sock.push_rx(peer_addr, make_unknown_short_packet(), None);
+    rt_inner.poll_all();
+    let third_tx = client_sock.take_tx();
+    assert!(
+        !third_tx.is_empty(),
+        "re-anchored idle endpoint must still emit stateless resets"
+    );
+    let first_token = &first_tx[0].1[first_tx[0].1.len() - 16..];
+    let third_token = &third_tx[0].1[third_tx[0].1.len() - 16..];
+    assert_eq!(
+        first_token, third_token,
+        "re-anchoring must preserve EndpointConfig::reset_key for stateless reset tokens"
+    );
+
+    drop(client_ep);
 }
 
 #[test]

@@ -37,10 +37,19 @@ use crate::runtime::{RuntimeLocal, RuntimePoll};
 /// Private bridge quarantining `quinn-proto`'s `std::time::Instant`
 /// timestamps strictly to the `quinn-proto` FFI boundary while `crate::quic`
 /// operates exclusively on [`MonoTime`].
+///
+/// Precomputes the remaining host `Instant` span once on anchor and caps
+/// translated offsets at half that span (`self.max_delta`), reserving the
+/// entire upper half as headroom below host `Instant::MAX` so `quinn-proto`'s
+/// unchecked `now + duration` timer arithmetic (`idle`, `3 * PTO`,
+/// `pto_base * 2^16`, `keep_alive`, MTUD) never overflows on synthetic
+/// multi-century jumps.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct QuinnInstantBridge {
     base: Instant,
     origin: MonoTime,
+    max_delta: Duration,
+    ceiling: Instant,
 }
 
 impl QuinnInstantBridge {
@@ -48,54 +57,102 @@ impl QuinnInstantBridge {
     /// [`Instant`].
     #[inline]
     pub(super) fn new(origin: MonoTime) -> Self {
+        let base = Instant::now();
+        let max_span = max_representable_instant_span(base);
+        let max_delta = max_span / 2;
+        let ceiling = base.checked_add(max_delta).unwrap_or(base);
         Self {
-            base: Instant::now(),
+            base,
             origin,
+            max_delta,
+            ceiling,
+        }
+    }
+
+    /// Maximum relative offset from `origin` mapped losslessly before
+    /// saturating at `self.ceiling`.
+    #[cfg(all(test, feature = "http3", feature = "rustls"))]
+    #[inline]
+    pub(super) fn max_delta(self) -> Duration {
+        self.max_delta
+    }
+
+    /// Returns `true` when an idle endpoint has drifted far enough forward
+    /// (more than half of `self.max_delta`) that it should re-anchor its
+    /// bridge and `quinn_proto::Endpoint` so newly created connections start
+    /// with ample lossless lifetime remaining.
+    ///
+    /// Samples slightly behind `self.origin` (possible when two threads read
+    /// `runtime.now()` concurrently before locking `EndpointCore`) deliberately
+    /// return `false` so normal multi-threaded scheduling never triggers
+    /// spurious `Endpoint` reconstruction or resets `last_stateless_reset`.
+    #[inline]
+    pub(super) fn should_reanchor(self, now: MonoTime) -> bool {
+        now > self.origin
+            && now
+                .checked_duration_since(self.origin)
+                .is_none_or(|delta| delta > self.max_delta / 2)
+    }
+
+    /// Map a [`MonoTime`] onto `quinn-proto`'s host [`Instant`] coordinate
+    /// system, returning `(instant, saturated)`.
+    ///
+    /// Preserves exact relative offsets in O(1) while saturating monotonically
+    /// at `self.ceiling` (retaining `>= self.max_delta` headroom below host
+    /// `Instant::MAX`) on multi-century synthetic jumps.
+    #[inline]
+    pub(super) fn to_quinn_checked(self, now: MonoTime) -> (Instant, bool) {
+        if now <= self.origin {
+            return (self.base, false);
+        }
+        match now.checked_duration_since(self.origin) {
+            Some(delta) if delta <= self.max_delta => match self.base.checked_add(delta) {
+                Some(instant) => (instant, false),
+                None => (self.ceiling, true),
+            },
+            _ => (self.ceiling, true),
         }
     }
 
     /// Map a [`MonoTime`] onto `quinn-proto`'s host [`Instant`] coordinate
     /// system, preserving relative offsets and saturating monotonically on
-    /// multi-century synthetic jumps without stepping backwards.
+    /// multi-century synthetic jumps.
     #[inline]
     pub(super) fn to_quinn(self, now: MonoTime) -> Instant {
-        let delta = now.saturating_duration_since(self.origin);
-        saturating_add_instant(self.base, delta)
+        self.to_quinn_checked(now).0
     }
 
     /// Map a `quinn-proto` deadline [`Instant`] back onto the caller's
-    /// [`MonoTime`] timeline.
+    /// [`MonoTime`] timeline, returning `None` if it lies beyond
+    /// [`MonoTime::MAX`].
     #[inline]
-    pub(super) fn to_mono(self, instant: Instant) -> MonoTime {
+    pub(super) fn to_mono_checked(self, instant: Instant) -> Option<MonoTime> {
         self.origin
-            .saturating_add(instant.saturating_duration_since(self.base))
+            .checked_add(instant.saturating_duration_since(self.base))
     }
 }
 
+/// Compute the largest [`Duration`] `d <= Duration::MAX` such that
+/// `base.checked_add(d)` succeeds on the current platform.
 #[inline]
-fn saturating_add_instant(base: Instant, delta: Duration) -> Instant {
-    if let Some(target) = base.checked_add(delta) {
-        return target;
+fn max_representable_instant_span(base: Instant) -> Duration {
+    if base.checked_add(Duration::MAX).is_some() {
+        return Duration::MAX;
     }
-    // Only reached on synthetic multi-century jumps: saturate monotonically at
-    // the largest representable host `Instant` rather than stepping back to
-    // `base`.
     let mut lo = Duration::ZERO;
-    let mut hi = delta;
-    let mut best = base;
+    let mut hi = Duration::MAX;
     for _ in 0..96 {
         let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
         if mid == lo {
             break;
         }
-        if let Some(candidate) = base.checked_add(mid) {
-            best = candidate;
+        if base.checked_add(mid).is_some() {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    best
+    lo
 }
 
 /// Returns `true` when `R` is `TokioRuntime`.

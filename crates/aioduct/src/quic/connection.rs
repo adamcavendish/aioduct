@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use atomic_waker::AtomicWaker;
 use bytes::Bytes;
@@ -81,6 +82,11 @@ pub(super) struct ProtocolStep {
     pub(super) drained: bool,
     pub(super) close_reason: Option<ConnectionError>,
     pub(super) received_while_closed: bool,
+    pub(super) inbox_processed: bool,
+    /// `quinn-proto` timestamp at which `handle_timeout` ran in this step with
+    /// zero pending-close or inbox state changes, used to detect stuck
+    /// `deadline <= quinn_now` timers when no transmit progressed.
+    pub(super) stuck_timeout_quinn_now: Option<Instant>,
 }
 
 /// Pure RFC 9000 §10.2.2 transmit-discard predicate shared by both Poll and
@@ -132,6 +138,9 @@ impl fmt::Debug for ConnectionShared {
 struct ConnState {
     conn: Connection,
     bridge: QuinnInstantBridge,
+    /// Latched `(mono_target, quinn_deadline)` for `Timer::Close` when a closed
+    /// connection's drain timer lies past bridge saturation or `MonoTime::MAX`.
+    overflowed_close: Option<(MonoTime, Instant)>,
     inbox: VecDeque<ConnectionEvent>,
     connected: bool,
     pending_close: Option<(VarInt, Bytes)>,
@@ -287,6 +296,8 @@ impl ConnectionShared {
         let mut ep_events_has_drained = false;
         let mut drained = false;
         let mut received_while_closed = false;
+        let mut inbox_processed = false;
+        let mut stuck_timeout_quinn_now = None;
         let endpoint_lost;
         let close_reason;
 
@@ -300,28 +311,58 @@ impl ConnectionShared {
             // so `quinn-proto` enters Closing with the caller's code/reason and
             // queues a `CONNECTION_CLOSE` packet before a peer packet can move
             // it to Draining.
+            let mut pending_close_applied = false;
             if let Some((code, reason)) = state.pending_close.take() {
+                state.overflowed_close = None;
                 state.conn.close(quinn_now, code, reason);
+                pending_close_applied = true;
+            }
+
+            // If a closed connection's `Timer::Close` overflowed the bridge's
+            // host `Instant` headroom or `MonoTime::MAX`, fire it at the
+            // latched `quinn-proto` deadline once `now >= target` so the
+            // connection deterministically drains instead of leaking.
+            if let Some((target, fire_quinn)) = state.overflowed_close {
+                if !state.conn.is_closed()
+                    || state.conn.is_drained()
+                    || state.conn.poll_timeout() != Some(fire_quinn)
+                {
+                    state.overflowed_close = None;
+                } else if now >= target {
+                    state.overflowed_close = None;
+                    timeout_due = false;
+                    state.conn.handle_timeout(fire_quinn);
+                }
             }
 
             // Handle any due timeout atomically inside the state lock BEFORE
             // polling `conn` so a concurrent `close()` cannot overwrite
             // `ConnectionError::TimedOut` with `LocallyClosed` and a due
             // deadline can never be lost across cooperative yields.
-            if timeout_due || state.conn.poll_timeout().is_some_and(|d| d <= quinn_now) {
+            let mut ran_timeout = false;
+            if !state.conn.is_drained()
+                && (timeout_due || state.conn.poll_timeout().is_some_and(|d| d <= quinn_now))
+            {
                 timeout_due = false;
+                ran_timeout = true;
                 state.conn.handle_timeout(quinn_now);
             }
             let _ = timeout_due;
 
-            // Always drain already-queued `inbox` events and `conn.poll()` even
-            // when `endpoint_lost` is set so buffered TLS alerts or coalesced
-            // GOAWAY + CONNECTION_CLOSE frames are never lost.
-            while let Some(ev) = state.inbox.pop_front() {
-                if state.conn.is_closed() {
-                    received_while_closed = true;
+            // Drain already-queued `inbox` events even when `endpoint_lost` is
+            // set so buffered TLS alerts or coalesced GOAWAY + CONNECTION_CLOSE
+            // frames are never lost, but skip feeding events to an already-
+            // drained connection (which cannot transition out of `Drained`).
+            if state.conn.is_drained() {
+                state.inbox.clear();
+            } else {
+                while let Some(ev) = state.inbox.pop_front() {
+                    inbox_processed = true;
+                    if state.conn.is_closed() {
+                        received_while_closed = true;
+                    }
+                    state.conn.handle_event(ev);
                 }
-                state.conn.handle_event(ev);
             }
 
             while let Some(ep_ev) = state.conn.poll_endpoint_events() {
@@ -394,6 +435,9 @@ impl ConnectionShared {
             if drained || state.conn.is_drained() {
                 drained = true;
             }
+            if ran_timeout && !pending_close_applied && !inbox_processed && !drained {
+                stuck_timeout_quinn_now = Some(quinn_now);
+            }
             if endpoint_lost {
                 state
                     .close_reason
@@ -411,6 +455,8 @@ impl ConnectionShared {
             drained,
             close_reason,
             received_while_closed,
+            inbox_processed,
+            stuck_timeout_quinn_now,
         }
     }
 
@@ -450,12 +496,58 @@ impl ConnectionShared {
         })
     }
 
-    fn poll_timeout(&self) -> Option<MonoTime> {
+    fn poll_timeout(&self, now: MonoTime) -> QuicTimeout {
         let mut state = self.state.lock();
-        state
-            .conn
-            .poll_timeout()
-            .map(|deadline| state.bridge.to_mono(deadline))
+        let Some(deadline_quinn) = state.conn.poll_timeout() else {
+            state.overflowed_close = None;
+            return QuicTimeout::None;
+        };
+        let (quinn_now, saturated) = state.bridge.to_quinn_checked(now);
+        if deadline_quinn <= quinn_now {
+            state.overflowed_close = None;
+            return QuicTimeout::Due {
+                deadline_quinn: Some(deadline_quinn),
+                saturated,
+            };
+        }
+        if !saturated && let Some(target) = state.bridge.to_mono_checked(deadline_quinn) {
+            state.overflowed_close = None;
+            return QuicTimeout::At(target);
+        }
+        // Either the bridge saturated at its host `Instant` headroom ceiling or
+        // `deadline_quinn` maps past `MonoTime::MAX`.
+        //
+        // For a closed (Closing/Draining) connection, `Timer::Close` is the sole
+        // armed timer in `quinn-proto`: latch its relative duration onto
+        // `MonoTime` so the connection deterministically transitions to
+        // `State::Drained` instead of leaking its driver, socket, and pool slot.
+        if state.conn.is_closed() && !state.conn.is_drained() {
+            let target = match state.overflowed_close {
+                Some((latched_target, latched_q)) if latched_q == deadline_quinn => latched_target,
+                _ => {
+                    let delta = deadline_quinn.saturating_duration_since(quinn_now);
+                    // Saturate at `MonoTime::MAX` so closing slightly before
+                    // `MonoTime::MAX` still waits the remaining timeline span,
+                    // while closing at `MonoTime::MAX` fires after the transmit
+                    // pass has had its turn to emit `CONNECTION_CLOSE`.
+                    let target = now.saturating_add(delta);
+                    state.overflowed_close = Some((target, deadline_quinn));
+                    target
+                }
+            };
+            return if now >= target {
+                QuicTimeout::Due {
+                    deadline_quinn: None,
+                    saturated,
+                }
+            } else {
+                QuicTimeout::At(target)
+            };
+        }
+        // Open connection with an unreachable deadline past bridge saturation
+        // or `MonoTime::MAX`: park cleanly rather than busy-spinning.
+        state.overflowed_close = None;
+        QuicTimeout::None
     }
 
     #[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
@@ -935,6 +1027,7 @@ impl QuicConnecting {
             state: Mutex::new(ConnState {
                 conn,
                 bridge,
+                overflowed_close: None,
                 inbox: VecDeque::new(),
                 connected: false,
                 pending_close: None,
@@ -1529,11 +1622,20 @@ fn send_drained_once(shared: &ConnectionShared, drained_sent: &mut bool) {
     }
 }
 
+struct StepEffects {
+    endpoint_lost: bool,
+    drained: bool,
+    close_reason: Option<ConnectionError>,
+    received_while_closed: bool,
+    inbox_processed: bool,
+    stuck_timeout_quinn_now: Option<Instant>,
+}
+
 fn apply_protocol_step_side_effects(
     shared: &ConnectionShared,
     step: ProtocolStep,
     drained_sent: &mut bool,
-) -> (bool, bool, Option<ConnectionError>, bool) {
+) -> StepEffects {
     let mut endpoint_lost = step.endpoint_lost;
     if !step.ep_events.is_empty() {
         if step.ep_events_has_drained {
@@ -1548,12 +1650,14 @@ fn apply_protocol_step_side_effects(
     for waker in step.wakers {
         waker.wake();
     }
-    (
+    StepEffects {
         endpoint_lost,
-        step.drained,
-        step.close_reason,
-        step.received_while_closed,
-    )
+        drained: step.drained,
+        close_reason: step.close_reason,
+        received_while_closed: step.received_while_closed,
+        inbox_processed: step.inbox_processed,
+        stuck_timeout_quinn_now: step.stuck_timeout_quinn_now,
+    }
 }
 
 fn finish_attached_task<T: Future<Output = ()> + Unpin>(
@@ -1631,38 +1735,207 @@ fn record_connection_exit<T: Future<Output = ()> + Unpin>(
     shared.driver.notify_changed();
 }
 
+/// Backoff bounds when `quinn-proto` keeps returning an already-expired
+/// deadline (`deadline <= handled_quinn_now`) with zero transmit/inbox progress
+/// (e.g. `Timer::LossDetection` masked by `Timer::Pacing` or blocked TX).
+///
+/// Starting at `quinn-proto`'s 1ms `TIMER_GRANULARITY` on idle pacing ensures
+/// real OS clocks genuinely park instead of hot-spinning while keeping
+/// `loss_probes` bounded; starting at 100ms (capped at 1s) while TX is blocked
+/// avoids spinning while still letting RFC 9000 §10.1 `Timer::Idle` fire
+/// promptly even under sustained socket backpressure.
+const STUCK_IDLE_BACKOFF_MIN: Duration = Duration::from_millis(1);
+const STUCK_IDLE_BACKOFF_MAX: Duration = Duration::from_millis(100);
+const STUCK_TX_BLOCKED_BACKOFF_MIN: Duration = Duration::from_millis(100);
+const STUCK_TX_BLOCKED_BACKOFF_MAX: Duration = Duration::from_secs(1);
+const MAX_STUCK_BACKOFF_SHIFT: u8 = 10;
+
+struct ConnectionTimer<T> {
+    sleep: Option<T>,
+    deadline: Option<MonoTime>,
+    stuck_shift: u8,
+}
+
+impl<T: Future<Output = ()> + Unpin> ConnectionTimer<T> {
+    fn new() -> Self {
+        Self {
+            sleep: None,
+            deadline: None,
+            stuck_shift: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+        self.sleep = None;
+    }
+
+    fn reset_stuck_backoff(&mut self) {
+        self.stuck_shift = 0;
+    }
+
+    fn poll_existing(&mut self, cx: &mut Context<'_>) -> bool {
+        if let Some(active) = self.sleep.as_mut()
+            && Pin::new(active).poll(cx).is_ready()
+        {
+            self.clear();
+            return true;
+        }
+        false
+    }
+
+    fn take_if_due(&mut self, now: MonoTime) -> bool {
+        if self.deadline.is_some_and(|d| d <= now) {
+            self.clear();
+            return true;
+        }
+        false
+    }
+
+    fn arm_at(
+        &mut self,
+        make_timer: impl FnOnce(MonoTime) -> T,
+        cx: &mut Context<'_>,
+        deadline: MonoTime,
+    ) -> bool {
+        if self.deadline != Some(deadline) {
+            self.deadline = Some(deadline);
+            self.sleep = Some(make_timer(deadline));
+        }
+        self.poll_existing(cx)
+    }
+
+    /// Arm a backed-off wake timer for a stuck `deadline <= handled_quinn_now`
+    /// without pushing an already-armed future deadline further out on
+    /// unrelated wakeups.
+    fn arm_stuck_backoff(
+        &mut self,
+        make_timer: impl FnOnce(MonoTime) -> T,
+        cx: &mut Context<'_>,
+        now: MonoTime,
+        min_backoff: Duration,
+        max_backoff: Duration,
+    ) -> bool {
+        if let Some(existing) = self.deadline
+            && existing > now
+            && existing <= now.saturating_add(max_backoff)
+        {
+            return self.poll_existing(cx);
+        }
+        let shift = u32::from(self.stuck_shift.min(MAX_STUCK_BACKOFF_SHIFT));
+        let factor = 1u32 << shift;
+        let backoff = min_backoff.saturating_mul(factor).min(max_backoff);
+        self.stuck_shift = self
+            .stuck_shift
+            .saturating_add(1)
+            .min(MAX_STUCK_BACKOFF_SHIFT);
+        match now.checked_add(backoff) {
+            Some(target) => self.arm_at(make_timer, cx, target),
+            None => {
+                self.clear();
+                false
+            }
+        }
+    }
+}
+
+enum QuicTimeout {
+    None,
+    Due {
+        /// Underlying `quinn-proto` deadline when `deadline_quinn <= quinn_now`,
+        /// or `None` when a latched `overflowed_close` is ready to drain.
+        deadline_quinn: Option<Instant>,
+        saturated: bool,
+    },
+    At(MonoTime),
+}
+
+#[derive(Clone, Copy)]
+enum TimerContext {
+    /// Outbound TX sent packets or hit the per-poll transmit budget.
+    TxProgressed,
+    /// Outbound TX is currently blocked (`Poll::Pending` / in-flight send).
+    TxBlocked { stuck_at: Option<Instant> },
+    /// No outbound TX was blocked or sent this round.
+    Idle { stuck_at: Option<Instant> },
+}
+
+enum TimerAction {
+    /// Re-enter the protocol loop immediately with `timeout_due = true`.
+    FireNow,
+    /// Yield once so an in-flight `CONNECTION_CLOSE` send can flush before
+    /// draining at `MonoTime::MAX`.
+    YieldOnce,
+    /// Park cleanly (`Poll::Pending`); timer or socket waker is registered.
+    Park,
+}
+
 fn arm_or_check_timer<T: Future<Output = ()> + Unpin>(
     shared: &ConnectionShared,
-    timer: &mut Option<T>,
-    timer_deadline: &mut Option<MonoTime>,
+    timer: &mut ConnectionTimer<T>,
     make_timer: impl FnOnce(MonoTime) -> T,
     cx: &mut Context<'_>,
     now: MonoTime,
-) -> bool {
-    match shared.poll_timeout() {
-        Some(deadline) if deadline <= now => {
-            *timer_deadline = None;
-            *timer = None;
-            true
-        }
-        Some(deadline) => {
-            if *timer_deadline != Some(deadline) {
-                *timer_deadline = Some(deadline);
-                *timer = Some(make_timer(deadline));
+    context: TimerContext,
+) -> TimerAction {
+    match shared.poll_timeout(now) {
+        QuicTimeout::Due {
+            deadline_quinn: None,
+            ..
+        } => {
+            timer.clear();
+            timer.reset_stuck_backoff();
+            if matches!(context, TimerContext::TxBlocked { .. }) {
+                TimerAction::YieldOnce
+            } else {
+                TimerAction::FireNow
             }
-            if let Some(active) = timer.as_mut()
-                && Pin::new(active).poll(cx).is_ready()
-            {
-                *timer_deadline = None;
-                *timer = None;
-                return true;
-            }
-            false
         }
-        None => {
-            *timer_deadline = None;
-            *timer = None;
-            false
+        QuicTimeout::Due {
+            deadline_quinn: Some(deadline_q),
+            saturated,
+        } => {
+            let stuck_bounds = match context {
+                TimerContext::TxBlocked {
+                    stuck_at: Some(handled),
+                } if deadline_q <= handled => {
+                    Some((STUCK_TX_BLOCKED_BACKOFF_MIN, STUCK_TX_BLOCKED_BACKOFF_MAX))
+                }
+                TimerContext::Idle {
+                    stuck_at: Some(handled),
+                } if deadline_q <= handled => {
+                    Some((STUCK_IDLE_BACKOFF_MIN, STUCK_IDLE_BACKOFF_MAX))
+                }
+                _ => None,
+            };
+            if let Some((min_backoff, max_backoff)) = stuck_bounds {
+                if saturated {
+                    timer.clear();
+                    timer.reset_stuck_backoff();
+                    return TimerAction::Park;
+                }
+                return if timer.arm_stuck_backoff(make_timer, cx, now, min_backoff, max_backoff) {
+                    TimerAction::FireNow
+                } else {
+                    TimerAction::Park
+                };
+            }
+            timer.clear();
+            timer.reset_stuck_backoff();
+            TimerAction::FireNow
+        }
+        QuicTimeout::At(deadline) => {
+            timer.reset_stuck_backoff();
+            if timer.arm_at(make_timer, cx, deadline) {
+                TimerAction::FireNow
+            } else {
+                TimerAction::Park
+            }
+        }
+        QuicTimeout::None => {
+            timer.clear();
+            timer.reset_stuck_backoff();
+            TimerAction::Park
         }
     }
 }
@@ -1772,8 +2045,7 @@ struct PollConnectionDriver<E: PollDriverEnv> {
     pending_tx: Option<QuicDatagram>,
     recycle_buf: Vec<u8>,
     attached_task: Option<E::Task>,
-    timer: Option<E::Timer>,
-    timer_deadline: Option<MonoTime>,
+    timer: ConnectionTimer<E::Timer>,
     drained_sent: bool,
     finished: bool,
 }
@@ -1787,8 +2059,7 @@ impl<E: PollDriverEnv> PollConnectionDriver<E> {
             pending_tx: None,
             recycle_buf: Vec::new(),
             attached_task: None,
-            timer: None,
-            timer_deadline: None,
+            timer: ConnectionTimer::new(),
             drained_sent: false,
             finished: false,
         }
@@ -1885,7 +2156,7 @@ impl<E: PollDriverEnv> PollConnectionDriver<E> {
             |state| env.take_pending_attachment(state),
             cx,
         );
-        drop(self.timer.take());
+        self.timer.clear();
         self.pending_tx = None;
         self.tx_sink.release();
         self.shared.driver.mark_disposed();
@@ -1902,20 +2173,11 @@ impl<E: PollDriverEnv> Future for PollConnectionDriver<E> {
         }
 
         this.shared.driver_waker.register(cx.waker());
-        let mut timeout_due = false;
-        if let Some(timer) = this.timer.as_mut()
-            && Pin::new(timer).poll(cx).is_ready()
-        {
-            this.timer_deadline = None;
-            this.timer = None;
-            timeout_due = true;
-        }
+        let mut timeout_due = this.timer.poll_existing(cx);
 
         for round in 0..MAX_DRIVE_ROUNDS_PER_POLL {
             let now = this.env.now();
-            if this.timer_deadline.is_some_and(|d| d <= now) {
-                this.timer_deadline = None;
-                this.timer = None;
+            if this.timer.take_if_due(now) {
                 timeout_due = true;
             }
 
@@ -1930,8 +2192,17 @@ impl<E: PollDriverEnv> Future for PollConnectionDriver<E> {
 
             let step = this.shared.step_protocol(now, timeout_due);
             timeout_due = false;
-            let (endpoint_lost, drained, close_reason, received_while_closed) =
-                apply_protocol_step_side_effects(&this.shared, step, &mut this.drained_sent);
+            let StepEffects {
+                endpoint_lost,
+                drained,
+                close_reason,
+                received_while_closed,
+                inbox_processed,
+                stuck_timeout_quinn_now,
+            } = apply_protocol_step_side_effects(&this.shared, step, &mut this.drained_sent);
+            if inbox_processed {
+                this.timer.reset_stuck_backoff();
+            }
 
             if endpoint_lost {
                 this.teardown(ConnectionExit::EndpointLost, Some(cx));
@@ -1988,27 +2259,34 @@ impl<E: PollDriverEnv> Future for PollConnectionDriver<E> {
                     let _ = arm_or_check_timer(
                         &this.shared,
                         &mut this.timer,
-                        &mut this.timer_deadline,
                         |d| this.env.sleep_until(d),
                         cx,
                         this.env.now(),
+                        TimerContext::TxProgressed,
                     );
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
                 PollTxOutcome::Blocked => {
-                    if arm_or_check_timer(
+                    match arm_or_check_timer(
                         &this.shared,
                         &mut this.timer,
-                        &mut this.timer_deadline,
                         |d| this.env.sleep_until(d),
                         cx,
                         this.env.now(),
+                        TimerContext::TxBlocked {
+                            stuck_at: stuck_timeout_quinn_now,
+                        },
                     ) {
-                        timeout_due = true;
-                        should_loop = true;
-                    } else {
-                        return Poll::Pending;
+                        TimerAction::FireNow => {
+                            timeout_due = true;
+                            should_loop = true;
+                        }
+                        TimerAction::YieldOnce => {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        TimerAction::Park => return Poll::Pending,
                     }
                 }
                 PollTxOutcome::Sent {
@@ -2027,16 +2305,30 @@ impl<E: PollDriverEnv> Future for PollConnectionDriver<E> {
                 if has_work {
                     should_loop = true;
                 }
-                if arm_or_check_timer(
+                let context = if matches!(tx_outcome, PollTxOutcome::Idle) {
+                    TimerContext::Idle {
+                        stuck_at: stuck_timeout_quinn_now,
+                    }
+                } else {
+                    TimerContext::TxProgressed
+                };
+                match arm_or_check_timer(
                     &this.shared,
                     &mut this.timer,
-                    &mut this.timer_deadline,
                     |d| this.env.sleep_until(d),
                     cx,
                     this.env.now(),
+                    context,
                 ) {
-                    timeout_due = true;
-                    should_loop = true;
+                    TimerAction::FireNow => {
+                        timeout_due = true;
+                        should_loop = true;
+                    }
+                    TimerAction::YieldOnce => {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    TimerAction::Park => {}
                 }
             }
 
@@ -2105,8 +2397,7 @@ struct CompioConnectionTeardown {
     shared: Arc<ConnectionShared>,
     local_attachment: LocalAttachSlot,
     attached_task: Option<LocalBoxUnitFuture>,
-    timer: Option<LocalBoxUnitFuture>,
-    timer_deadline: Option<MonoTime>,
+    timer: ConnectionTimer<LocalBoxUnitFuture>,
     drained_sent: bool,
     torn_down: bool,
     disposed: bool,
@@ -2119,8 +2410,7 @@ impl CompioConnectionTeardown {
             shared,
             local_attachment,
             attached_task: None,
-            timer: None,
-            timer_deadline: None,
+            timer: ConnectionTimer::new(),
             drained_sent: false,
             torn_down: false,
             disposed: false,
@@ -2149,7 +2439,7 @@ impl CompioConnectionTeardown {
             |_state| local_attachment.borrow_mut().take(),
             cx,
         );
-        drop(self.timer.take());
+        self.timer.clear();
     }
 
     fn finish_disposed(mut self) {
@@ -2250,20 +2540,11 @@ async fn run_compio_connection(
 
         std::future::poll_fn(|cx| {
             teardown.shared.driver_waker.register(cx.waker());
-            let mut timeout_due = false;
-            if let Some(timer) = teardown.timer.as_mut()
-                && Pin::new(timer).poll(cx).is_ready()
-            {
-                teardown.timer_deadline = None;
-                teardown.timer = None;
-                timeout_due = true;
-            }
+            let mut timeout_due = teardown.timer.poll_existing(cx);
 
             for round in 0..MAX_DRIVE_ROUNDS_PER_POLL {
                 let now = runtime_ref.now();
-                if teardown.timer_deadline.is_some_and(|d| d <= now) {
-                    teardown.timer_deadline = None;
-                    teardown.timer = None;
+                if teardown.timer.take_if_due(now) {
                     timeout_due = true;
                 }
 
@@ -2274,12 +2555,21 @@ async fn run_compio_connection(
 
                 let step = teardown.shared.step_protocol(now, timeout_due);
                 timeout_due = false;
-                let (endpoint_lost, drained, close_reason, received_while_closed) =
-                    apply_protocol_step_side_effects(
-                        &teardown.shared,
-                        step,
-                        &mut teardown.drained_sent,
-                    );
+                let StepEffects {
+                    endpoint_lost,
+                    drained,
+                    close_reason,
+                    received_while_closed,
+                    inbox_processed,
+                    stuck_timeout_quinn_now,
+                } = apply_protocol_step_side_effects(
+                    &teardown.shared,
+                    step,
+                    &mut teardown.drained_sent,
+                );
+                if inbox_processed {
+                    teardown.timer.reset_stuck_backoff();
+                }
 
                 if endpoint_lost {
                     return Poll::Ready(ConnectionExit::EndpointLost);
@@ -2377,26 +2667,33 @@ async fn run_compio_connection(
                     let _ = arm_or_check_timer(
                         &teardown.shared,
                         &mut teardown.timer,
-                        &mut teardown.timer_deadline,
                         |d| runtime_ref.sleep_until(d),
                         cx,
                         runtime_ref.now(),
+                        TimerContext::TxProgressed,
                     );
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 } else if tx_blocked {
-                    if arm_or_check_timer(
+                    match arm_or_check_timer(
                         &teardown.shared,
                         &mut teardown.timer,
-                        &mut teardown.timer_deadline,
                         |d| runtime_ref.sleep_until(d),
                         cx,
                         runtime_ref.now(),
+                        TimerContext::TxBlocked {
+                            stuck_at: stuck_timeout_quinn_now,
+                        },
                     ) {
-                        timeout_due = true;
-                        should_loop = true;
-                    } else {
-                        return Poll::Pending;
+                        TimerAction::FireNow => {
+                            timeout_due = true;
+                            should_loop = true;
+                        }
+                        TimerAction::YieldOnce => {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        TimerAction::Park => return Poll::Pending,
                     }
                 } else {
                     if sent_datagrams > 0
@@ -2405,16 +2702,30 @@ async fn run_compio_connection(
                     {
                         should_loop = true;
                     }
-                    if arm_or_check_timer(
+                    let context = if sent_datagrams > 0 {
+                        TimerContext::TxProgressed
+                    } else {
+                        TimerContext::Idle {
+                            stuck_at: stuck_timeout_quinn_now,
+                        }
+                    };
+                    match arm_or_check_timer(
                         &teardown.shared,
                         &mut teardown.timer,
-                        &mut teardown.timer_deadline,
                         |d| runtime_ref.sleep_until(d),
                         cx,
                         runtime_ref.now(),
+                        context,
                     ) {
-                        timeout_due = true;
-                        should_loop = true;
+                        TimerAction::FireNow => {
+                            timeout_due = true;
+                            should_loop = true;
+                        }
+                        TimerAction::YieldOnce => {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        TimerAction::Park => {}
                     }
                 }
 

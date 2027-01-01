@@ -480,7 +480,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `quinn::SmolRuntime` explicitly from `R: RuntimePoll` rather than ambient
   runtime sniffing, monotonic protocol caches (`H2cProbeCache`, `AltSvcCache` /
   `RequestTime`, `HstsStore`) follow `R::now`, and remaining timeout/backoff
-  sleeps guard against early wakeups via `DeadlineSleep<R>`.
+  sleeps guard against early wakeups via `SleepUntilMono<R>`.
 - Allow custom `RuntimeLocal` / `LocalMode` engines to establish HTTPS origin
   and HTTPS proxy connections with `rustls` without requiring the `compio`
   feature, and guard native-only modules, re-exports, and

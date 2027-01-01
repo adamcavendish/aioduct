@@ -119,7 +119,7 @@ impl QuicSendStream {
     }
 
     /// Write all bytes in `buf` (test helper).
-    #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+    #[cfg(all(test, feature = "http3", feature = "rustls"))]
     pub(crate) async fn write_all(&mut self, mut buf: &[u8]) -> Result<(), WriteRejection> {
         while !buf.is_empty() {
             let n = std::future::poll_fn(|cx| Pin::new(&mut *self).poll_write(cx, buf)).await?;
