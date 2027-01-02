@@ -25,17 +25,17 @@ use super::qpack::{
 
 /// Validated incoming HTTP/3 response header section (`1xx` or final).
 #[derive(Clone, Debug)]
-pub(crate) struct DecodedResponseHead {
-    pub(crate) response: Response<()>,
+pub struct DecodedResponseHead {
+    pub response: Response<()>,
     /// Validated expected response body length (`Some(0)` when the response
     /// forbids content, such as `HEAD`, `204`, `205`, `304`, or `1xx`).
-    pub(crate) expected_body_len: Option<u64>,
+    pub expected_body_len: Option<u64>,
 }
 
 /// Validates an HTTP/3 request head (method, URI, optional RFC 9220 `:protocol`,
 /// headers, and optional exact body length) against RFC 9114 §§3.1.2, 4.2,
 /// 4.3.1, 4.4 and RFC 9220 §3 before opening a QUIC request stream.
-pub(crate) fn validate_h3_request_head(
+pub fn validate_h3_request_head(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
@@ -250,7 +250,7 @@ fn validate_h3_connect_request_head(
 /// `peer_max_field_section_size` BEFORE a QUIC request stream is opened
 /// (RFC 9114 §4.2.2).
 #[cfg(any(test, feature = "__fuzz"))]
-pub(crate) fn encode_request_headers(
+pub fn encode_request_headers(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
@@ -413,7 +413,7 @@ pub(crate) fn encode_validated_request_headers(
 /// the peer's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §§4.2,
 /// 4.2.2, 4.3; RFC 9110 §6.5).
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
-pub(crate) fn validate_h3_request_trailers(
+pub fn validate_h3_request_trailers(
     trailers: &HeaderMap,
     peer_max_field_section_size: Option<u64>,
 ) -> Result<(), AioductError> {
@@ -440,7 +440,7 @@ pub(crate) fn validate_h3_request_trailers(
 /// [`H2H3FieldPolicy`] and the peer's advertised
 /// `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §§4.1, 4.2, 4.2.2).
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
-pub(crate) fn encode_request_trailers(
+pub fn encode_request_trailers(
     trailers: &HeaderMap,
     peer_max_field_section_size: Option<u64>,
 ) -> Result<Bytes, AioductError> {
@@ -528,7 +528,7 @@ fn parse_optional_single_nonempty_host(
 /// Returns `true` when an HTTP/3 response is defined as never carrying content
 /// or trailers (RFC 9110 §§15.2, 15.3.5, 15.3.6, 15.4.5; RFC 9114 §4.1.2).
 #[inline]
-pub(crate) fn response_forbids_content(method: &Method, status: StatusCode) -> bool {
+pub fn response_forbids_content(method: &Method, status: StatusCode) -> bool {
     *method == Method::HEAD
         || status.is_informational()
         || matches!(
@@ -539,7 +539,7 @@ pub(crate) fn response_forbids_content(method: &Method, status: StatusCode) -> b
 
 /// Strictly decode and validate an incoming HTTP/3 response `HEADERS` frame
 /// payload per RFC 9114 §§4.1.2, 4.2, 4.3, 4.3.2, and 4.5.
-pub(crate) fn decode_response_headers(
+pub fn decode_response_headers(
     payload: &[u8],
     request_method: &Method,
     max_field_section_size: u64,
@@ -643,7 +643,7 @@ pub(crate) fn decode_response_headers(
 
 /// Strictly decode and validate an incoming HTTP/3 response trailer `HEADERS`
 /// frame payload per RFC 9114 §§4.1, 4.1.2, 4.2, and RFC 9110 §6.5.
-pub(crate) fn decode_response_trailers(
+pub fn decode_response_trailers(
     payload: &[u8],
     request_method: &Method,
     status: StatusCode,

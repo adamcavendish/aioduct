@@ -15,25 +15,25 @@ use super::varint::VarIntDecoder;
 
 /// Maximum unknown/GREASE unidirectional streams tolerated per connection
 /// before flagging peer flooding with `H3_EXCESSIVE_LOAD` (RFC 9114 §10.5).
-pub(crate) const MAX_IGNORED_UNI_STREAMS: u32 = 64;
+pub const MAX_IGNORED_UNI_STREAMS: u32 = 64;
 
 /// Maximum consecutive non-productive control frames (unknown/GREASE frames or
 /// redundant identical `GOAWAY` frames) tolerated before closing with
 /// `H3_EXCESSIVE_LOAD` (RFC 9114 §10.5).
-pub(crate) const MAX_NON_PRODUCTIVE_CONTROL_FRAMES: u32 = 64;
+pub const MAX_NON_PRODUCTIVE_CONTROL_FRAMES: u32 = 64;
 
 /// Maximum consecutive skipped unknown/GREASE control-stream payload bytes
 /// tolerated before closing with `H3_EXCESSIVE_LOAD` (RFC 9114 §10.5).
-pub(crate) const MAX_NON_PRODUCTIVE_CONTROL_BYTES: u64 = 64 * 1024;
+pub const MAX_NON_PRODUCTIVE_CONTROL_BYTES: u64 = 64 * 1024;
 
 /// Maximum total `GOAWAY` frames tolerated per connection before closing with
 /// `H3_EXCESSIVE_LOAD` (RFC 9114 §§5.2, 10.5). A compliant two-phase graceful
 /// shutdown sends at most 2 `GOAWAY` frames (`2^62 - 4` then the final ID).
-pub(crate) const MAX_GOAWAY_FRAMES: u32 = 64;
+pub const MAX_GOAWAY_FRAMES: u32 = 64;
 
 /// Classification of a peer-initiated unidirectional stream (RFC 9114 §6.2).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum UniStreamKind {
+pub enum UniStreamKind {
     /// Control stream (`0x00`, RFC 9114 §6.2.1).
     Control,
     /// Push stream (`0x01`, RFC 9114 §6.2.2).
@@ -48,7 +48,7 @@ pub(crate) enum UniStreamKind {
 
 impl UniStreamKind {
     #[inline]
-    pub(crate) const fn from_wire(stream_type: u64) -> Self {
+    pub const fn from_wire(stream_type: u64) -> Self {
         match stream_type {
             CONTROL_STREAM_TYPE => Self::Control,
             PUSH_STREAM_TYPE => Self::Push,
@@ -62,12 +62,12 @@ impl UniStreamKind {
 /// Incremental decoder for the leading QUIC varint stream type on an incoming
 /// peer unidirectional stream.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct UniStreamHeaderDecoder {
+pub struct UniStreamHeaderDecoder {
     varint: VarIntDecoder,
 }
 
 impl UniStreamHeaderDecoder {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             varint: VarIntDecoder::new(),
         }
@@ -75,7 +75,7 @@ impl UniStreamHeaderDecoder {
 
     /// Feed bytes from `input` (advancing `input` past consumed bytes), returning
     /// `Some(kind)` once the leading stream type integer is complete.
-    pub(crate) fn decode(&mut self, input: &mut Bytes) -> Option<UniStreamKind> {
+    pub fn decode(&mut self, input: &mut Bytes) -> Option<UniStreamKind> {
         let (decoded, consumed) = self.varint.feed(input);
         let _ = input.split_to(consumed);
         decoded.map(UniStreamKind::from_wire)
@@ -85,7 +85,7 @@ impl UniStreamHeaderDecoder {
 /// Decision made by [`PeerUniStreams`] when a peer-initiated unidirectional
 /// stream's leading type header completes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum UniStreamDecision {
+pub enum UniStreamDecision {
     /// Attach this stream as the peer's single HTTP/3 control stream.
     Control,
     /// Attach this stream as the peer's single QPACK encoder stream.
@@ -100,7 +100,7 @@ pub(crate) enum UniStreamDecision {
 /// Tracks singleton peer unidirectional critical streams on a client HTTP/3
 /// connection (RFC 9114 §6.2 / RFC 9204 §4.2).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct PeerUniStreams {
+pub struct PeerUniStreams {
     has_control: bool,
     has_qpack_encoder: bool,
     has_qpack_decoder: bool,
@@ -112,7 +112,7 @@ impl PeerUniStreams {
     /// leading stream-type varint completed (RFC 9114 §6.2). Bounded by
     /// [`MAX_IGNORED_UNI_STREAMS`] so a peer cannot churn empty streams
     /// indefinitely (RFC 9114 §10.5).
-    pub(crate) fn record_aborted_before_type(&mut self) -> Result<(), H3ConnectionClose> {
+    pub fn record_aborted_before_type(&mut self) -> Result<(), H3ConnectionClose> {
         self.ignored_unknown_streams = self.ignored_unknown_streams.saturating_add(1);
         if self.ignored_unknown_streams > MAX_IGNORED_UNI_STREAMS {
             return Err(H3ConnectionClose::excessive_load(
@@ -124,10 +124,7 @@ impl PeerUniStreams {
 
     /// Admit a newly identified peer unidirectional stream or return the
     /// required connection-fatal RFC 9114 / RFC 9204 error.
-    pub(crate) fn accept(
-        &mut self,
-        kind: UniStreamKind,
-    ) -> Result<UniStreamDecision, H3ConnectionClose> {
+    pub fn accept(&mut self, kind: UniStreamKind) -> Result<UniStreamDecision, H3ConnectionClose> {
         match kind {
             UniStreamKind::Control => {
                 //= references/rfc/rfc9114.txt#section-6.2.1
@@ -193,7 +190,7 @@ impl PeerUniStreams {
 
 /// Validated events emitted by [`ControlStreamState`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ControlEvent {
+pub enum ControlEvent {
     /// Initial `SETTINGS` frame received and validated (RFC 9114 §7.2.4).
     Settings(PeerSettings),
     /// Validated `GOAWAY` frame received with monotonically non-increasing
@@ -203,7 +200,7 @@ pub(crate) enum ControlEvent {
 
 /// Pure Sans-IO state machine for the peer's HTTP/3 control stream (RFC 9114
 /// §§5.2, 6.2.1, 7.2).
-pub(crate) struct ControlStreamState {
+pub struct ControlStreamState {
     decoder: FrameDecoder,
     peer_settings: Option<PeerSettings>,
     goaway_id: Option<u64>,
@@ -219,7 +216,7 @@ impl Default for ControlStreamState {
 }
 
 impl ControlStreamState {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             decoder: FrameDecoder::new(),
             peer_settings: None,
@@ -232,19 +229,19 @@ impl ControlStreamState {
 
     /// Returns the validated peer settings once received.
     #[cfg(any(feature = "doh3", test))]
-    pub(crate) const fn peer_settings(&self) -> Option<PeerSettings> {
+    pub const fn peer_settings(&self) -> Option<PeerSettings> {
         self.peer_settings
     }
 
     /// Returns the lowest validated `GOAWAY` stream ID received so far, if any.
     #[cfg(any(feature = "doh3", test))]
-    pub(crate) const fn goaway_id(&self) -> Option<u64> {
+    pub const fn goaway_id(&self) -> Option<u64> {
         self.goaway_id
     }
 
     /// Feed a received byte chunk from the peer's control stream, appending any
     /// emitted [`ControlEvent`]s into `events`.
-    pub(crate) fn feed(
+    pub fn feed(
         &mut self,
         mut input: Bytes,
         events: &mut Vec<ControlEvent>,
@@ -349,7 +346,7 @@ impl ControlStreamState {
 
     /// Closure or reset of the peer's control stream is always a critical-stream
     /// connection error (RFC 9114 §6.2.1).
-    pub(crate) fn on_eof(&self) -> H3ConnectionClose {
+    pub fn on_eof(&self) -> H3ConnectionClose {
         //= references/rfc/rfc9114.txt#section-6.2.1
         //# If either control
         //# stream is closed at any point, this MUST be treated as a connection

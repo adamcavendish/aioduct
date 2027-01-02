@@ -526,7 +526,7 @@ fn compute_slot_len(config: &EndpointConfig, max_receive_segments: usize) -> usi
 /// Cloneable `Send + Sync` handle to an async QUIC client endpoint driving one
 /// readiness-based [`H3UdpSocket`].
 #[derive(Clone, Debug)]
-pub(crate) struct QuicEndpoint {
+pub struct QuicEndpoint {
     handle: EndpointHandleGuard,
     socket: Arc<dyn H3UdpSocket>,
     runtime: Arc<dyn QuicRuntime>,
@@ -535,7 +535,7 @@ pub(crate) struct QuicEndpoint {
 impl QuicEndpoint {
     /// Construct a new QUIC client endpoint over `socket` and spawn its
     /// background receive/demux driver on `runtime`.
-    pub(crate) fn new(
+    pub fn new(
         config: EndpointConfig,
         socket: Arc<dyn H3UdpSocket>,
         runtime: Arc<dyn QuicRuntime>,
@@ -571,17 +571,17 @@ impl QuicEndpoint {
     }
 
     /// Return the endpoint driver's lifecycle tracker.
-    pub(crate) fn driver(&self) -> &Driver {
+    pub fn driver(&self) -> &Driver {
         &self.handle.0.driver
     }
 
     /// Configure the default [`ClientConfig`] used by [`Self::connect`].
-    pub(crate) fn set_default_client_config(&mut self, config: ClientConfig) {
+    pub fn set_default_client_config(&mut self, config: ClientConfig) {
         self.handle.0.set_default_client_config(config);
     }
 
     /// Initiate an outbound QUIC connection to `addr` using SNI `server_name`.
-    pub(crate) fn connect(
+    pub fn connect(
         &self,
         addr: SocketAddr,
         server_name: &str,
@@ -591,7 +591,7 @@ impl QuicEndpoint {
     }
 
     /// Initiate an outbound QUIC connection using an explicit [`ClientConfig`].
-    pub(crate) fn connect_with(
+    pub fn connect_with(
         &self,
         config: ClientConfig,
         addr: SocketAddr,
@@ -609,7 +609,7 @@ impl QuicEndpoint {
     }
 
     /// Close all active connections on this endpoint with `error_code` and `reason`.
-    pub(crate) fn close(&self, error_code: VarInt, reason: &[u8]) {
+    pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         self.handle.0.close(error_code, reason);
     }
 

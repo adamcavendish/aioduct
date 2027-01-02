@@ -17,7 +17,7 @@ use event_listener::Event;
 /// Owned, dependency-free projection of `quinn_proto::ConnectionError` shared
 /// across boundary converters and the zero-TLS fuzz harness.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum MappedConnectionClose {
+pub enum MappedConnectionClose {
     TimedOut,
     ApplicationClosed {
         code: u64,
@@ -83,17 +83,17 @@ impl From<&quinn_proto::ConnectionError> for MappedConnectionClose {
     not(target_arch = "wasm32"),
     any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
 ))]
-pub(crate) type DriverReason = quinn_proto::ConnectionError;
+pub type DriverReason = quinn_proto::ConnectionError;
 
 #[cfg(not(all(
     not(target_arch = "wasm32"),
     any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
 )))]
-pub(crate) type DriverReason = MappedConnectionClose;
+pub type DriverReason = MappedConnectionClose;
 
 /// Terminal outcome recorded when an endpoint or connection driver stops.
 #[derive(Debug)]
-pub(crate) enum DriverTermination {
+pub enum DriverTermination {
     /// Driver exited normally, carrying the QUIC connection close reason if known.
     Finished(Option<DriverReason>),
     /// Driver terminated due to a fatal UDP I/O error.
@@ -107,7 +107,7 @@ pub(crate) enum DriverTermination {
 /// Shared termination and disposal receipt for one QUIC endpoint or connection
 /// driver. Holds no socket or protocol handles of its own.
 #[derive(Clone, Debug)]
-pub(crate) struct Driver(Arc<DriverState>);
+pub struct Driver(Arc<DriverState>);
 
 #[derive(Debug, Default)]
 struct DriverState {
@@ -122,11 +122,11 @@ struct DriverState {
 }
 
 impl Driver {
-    pub(crate) fn endpoint() -> Self {
+    pub fn endpoint() -> Self {
         Self(Arc::default())
     }
 
-    pub(crate) fn connection(&self) -> Self {
+    pub fn connection(&self) -> Self {
         Self(Arc::new(DriverState {
             endpoint: Some(self.clone()),
             ..DriverState::default()
@@ -134,7 +134,7 @@ impl Driver {
     }
 
     /// Persist a close reason observed by upper layers before QUIC drains.
-    pub(crate) fn remember_close_reason(&self, reason: Option<DriverReason>) {
+    pub fn remember_close_reason(&self, reason: Option<DriverReason>) {
         if let Some(reason) = reason {
             let _ = self.0.close_reason.set(reason);
         }
@@ -142,7 +142,7 @@ impl Driver {
 
     /// Return the first recorded terminal outcome, cascading non-normal
     /// endpoint failure into child connection drivers as `EndpointLost`.
-    pub(crate) fn outcome(&self) -> Option<Arc<DriverTermination>> {
+    pub fn outcome(&self) -> Option<Arc<DriverTermination>> {
         if let Some(exit) = self.0.exit.get() {
             return Some(exit.clone());
         }
@@ -178,12 +178,12 @@ impl Driver {
         }
     }
 
-    pub(crate) async fn disposed(&self) {
+    pub async fn disposed(&self) {
         self.wait_for(&self.0.disposed, &self.0.disposed_event)
             .await;
     }
 
-    pub(crate) async fn handles_disposed(&self) {
+    pub async fn handles_disposed(&self) {
         self.wait_for(&self.0.handles_gone, &self.0.handles_event)
             .await;
     }
@@ -235,7 +235,7 @@ impl Driver {
         not(target_arch = "wasm32"),
         any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
     ))]
-    pub(crate) fn record_io(&self, error: io::Error) {
+    pub fn record_io(&self, error: io::Error) {
         self.set_io_without_notify(error);
         self.notify_changed();
     }
@@ -244,12 +244,12 @@ impl Driver {
         not(target_arch = "wasm32"),
         any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
     ))]
-    pub(crate) fn record_stopped(&self) {
+    pub fn record_stopped(&self) {
         self.set_stopped_without_notify();
         self.notify_changed();
     }
 
-    pub(crate) fn record_finished(&self, close_reason: Option<DriverReason>) {
+    pub fn record_finished(&self, close_reason: Option<DriverReason>) {
         if self.outcome().is_none() {
             let reason = close_reason.or_else(|| self.0.close_reason.get().cloned());
             self.record(DriverTermination::Finished(reason));
@@ -261,13 +261,13 @@ impl Driver {
         self.0.changed.notify(usize::MAX);
     }
 
-    pub(crate) fn mark_disposed(&self) {
+    pub fn mark_disposed(&self) {
         self.0.disposed.store(true, Ordering::Release);
         self.0.disposed_event.notify(usize::MAX);
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn record_for_test(&self, exit: DriverTermination) {
+    pub fn record_for_test(&self, exit: DriverTermination) {
         self.record(exit);
         self.notify_changed();
     }
@@ -277,8 +277,8 @@ impl Driver {
 /// detached receive streams or `stopped()` futures. Declared after protocol
 /// handles so its destructor fires only after every local handle has dropped.
 #[derive(Debug)]
-pub(crate) struct HandleOwner {
-    pub(crate) driver: Driver,
+pub struct HandleOwner {
+    pub driver: Driver,
 }
 
 impl Drop for HandleOwner {
@@ -291,7 +291,7 @@ impl Drop for HandleOwner {
 /// Identifies whether a UDP socket error occurred on an endpoint driver or a
 /// per-connection driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DriverRole {
+pub enum DriverRole {
     Endpoint,
     Connection,
 }
@@ -299,14 +299,14 @@ pub(crate) enum DriverRole {
 /// Classification helper for UDP socket error handling across endpoint and
 /// connection drivers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SocketOperation {
+pub enum SocketOperation {
     Send,
     Receive,
 }
 
 /// Returns whether a UDP I/O error during `op` on an endpoint or connection
 /// driver should terminate the driver with [`DriverTermination::Io`].
-pub(crate) fn should_record_io(role: DriverRole, op: SocketOperation, kind: io::ErrorKind) -> bool {
+pub fn should_record_io(role: DriverRole, op: SocketOperation, kind: io::ErrorKind) -> bool {
     // Transient backpressure (`WouldBlock`), signal interruption (`Interrupted`),
     // and unconnected ICMP port-unreachable resets on receive (`ConnectionReset`,
     // e.g. Windows WSAECONNRESET) are never fatal driver failures.

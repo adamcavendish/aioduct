@@ -3,6 +3,8 @@ pub(crate) mod executor;
 #[cfg(test)]
 pub(crate) mod fake;
 mod fallback_resolver;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod fuzz_shim;
 #[cfg(any(test, feature = "smol", feature = "compio", feature = "dns"))]
 pub(crate) mod read_buf;
 pub(crate) mod resolve_plan;

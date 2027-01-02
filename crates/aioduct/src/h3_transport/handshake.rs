@@ -188,7 +188,7 @@ fn connect_error(error: ConnectionError, exit: Option<&DriverTermination>) -> Ai
     connect_error_mapped(MappedConnectionClose::from(error), exit)
 }
 
-pub(super) fn connect_error_mapped(
+pub fn connect_error_mapped(
     error: MappedConnectionClose,
     exit: Option<&DriverTermination>,
 ) -> AioductError {
@@ -212,7 +212,7 @@ pub(super) fn driver_can_explain(error: &ConnectionError) -> bool {
     driver_can_explain_mapped(&MappedConnectionClose::from(error))
 }
 
-pub(super) fn driver_can_explain_mapped(error: &MappedConnectionClose) -> bool {
+pub fn driver_can_explain_mapped(error: &MappedConnectionClose) -> bool {
     // Only local closure or retryable peer refusal/timeout/reset can be
     // superseded by a concurrent driver failure; fatal protocol/crypto errors
     // are never masked.
@@ -222,7 +222,7 @@ pub(super) fn driver_can_explain_mapped(error: &MappedConnectionClose) -> bool {
 /// RFC 9001 §4.8 maps a TLS alert to CRYPTO_ERROR. Only a locally
 /// generated verification failure identifies a bad server. A peer's
 /// CONNECTION_CLOSE could instead reject the client's credentials.
-pub(crate) fn identity_failure(error: &AioductError) -> bool {
+pub fn identity_failure(error: &AioductError) -> bool {
     error
         .http_protocol()
         .and_then(HttpProtocolError::quic_local_crypto_alert)
@@ -230,7 +230,7 @@ pub(crate) fn identity_failure(error: &AioductError) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HandshakeFailure {
+pub enum HandshakeFailure {
     Fatal,
     Peer,
     EndpointLost,
@@ -242,7 +242,7 @@ impl From<bool> for HandshakeFailure {
     }
 }
 
-pub(super) fn retryable(error: &AioductError) -> bool {
+pub fn retryable(error: &AioductError) -> bool {
     classify(error) != HandshakeFailure::Fatal
 }
 
@@ -275,7 +275,7 @@ pub(super) fn is_candidate_retryable(error: &AioductError) -> bool {
     retryable(error) || is_local_candidate_retryable(error)
 }
 
-pub(crate) fn classify(error: &AioductError) -> HandshakeFailure {
+pub fn classify(error: &AioductError) -> HandshakeFailure {
     match error.unwrap_context() {
         AioductError::Io(error) => is_retryable_udp_kind(error.kind()).into(),
         AioductError::HttpProtocol(protocol) => match protocol {

@@ -12,7 +12,7 @@ use crate::{AioductError, HttpProtocolError};
 type Cause = HttpProtocolError;
 
 #[derive(Clone, Default)]
-pub(super) struct RequestOwners(Arc<Mutex<Registry>>);
+pub struct RequestOwners(Arc<Mutex<Registry>>);
 
 #[derive(Default)]
 struct Registry {
@@ -75,18 +75,18 @@ impl RequestOwners {
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(super) fn sender_handle<T: Send + 'static>(&self, sender: T) -> OwnerSender<T> {
+    pub fn sender_handle<T: Send + 'static>(&self, sender: T) -> OwnerSender<T> {
         OwnerSender(self.register(sender))
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(super) fn opening<F: Future + Send + 'static>(&self, future: F) -> Opening<F> {
+    pub fn opening<F: Future + Send + 'static>(&self, future: F) -> Opening<F> {
         Opening(self.register(Box::pin(future)))
     }
 
     /// Call after explicitly making QUIC terminal. No arbitrary poll, drop or
     /// waker runs with our registry/record mutex held.
-    pub(super) fn close(&self, cause: Cause) {
+    pub fn close(&self, cause: Cause) {
         let (owners, cause) = {
             let mut registry = self.0.lock().unwrap_or_else(|e| e.into_inner());
             let cause = registry.cause.get_or_insert(cause).clone();
@@ -105,7 +105,7 @@ impl RequestOwners {
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(super) fn active(&self) -> usize {
+    pub fn active(&self) -> usize {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -114,7 +114,7 @@ impl RequestOwners {
     }
 }
 
-pub(super) struct Registration {
+pub struct Registration {
     registry: RequestOwners,
     id: u64,
 }
@@ -167,7 +167,7 @@ impl<T: Send> Revoke for Record<T> {
 
 /// Generic revocable sender slot backing [`Sender`] and zero-TLS fuzz tests.
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
-pub(super) struct OwnerSender<T>(Arc<Record<T>>);
+pub struct OwnerSender<T>(Arc<Record<T>>);
 
 impl<T> Clone for OwnerSender<T> {
     fn clone(&self) -> Self {
@@ -176,7 +176,7 @@ impl<T> Clone for OwnerSender<T> {
 }
 
 impl<T: Send> OwnerSender<T> {
-    pub(super) fn clone_with<R>(&self, clone: impl FnOnce(&T) -> R) -> Result<R, AioductError> {
+    pub fn clone_with<R>(&self, clone: impl FnOnce(&T) -> R) -> Result<R, AioductError> {
         let state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
         match state.owner.as_ref().and_then(|owner| owner.value.as_ref()) {
             Some(sender) => Ok(clone(sender)),
@@ -189,7 +189,7 @@ impl<T: Send> OwnerSender<T> {
         }
     }
 
-    pub(super) fn is_ready_with(&self, ready: impl FnOnce(&T) -> bool) -> bool {
+    pub fn is_ready_with(&self, ready: impl FnOnce(&T) -> bool) -> bool {
         self.0
             .0
             .lock()
@@ -219,15 +219,15 @@ impl Sender {
 }
 
 #[cfg(any(test, feature = "__fuzz"))]
-pub(super) struct Opening<F>(Arc<Record<Pin<Box<F>>>>);
+pub struct Opening<F>(Arc<Record<Pin<Box<F>>>>);
 
 /// The opening registration covers the synchronous handoff into the upload
 /// task and response owner. Destroy its value before returning the registration.
 #[cfg(any(test, feature = "__fuzz"))]
-pub(super) struct Opened<T> {
-    pub(super) value: T,
+pub struct Opened<T> {
+    pub value: T,
     #[cfg_attr(not(feature = "__fuzz"), allow(dead_code))]
-    pub(super) registration: Option<Registration>,
+    pub registration: Option<Registration>,
 }
 
 #[cfg(any(test, feature = "__fuzz"))]

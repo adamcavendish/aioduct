@@ -18,41 +18,41 @@ use super::error::H3ConnectionClose;
 use super::varint::{self, VarIntDecoder};
 
 /// RFC 9114 §6.2.1 HTTP/3 control unidirectional stream type.
-pub(crate) const CONTROL_STREAM_TYPE: u64 = 0x00;
+pub const CONTROL_STREAM_TYPE: u64 = 0x00;
 /// RFC 9114 §6.2.2 HTTP/3 push unidirectional stream type.
-pub(crate) const PUSH_STREAM_TYPE: u64 = 0x01;
+pub const PUSH_STREAM_TYPE: u64 = 0x01;
 /// RFC 9204 §4.2 QPACK encoder unidirectional stream type.
-pub(crate) const QPACK_ENCODER_STREAM_TYPE: u64 = 0x02;
+pub const QPACK_ENCODER_STREAM_TYPE: u64 = 0x02;
 /// RFC 9204 §4.2 QPACK decoder unidirectional stream type.
-pub(crate) const QPACK_DECODER_STREAM_TYPE: u64 = 0x03;
+pub const QPACK_DECODER_STREAM_TYPE: u64 = 0x03;
 
 /// RFC 9114 §7.2.1 `DATA` frame type.
-pub(crate) const FRAME_DATA: u64 = 0x00;
+pub const FRAME_DATA: u64 = 0x00;
 /// RFC 9114 §7.2.2 `HEADERS` frame type.
-pub(crate) const FRAME_HEADERS: u64 = 0x01;
+pub const FRAME_HEADERS: u64 = 0x01;
 /// RFC 9114 §7.2.3 `CANCEL_PUSH` frame type.
-pub(crate) const FRAME_CANCEL_PUSH: u64 = 0x03;
+pub const FRAME_CANCEL_PUSH: u64 = 0x03;
 /// RFC 9114 §7.2.4 `SETTINGS` frame type.
-pub(crate) const FRAME_SETTINGS: u64 = 0x04;
+pub const FRAME_SETTINGS: u64 = 0x04;
 /// RFC 9114 §7.2.5 `PUSH_PROMISE` frame type.
-pub(crate) const FRAME_PUSH_PROMISE: u64 = 0x05;
+pub const FRAME_PUSH_PROMISE: u64 = 0x05;
 /// RFC 9114 §7.2.6 `GOAWAY` frame type.
-pub(crate) const FRAME_GOAWAY: u64 = 0x07;
+pub const FRAME_GOAWAY: u64 = 0x07;
 /// RFC 9114 §7.2.7 `MAX_PUSH_ID` frame type.
-pub(crate) const FRAME_MAX_PUSH_ID: u64 = 0x0d;
+pub const FRAME_MAX_PUSH_ID: u64 = 0x0d;
 
 /// Returns `true` for HTTP/2 frame types reserved by RFC 9114 §7.2.8 / §11.2.1
 /// (`PRIORITY = 0x02`, `PING = 0x06`, `WINDOW_UPDATE = 0x08`, `CONTINUATION = 0x09`).
 /// Receipt on ANY stream MUST trigger `H3_FRAME_UNEXPECTED`.
 #[inline]
-pub(crate) const fn is_reserved_h2_frame(frame_type: u64) -> bool {
+pub const fn is_reserved_h2_frame(frame_type: u64) -> bool {
     matches!(frame_type, 0x02 | 0x06 | 0x08 | 0x09)
 }
 
 /// Encode a `DATA` frame header (`0x00` + payload length varint) into a stack
 /// buffer, returning `(buf, len)` with zero heap allocation.
 #[inline]
-pub(crate) fn encode_data_header(payload_len: u64) -> Option<([u8; 9], usize)> {
+pub fn encode_data_header(payload_len: u64) -> Option<([u8; 9], usize)> {
     let (len_bytes, len_width) = varint::encode_to_array(payload_len)?;
     let mut out = [0u8; 9];
     out[0] = FRAME_DATA as u8;
@@ -62,7 +62,7 @@ pub(crate) fn encode_data_header(payload_len: u64) -> Option<([u8; 9], usize)> {
 
 /// Wrap an already-encoded QPACK field section into a single contiguous
 /// `HEADERS` frame (`0x01` + length varint + payload).
-pub(crate) fn encode_headers_frame(qpack_payload: &[u8]) -> Option<Bytes> {
+pub fn encode_headers_frame(qpack_payload: &[u8]) -> Option<Bytes> {
     let (len_bytes, len_width) = varint::encode_to_array(qpack_payload.len() as u64)?;
     let mut out = Vec::with_capacity(1 + len_width + qpack_payload.len());
     out.push(FRAME_HEADERS as u8);
@@ -86,7 +86,7 @@ pub(crate) fn encode_goaway_frame(id: u64) -> Option<Bytes> {
 /// Decode a single-varint control frame payload (`GOAWAY`, `CANCEL_PUSH`,
 /// `MAX_PUSH_ID`), rejecting empty, truncated, or trailing-byte payloads with
 /// `H3_FRAME_ERROR` (RFC 9114 §7.1 / §10.8).
-pub(crate) fn decode_single_varint_payload(
+pub fn decode_single_varint_payload(
     payload: &[u8],
     frame_name: &'static str,
 ) -> Result<u64, H3ConnectionClose> {
@@ -106,7 +106,7 @@ pub(crate) fn decode_single_varint_payload(
 /// Instruction returned by the caller's frame-header policy callback when a
 /// new HTTP/3 frame header `(frame_type, length)` is decoded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FrameAction {
+pub enum FrameAction {
     /// Stream payload chunks directly via [`FrameItem::Data`] without buffering.
     StreamData,
     /// Buffer the complete payload (of the validated `usize` byte length) and
@@ -118,7 +118,7 @@ pub(crate) enum FrameAction {
 
 /// Decoded item emitted by [`FrameDecoder::decode_next`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum FrameItem {
+pub enum FrameItem {
     /// A non-empty chunk of a `DATA` frame payload (zero-copy slice of input).
     Data(Bytes),
     /// A zero-length `DATA` frame completed cleanly (RFC 9114 §7.2.1).
@@ -148,7 +148,7 @@ enum DecoderState {
 
 /// Incremental, zero-copy streaming HTTP/3 frame decoder shared by control and
 /// request streams.
-pub(crate) struct FrameDecoder {
+pub struct FrameDecoder {
     state: DecoderState,
 }
 
@@ -159,7 +159,7 @@ impl Default for FrameDecoder {
 }
 
 impl FrameDecoder {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             state: DecoderState::ReadingType(VarIntDecoder::new()),
         }
@@ -173,7 +173,7 @@ impl FrameDecoder {
     /// - `Ok(None)` when `input` has been fully consumed and more stream bytes
     ///   are needed.
     /// - `Err(err)` when `on_header` rejects the frame header.
-    pub(crate) fn decode_next<E>(
+    pub fn decode_next<E>(
         &mut self,
         input: &mut Bytes,
         mut on_header: impl FnMut(u64, u64) -> Result<FrameAction, E>,
@@ -298,7 +298,7 @@ impl FrameDecoder {
     /// Returns `Err(H3_FRAME_ERROR)` whenever FIN arrives inside a partial
     /// frame header or incomplete frame payload (including `DATA`, `HEADERS`,
     /// `SETTINGS`, `GOAWAY`, or skipped extension frames).
-    pub(crate) fn on_eof(&self) -> Result<(), H3ConnectionClose> {
+    pub fn on_eof(&self) -> Result<(), H3ConnectionClose> {
         //= references/rfc/rfc9114.txt#section-7.1
         //# A frame payload that contains additional bytes
         //# after the identified fields or a frame payload that terminates before

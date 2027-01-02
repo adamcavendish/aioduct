@@ -25,7 +25,7 @@ const MAX_PREFIX_INT_CONTINUATIONS: usize = 9;
 
 /// Indexing / sensitivity instruction for an outgoing QPACK field line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Indexing {
+pub enum Indexing {
     /// Permit static indexing or standard literal encoding (`N = 0`).
     Default,
     /// Mark as never-indexed (`N = 1`, RFC 9204 §§4.5.4, 4.5.6, 7.1.3) to
@@ -36,7 +36,7 @@ pub(crate) enum Indexing {
 
 /// Encode an RFC 9204 §4.1.1 / RFC 7541 §5.1 prefixed integer into `out`.
 #[inline]
-pub(crate) fn encode_prefixed_int(out: &mut Vec<u8>, prefix_mask: u8, prefix_bits: u8, value: u64) {
+pub fn encode_prefixed_int(out: &mut Vec<u8>, prefix_mask: u8, prefix_bits: u8, value: u64) {
     debug_assert!((1..=8).contains(&prefix_bits));
     let max_prefix = (1u64 << prefix_bits) - 1;
     if value < max_prefix {
@@ -124,14 +124,14 @@ fn encode_string(out: &mut Vec<u8>, prefix_mask: u8, h_bit: u8, len_prefix_bits:
 /// Write the RFC 9204 §4.5.1 zero-dynamic-table field section prefix
 /// (`Required Insert Count = 0`, `Sign = 0`, `Delta Base = 0`).
 #[inline]
-pub(crate) fn encode_empty_prefix(out: &mut Vec<u8>) {
+pub fn encode_empty_prefix(out: &mut Vec<u8>) {
     out.push(0x00);
     out.push(0x00);
 }
 
 /// Encode one `(name, value)` field line into `out` using static table matches
 /// and RFC 9204 §4.5.4 / §4.5.6 never-indexed protection when requested.
-pub(crate) fn encode_field_line(out: &mut Vec<u8>, name: &[u8], value: &[u8], indexing: Indexing) {
+pub fn encode_field_line(out: &mut Vec<u8>, name: &[u8], value: &[u8], indexing: Indexing) {
     let never_indexed = indexing == Indexing::NeverIndexed;
     match static_table::lookup(name, value) {
         StaticMatch::Exact(index) if !never_indexed => {
@@ -241,7 +241,7 @@ fn map_string_failure<E>(
 /// zero-dynamic-table mode, enforcing `max_field_section_size` incrementally
 /// (RFC 9114 §4.2.2) and invoking `on_field(name, value, indexing)` for each
 /// decoded field line.
-pub(crate) fn decode_field_section<E>(
+pub fn decode_field_section<E>(
     payload: &[u8],
     max_field_section_size: u64,
     mut on_field: impl FnMut(&[u8], &[u8], Indexing) -> Result<(), E>,
@@ -436,14 +436,14 @@ pub(crate) fn decode_field_section<E>(
 
 /// Control-flow rejection returned by [`decode_field_section`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum DecodeSectionOutcome<E> {
+pub enum DecodeSectionOutcome<E> {
     Connection(H3ConnectionClose),
     TooLarge { actual_size: u64, max_size: u64 },
     Callback(E),
 }
 
 impl DecodeSectionOutcome<Cow<'static, str>> {
-    pub(crate) fn into_stream_rejection(self) -> H3StreamRejection {
+    pub fn into_stream_rejection(self) -> H3StreamRejection {
         match self {
             Self::Connection(close) => H3StreamRejection::Connection(close),
             Self::TooLarge {
@@ -461,12 +461,12 @@ impl DecodeSectionOutcome<Cow<'static, str>> {
 /// Maximum redundant `Set Dynamic Table Capacity(0)` (`0x20`) instructions
 /// tolerated on the peer's QPACK encoder stream before closing with
 /// `H3_EXCESSIVE_LOAD` (RFC 9114 §10.5).
-pub(crate) const MAX_REDUNDANT_CAPACITY_ZERO_INSTRUCTIONS: u32 = 64;
+pub const MAX_REDUNDANT_CAPACITY_ZERO_INSTRUCTIONS: u32 = 64;
 
 /// Streaming validator for the peer's QPACK encoder unidirectional stream
 /// (`0x02`, RFC 9204 §4.3) when local `SETTINGS_QPACK_MAX_TABLE_CAPACITY == 0`.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct EncoderStreamValidator {
+pub struct EncoderStreamValidator {
     capacity_zero_instructions: u32,
 }
 
@@ -478,7 +478,7 @@ impl EncoderStreamValidator {
     /// capacity or table insertion/duplication is a connection error of type
     /// `QPACK_ENCODER_STREAM_ERROR` (`0x201`). Flooding redundant `0x20`
     /// instructions is bounded with `H3_EXCESSIVE_LOAD` (RFC 9114 §10.5).
-    pub(crate) fn feed(&mut self, chunk: &[u8]) -> Result<(), H3ConnectionClose> {
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<(), H3ConnectionClose> {
         //= references/rfc/rfc9204.txt#section-4.3.1
         //# The decoder MUST treat a new dynamic table capacity
         //# value that exceeds this limit as a connection error of type
@@ -501,7 +501,7 @@ impl EncoderStreamValidator {
 
     /// Closure or reset of the peer's QPACK encoder stream is always a
     /// critical-stream connection error (RFC 9204 §4.2).
-    pub(crate) fn on_eof(&self) -> H3ConnectionClose {
+    pub fn on_eof(&self) -> H3ConnectionClose {
         H3ConnectionClose::closed_critical_stream("peer closed QPACK encoder stream")
     }
 }
@@ -510,13 +510,13 @@ impl EncoderStreamValidator {
 /// peer's QPACK decoder stream above the number of client-opened request
 /// streams before closing with `H3_EXCESSIVE_LOAD` (RFC 9114 §10.5; RFC 9204
 /// §2.2.2.2).
-pub(crate) const MAX_UNPROMPTED_DECODER_CANCELLATIONS: u64 = 64;
+pub const MAX_UNPROMPTED_DECODER_CANCELLATIONS: u64 = 64;
 
 /// Streaming validator for the peer's QPACK decoder unidirectional stream
 /// (`0x03`, RFC 9204 §4.4) when the client encoder never inserts dynamic table
 /// entries (`insert_count == 0`).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DecoderStreamValidator {
+pub struct DecoderStreamValidator {
     /// When `Some((value, seen, shift))`, we are mid-way through a multi-byte
     /// `Stream Cancellation` 6-bit prefixed integer (RFC 9000 §2.1: stream IDs
     /// are 62-bit integers `<= MAX_VARINT`).
@@ -529,7 +529,7 @@ impl DecoderStreamValidator {
     /// additional opened-stream allowance (convenience wrapper for unit tests
     /// and fuzzing).
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn feed(&mut self, chunk: &[u8]) -> Result<(), H3ConnectionClose> {
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<(), H3ConnectionClose> {
         self.feed_with_opened_streams(chunk, 0)
     }
 
@@ -537,7 +537,7 @@ impl DecoderStreamValidator {
     /// `MAX_UNPROMPTED_DECODER_CANCELLATIONS + opened_request_streams`
     /// `Stream Cancellation` instructions before closing with
     /// `H3_EXCESSIVE_LOAD` (RFC 9114 §10.5).
-    pub(crate) fn feed_with_opened_streams(
+    pub fn feed_with_opened_streams(
         &mut self,
         chunk: &[u8],
         opened_request_streams: u64,
@@ -612,7 +612,7 @@ impl DecoderStreamValidator {
 
     /// Closure or reset of the peer's QPACK decoder stream is always a
     /// critical-stream connection error (RFC 9204 §4.2).
-    pub(crate) fn on_eof(&self) -> H3ConnectionClose {
+    pub fn on_eof(&self) -> H3ConnectionClose {
         H3ConnectionClose::closed_critical_stream("peer closed QPACK decoder stream")
     }
 }

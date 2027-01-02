@@ -14,17 +14,17 @@ use super::headers::{decode_response_headers, decode_response_trailers};
 
 /// Maximum consecutive `1xx` interim responses tolerated before a final
 /// response (matches `h2_proto` to bound malicious `1xx` loops).
-pub(crate) const MAX_INTERIM_RESPONSES: usize = 16;
+pub const MAX_INTERIM_RESPONSES: usize = 16;
 
 /// Maximum consecutive non-productive request-stream frames (0-length `DATA`
 /// or unknown/GREASE frames) tolerated without a productive frame before
 /// closing with `H3_EXCESSIVE_LOAD` (RFC 9114 §10.5).
-pub(crate) const MAX_NON_PRODUCTIVE_STREAM_FRAMES: u32 = 64;
+pub const MAX_NON_PRODUCTIVE_STREAM_FRAMES: u32 = 64;
 
 /// Maximum consecutive skipped payload bytes in unknown/GREASE request-stream
 /// frames tolerated without a productive frame before closing with
 /// `H3_EXCESSIVE_LOAD` (RFC 9114 §10.5).
-pub(crate) const MAX_NON_PRODUCTIVE_STREAM_BYTES: u64 = 64 * 1024;
+pub const MAX_NON_PRODUCTIVE_STREAM_BYTES: u64 = 64 * 1024;
 
 /// Extra wire headroom factor & constant added to `max_field_section_size`
 /// before rejecting an oversized `HEADERS` frame at the frame header.
@@ -38,7 +38,7 @@ const HEADERS_WIRE_OVERHEAD_CAP: u64 = 64;
 
 /// Decoded HTTP/3 response stream event emitted by [`ResponseStream::decode_next`].
 #[derive(Clone, Debug)]
-pub(crate) enum ResponseEvent {
+pub enum ResponseEvent {
     /// Interim `1xx` response head (RFC 9114 §4.1); caller continues polling
     /// for the final response.
     Interim(#[cfg_attr(not(any(test, feature = "__fuzz")), allow(dead_code))] StatusCode),
@@ -61,7 +61,7 @@ enum MessagePhase {
 
 /// Pure Sans-IO per-stream HTTP/3 response frame decoder and message state
 /// machine.
-pub(crate) struct ResponseStream {
+pub struct ResponseStream {
     method: Method,
     max_field_section_size: u64,
     decoder: FrameDecoder,
@@ -75,7 +75,7 @@ pub(crate) struct ResponseStream {
 
 impl ResponseStream {
     /// Create a new response stream decoder for a request sent with `method`.
-    pub(crate) fn new(method: Method, max_field_section_size: u64) -> Self {
+    pub fn new(method: Method, max_field_section_size: u64) -> Self {
         Self {
             method,
             max_field_section_size,
@@ -93,14 +93,14 @@ impl ResponseStream {
     /// this stream (RFC 9114 §4.1.1 replay-safety tracking).
     #[cfg(any(test, feature = "__fuzz"))]
     #[inline]
-    pub(crate) const fn saw_interim(&self) -> bool {
+    pub const fn saw_interim(&self) -> bool {
         self.saw_interim
     }
 
     /// Returns `true` once final headers have been delivered.
     #[cfg(any(test, feature = "__fuzz"))]
     #[inline]
-    pub(crate) const fn has_final_headers(&self) -> bool {
+    pub const fn has_final_headers(&self) -> bool {
         !matches!(self.phase, MessagePhase::AwaitingFinalHeaders { .. })
     }
 
@@ -108,7 +108,7 @@ impl ResponseStream {
     /// stream into active tunnel mode (RFC 9114 §4.4 / RFC 9220 §3).
     #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
     #[inline]
-    pub(crate) const fn is_tunnel_active(&self) -> bool {
+    pub const fn is_tunnel_active(&self) -> bool {
         matches!(self.phase, MessagePhase::TunnelActive)
     }
 
@@ -116,7 +116,7 @@ impl ResponseStream {
     /// (`Some(0)` once trailers or EOF have been reached).
     #[cfg(all(feature = "http3", feature = "rustls"))]
     #[inline]
-    pub(crate) const fn remaining_body_len(&self) -> Option<u64> {
+    pub const fn remaining_body_len(&self) -> Option<u64> {
         match self.phase {
             MessagePhase::AwaitingFinalHeaders { .. } | MessagePhase::TunnelActive => None,
             MessagePhase::ReceivingBody { .. } => self.body_length.remaining(),
@@ -128,7 +128,7 @@ impl ResponseStream {
     /// (`HEAD`, `204`, `205`, `304`, `Content-Length: 0`, or already finished).
     #[cfg(all(feature = "http3", feature = "rustls"))]
     #[inline]
-    pub(crate) const fn expects_no_body(&self) -> bool {
+    pub const fn expects_no_body(&self) -> bool {
         match self.phase {
             MessagePhase::AwaitingFinalHeaders { .. } | MessagePhase::TunnelActive => false,
             MessagePhase::ReceivingBody { .. } => matches!(self.body_length.expected(), Some(0)),
@@ -140,7 +140,7 @@ impl ResponseStream {
     /// trailer sections (`HEAD`, `204`, `205`, or `304`).
     #[cfg(all(feature = "http3", feature = "rustls"))]
     #[inline]
-    pub(crate) fn forbids_body_and_trailers(&self) -> bool {
+    pub fn forbids_body_and_trailers(&self) -> bool {
         matches!(
             self.phase,
             MessagePhase::ReceivingBody { status }
@@ -161,7 +161,7 @@ impl ResponseStream {
     /// stream bytes are needed (valid 0-length `DATA` frames and unknown/GREASE
     /// extension frames are skipped transparently without returning `None`
     /// prematurely while more bytes remain in `input`).
-    pub(crate) fn decode_next(
+    pub fn decode_next(
         &mut self,
         input: &mut Bytes,
     ) -> Result<Option<ResponseEvent>, H3StreamRejection> {
@@ -312,7 +312,7 @@ impl ResponseStream {
     /// - Any truncated frame header or payload -> `H3_FRAME_ERROR` (connection error).
     /// - FIN before receiving final response headers -> `H3_MESSAGE_ERROR` (stream error).
     /// - FIN with fewer body bytes than `Content-Length` -> `H3_MESSAGE_ERROR` (stream error).
-    pub(crate) fn finish(&mut self) -> Result<(), H3StreamRejection> {
+    pub fn finish(&mut self) -> Result<(), H3StreamRejection> {
         // Check truncated frame state FIRST so truncated DATA/HEADERS/unknown
         // frames always surface as RFC 9114 §7.1 H3_FRAME_ERROR.
         self.decoder.on_eof()?;

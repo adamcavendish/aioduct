@@ -23,6 +23,11 @@ impl FuzzMonoClock {
         Self(MonoClock::for_runtime::<R>())
     }
 
+    /// Construct a clock backed by a custom monotonic timestamp function.
+    pub const fn from_mono_fn(now: fn() -> MonoTime) -> Self {
+        Self(MonoClock::from_mono_fn(now))
+    }
+
     /// Sample the current monotonic timestamp on this clock's timeline.
     pub fn now(self) -> MonoTime {
         self.0.now()

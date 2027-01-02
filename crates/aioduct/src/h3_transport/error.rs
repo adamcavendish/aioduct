@@ -36,14 +36,11 @@ pub(super) fn from_quic_connect_error(error: ConnectError) -> HttpProtocolError 
     map_quic_connect_error(kind, message)
 }
 
-pub(super) fn map_quic_connect_error(
-    kind: QuicConnectErrorKind,
-    message: String,
-) -> HttpProtocolError {
+pub fn map_quic_connect_error(kind: QuicConnectErrorKind, message: String) -> HttpProtocolError {
     HttpProtocolError::QuicConnect { kind, message }
 }
 
-pub(super) fn map_connection_error(error: MappedConnectionClose) -> HttpProtocolError {
+pub fn map_connection_error(error: MappedConnectionClose) -> HttpProtocolError {
     match error {
         MappedConnectionClose::TimedOut => HttpProtocolError::Timeout {
             version: Some(HttpProtocolVersion::Http3),
@@ -105,7 +102,7 @@ pub(super) fn map_connection_error(error: MappedConnectionClose) -> HttpProtocol
     not(target_arch = "wasm32"),
     any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
 ))]
-pub(super) fn from_quic_connection_error(error: QuinnConnectionError) -> HttpProtocolError {
+pub fn from_quic_connection_error(error: QuinnConnectionError) -> HttpProtocolError {
     map_connection_error(MappedConnectionClose::from(error))
 }
 
@@ -113,11 +110,11 @@ pub(super) fn from_quic_connection_error(error: QuinnConnectionError) -> HttpPro
     not(target_arch = "wasm32"),
     any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
 )))]
-pub(super) fn from_quic_connection_error(error: MappedConnectionClose) -> HttpProtocolError {
+pub fn from_quic_connection_error(error: MappedConnectionClose) -> HttpProtocolError {
     map_connection_error(error)
 }
 
-pub(super) fn from_driver_termination(mut exit: &DriverTermination) -> HttpProtocolError {
+pub fn from_driver_termination(mut exit: &DriverTermination) -> HttpProtocolError {
     let endpoint_lost = matches!(exit, DriverTermination::EndpointLost(_));
     while let DriverTermination::EndpointLost(cause) = exit {
         exit = cause;
@@ -191,14 +188,14 @@ pub(super) fn from_driver_termination(mut exit: &DriverTermination) -> HttpProto
     }
 }
 
-pub(super) fn map_h3_remote_closing(last_stream_id: u64) -> HttpProtocolError {
+pub fn map_h3_remote_closing(last_stream_id: u64) -> HttpProtocolError {
     HttpProtocolError::Http3GoAway {
         last_stream_id,
         message: "remote is closing the connection".to_owned(),
     }
 }
 
-pub(super) fn map_h3_stream_reset(code: u64) -> HttpProtocolError {
+pub fn map_h3_stream_reset(code: u64) -> HttpProtocolError {
     HttpProtocolError::Http3StreamReset {
         code,
         message: "remote reset stream".to_owned(),
@@ -252,5 +249,42 @@ pub(super) fn h3_error_to_io(error: &AioductError) -> io::Error {
         }) => io::Error::new(*kind, error.to_string()),
         AioductError::Io(io_err) => io::Error::new(io_err.kind(), io_err.message().to_owned()),
         other => io::Error::other(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use quinn_proto::{ApplicationClose, ConnectionError as QuinnConnectionError, VarInt};
+
+    use super::*;
+    use crate::h3_transport::lifecycle::{established_driver_cause, setup_driver_cause};
+
+    #[test]
+    fn application_closed_varint_clamped_driver_cause_matches_expected() {
+        let reason = Bytes::from_static(b"endpoint driver future was dropped");
+        for code in [u64::MAX, 1u64 << 62, (1u64 << 62) - 1, 0x100] {
+            let clamped = VarInt::from_u64(code).unwrap_or(VarInt::MAX);
+            let close_reason = QuinnConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: clamped,
+                reason: reason.clone(),
+            });
+            for exit in [
+                DriverTermination::Stopped,
+                DriverTermination::Finished(None),
+            ] {
+                let expected = from_driver_termination(&DriverTermination::Finished(Some(
+                    close_reason.clone(),
+                )));
+                assert_eq!(
+                    setup_driver_cause(&exit, Some(close_reason.clone())),
+                    expected
+                );
+                assert_eq!(
+                    established_driver_cause(&exit, Some(close_reason.clone())),
+                    expected
+                );
+            }
+        }
     }
 }

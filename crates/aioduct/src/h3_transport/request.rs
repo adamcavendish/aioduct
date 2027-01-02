@@ -40,7 +40,7 @@ use super::control_sync::ControlSync;
 use super::error::map_h3_stream_reset;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum H3ReplayEvidence {
+pub enum H3ReplayEvidence {
     ProvenUnprocessed,
     VersionFallback,
     Ambiguous,
@@ -51,12 +51,12 @@ pub(crate) enum H3ReplayEvidence {
 /// the response to the caller (RFC 8470 §5.2).
 #[cfg(all(feature = "http3", feature = "rustls"))]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SentInEarlyData;
+pub struct SentInEarlyData;
 
 /// Outcome of a pooled HTTP/3 send failure, carrying an unsent request back
 /// when the stream failed cleanly during `OpenRequest` or reporting 0-RTT
 /// rejection for automatic 1-RTT recovery.
-pub(crate) enum H3SendOutcome<B = BoxBodySend> {
+pub enum H3SendOutcome<B = BoxBodySend> {
     Recovered {
         error: AioductError,
         request: Box<Request<B>>,
@@ -83,7 +83,7 @@ impl<B> std::fmt::Debug for H3SendOutcome<B> {
 }
 
 impl<B> H3SendOutcome<B> {
-    pub(crate) fn into_error(self) -> AioductError {
+    pub fn into_error(self) -> AioductError {
         match self {
             Self::Recovered { error, .. } | Self::Failed(error) => error,
             #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -96,7 +96,7 @@ impl<B> H3SendOutcome<B> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum H3Operation {
+pub enum H3Operation {
     OpenRequest,
     SendData,
     SendTrailers,
@@ -974,7 +974,7 @@ where
 }
 
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
-pub(super) fn can_promote_to_goaway(protocol: &HttpProtocolError) -> bool {
+pub fn can_promote_to_goaway(protocol: &HttpProtocolError) -> bool {
     is_graceful_goaway_companion(protocol)
         || matches!(
             protocol,
@@ -985,7 +985,7 @@ pub(super) fn can_promote_to_goaway(protocol: &HttpProtocolError) -> bool {
 }
 
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
-pub(super) fn downgrade_error_after_interim(error: AioductError) -> AioductError {
+pub fn downgrade_error_after_interim(error: AioductError) -> AioductError {
     match error {
         AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
             code: HttpProtocolError::H3_REQUEST_REJECTED,
@@ -1006,10 +1006,7 @@ pub(super) fn downgrade_error_after_interim(error: AioductError) -> AioductError
 }
 
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
-pub(super) fn can_recover_opening_request(
-    stream_id: Option<u64>,
-    protocol: &HttpProtocolError,
-) -> bool {
+pub fn can_recover_opening_request(stream_id: Option<u64>, protocol: &HttpProtocolError) -> bool {
     if stream_id.is_none() {
         protocol.is_h3_eligible_opening_error()
     } else {
@@ -1184,7 +1181,7 @@ impl<'a> ExchangeFailureContext<'a> {
 /// Consult the persisted transport cause only on the error path, resolve
 /// endpoint/driver loss diagnostics before formatting, and apply the operation
 /// prefix to the winning [`HttpProtocolError`].
-pub(super) fn prefer_driver_error(
+pub fn prefer_driver_error(
     operation: H3Operation,
     error: AioductError,
     lifecycle: &super::lifecycle::Lifecycle,
@@ -1221,7 +1218,7 @@ pub(super) fn prefer_driver_error(
 ///   `QPACK_DECOMPRESSION_FAILED`, etc.) over graceful closes, stateless resets,
 ///   local closes, or idle timeouts so a corrupt peer cannot downgrade a
 ///   non-retryable framing error into a retryable close or timeout.
-pub(super) fn should_replace_with_driver_cause(
+pub fn should_replace_with_driver_cause(
     protocol: &HttpProtocolError,
     cause: &HttpProtocolError,
 ) -> bool {
@@ -1245,7 +1242,7 @@ pub(super) fn should_replace_with_driver_cause(
     true
 }
 
-pub(super) fn is_graceful_goaway_companion(cause: &HttpProtocolError) -> bool {
+pub fn is_graceful_goaway_companion(cause: &HttpProtocolError) -> bool {
     match cause {
         HttpProtocolError::Http3Connection { .. } => cause.is_h3_no_error_equivalent(),
         HttpProtocolError::QuicClosed {
@@ -1593,7 +1590,7 @@ where
     map_stream_write_result(operation, result)
 }
 
-pub(crate) fn replay_evidence(error: &AioductError) -> Option<H3ReplayEvidence> {
+pub fn replay_evidence(error: &AioductError) -> Option<H3ReplayEvidence> {
     //= references/rfc/rfc9114.txt#section-4.1.1
     //# If a stream is cancelled after receiving a complete response, the
     //# client MAY ignore the cancellation and use the response.  However, if
@@ -1624,19 +1621,19 @@ pub(crate) fn replay_evidence(error: &AioductError) -> Option<H3ReplayEvidence> 
     }
 }
 
-pub(crate) fn is_endpoint_failure(error: &AioductError) -> bool {
+pub fn is_endpoint_failure(error: &AioductError) -> bool {
     error
         .http_protocol()
         .is_some_and(HttpProtocolError::is_h3_endpoint_failure)
 }
 
-pub(crate) fn connection_is_unusable(error: &AioductError) -> bool {
+pub fn connection_is_unusable(error: &AioductError) -> bool {
     error
         .http_protocol()
         .is_some_and(HttpProtocolError::is_h3_connection_unusable)
 }
 
-pub(super) fn h3_protocol_error(operation: H3Operation, cause: HttpProtocolError) -> AioductError {
+pub fn h3_protocol_error(operation: H3Operation, cause: HttpProtocolError) -> AioductError {
     AioductError::HttpProtocol(cause.with_operation_prefix(&format!("HTTP/3 {operation} failed")))
 }
 

@@ -14,12 +14,12 @@ use quinn_proto::{Chunk, ConnectionError, StreamId, VarInt};
 use super::connection::ConnectionHandles;
 
 /// Re-exported `quinn-proto` stream chunk returned by [`QuicRecvStream::poll_read_chunk`].
-pub(crate) type QuicChunk = Chunk;
+pub type QuicChunk = Chunk;
 
 /// Internal stream write rejection carrier (non-`std::error::Error` per error
 /// architecture rules).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum WriteRejection {
+pub enum WriteRejection {
     /// The peer requested that we stop sending on this stream with `STOP_SENDING`.
     Stopped(VarInt),
     /// The underlying QUIC connection was lost.
@@ -33,7 +33,7 @@ pub(crate) enum WriteRejection {
 
 /// Internal stream finish rejection carrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FinishRejection {
+pub enum FinishRejection {
     /// The peer requested that we stop sending on this stream with `STOP_SENDING`.
     Stopped(VarInt),
     /// The stream was already finished or reset.
@@ -44,7 +44,7 @@ pub(crate) enum FinishRejection {
 
 /// Internal stream read rejection carrier.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ReadRejection {
+pub enum ReadRejection {
     /// The peer reset the stream with `RESET_STREAM`.
     Reset(VarInt),
     /// The underlying QUIC connection was lost.
@@ -57,7 +57,7 @@ pub(crate) enum ReadRejection {
 
 /// Internal stream `stopped()` rejection carrier.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum StoppedRejection {
+pub enum StoppedRejection {
     /// The underlying QUIC connection was lost before the stream finished.
     ConnectionLost(ConnectionError),
     /// This stream was opened in 0-RTT early data and the server rejected 0-RTT.
@@ -66,7 +66,7 @@ pub(crate) enum StoppedRejection {
 
 /// Outgoing half of a QUIC stream.
 #[derive(Debug)]
-pub(crate) struct QuicSendStream {
+pub struct QuicSendStream {
     id: StreamId,
     is_0rtt: bool,
     locally_reset: Arc<AtomicBool>,
@@ -84,7 +84,7 @@ impl QuicSendStream {
     }
 
     /// Return the QUIC stream identifier.
-    pub(crate) fn id(&self) -> StreamId {
+    pub fn id(&self) -> StreamId {
         self.id
     }
 
@@ -99,7 +99,7 @@ impl QuicSendStream {
     /// Always checks the connection close state and 0-RTT rejection before
     /// buffering into `quinn-proto` so a closed connection or recycled 1-RTT
     /// `StreamId` never accepts bytes from a stale stream handle.
-    pub(crate) fn poll_write(
+    pub fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
@@ -108,7 +108,7 @@ impl QuicSendStream {
     }
 
     /// Signal clean end-of-stream (`FIN`).
-    pub(crate) fn finish(&mut self) -> Result<(), FinishRejection> {
+    pub fn finish(&mut self) -> Result<(), FinishRejection> {
         self.handles.finish_send_stream(self.id, self.is_0rtt)
     }
 
@@ -116,7 +116,7 @@ impl QuicSendStream {
     ///
     /// Also wakes any pending [`QuicStopped`] waiters so a locally reset stream
     /// never parks `stopped()` until connection close.
-    pub(crate) fn reset(&mut self, error_code: VarInt) -> bool {
+    pub fn reset(&mut self, error_code: VarInt) -> bool {
         self.handles
             .reset_send_stream(self.id, self.is_0rtt, &self.locally_reset, error_code)
     }
@@ -126,7 +126,7 @@ impl QuicSendStream {
     ///
     /// Creating the returned [`QuicStopped`] allocates no waiter state; dropping
     /// a polled [`QuicStopped`] removes its waiter registration immediately.
-    pub(crate) fn stopped(&self) -> QuicStopped {
+    pub fn stopped(&self) -> QuicStopped {
         QuicStopped {
             id: self.id,
             is_0rtt: self.is_0rtt,
@@ -156,7 +156,7 @@ impl Drop for QuicSendStream {
 /// Self-cleaning future returned by [`QuicSendStream::stopped`].
 #[derive(Debug)]
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub(crate) struct QuicStopped {
+pub struct QuicStopped {
     id: StreamId,
     is_0rtt: bool,
     locally_reset: Arc<AtomicBool>,
@@ -199,7 +199,7 @@ pub(super) enum RecvState {
 
 /// Incoming half of a QUIC stream.
 #[derive(Debug)]
-pub(crate) struct QuicRecvStream {
+pub struct QuicRecvStream {
     id: StreamId,
     is_0rtt: bool,
     state: RecvState,
@@ -228,7 +228,7 @@ impl QuicRecvStream {
     /// so terminal HTTP/3 snapshots and coalesced peer `GOAWAY` frames survive
     /// connection closure, and always finalizes `quinn-proto` chunks so
     /// receive flow-control updates (`MAX_STREAM_DATA` / `MAX_DATA`) are sent.
-    pub(crate) fn poll_read_chunk(
+    pub fn poll_read_chunk(
         &mut self,
         cx: &mut Context<'_>,
         max_length: usize,
@@ -249,7 +249,7 @@ impl QuicRecvStream {
     }
 
     /// Tell the peer to stop sending on this stream (`STOP_SENDING(error_code)`).
-    pub(crate) fn stop(&mut self, error_code: VarInt) -> bool {
+    pub fn stop(&mut self, error_code: VarInt) -> bool {
         self.handles
             .stop_recv_stream(self.id, self.is_0rtt, &mut self.state, error_code)
     }

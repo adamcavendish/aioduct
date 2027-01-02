@@ -9,7 +9,7 @@ use crate::{HttpProtocolVersion, PeerOrigin};
 
 /// HTTP/3, QPACK, or HTTP Datagram 62-bit application error code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct H3ErrorCode(pub(crate) u64);
+pub struct H3ErrorCode(pub u64);
 
 #[allow(
     dead_code,
@@ -19,30 +19,27 @@ impl H3ErrorCode {
     /// RFC 9297 §5.2 `H3_DATAGRAM_ERROR` (`0x0033`).
     pub(crate) const H3_DATAGRAM_ERROR: Self = Self(HttpProtocolError::H3_DATAGRAM_ERROR);
     /// RFC 9114 §8.1 `H3_NO_ERROR` (`0x0100`).
-    pub(crate) const H3_NO_ERROR: Self = Self(HttpProtocolError::H3_NO_ERROR);
+    pub const H3_NO_ERROR: Self = Self(HttpProtocolError::H3_NO_ERROR);
     /// RFC 9114 §8.1 `H3_GENERAL_PROTOCOL_ERROR` (`0x0101`).
-    pub(crate) const H3_GENERAL_PROTOCOL_ERROR: Self =
-        Self(HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR);
+    pub const H3_GENERAL_PROTOCOL_ERROR: Self = Self(HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR);
     /// RFC 9114 §8.1 `H3_INTERNAL_ERROR` (`0x0102`).
-    pub(crate) const H3_INTERNAL_ERROR: Self = Self(HttpProtocolError::H3_INTERNAL_ERROR);
+    pub const H3_INTERNAL_ERROR: Self = Self(HttpProtocolError::H3_INTERNAL_ERROR);
     /// RFC 9114 §8.1 `H3_STREAM_CREATION_ERROR` (`0x0103`).
-    pub(crate) const H3_STREAM_CREATION_ERROR: Self =
-        Self(HttpProtocolError::H3_STREAM_CREATION_ERROR);
+    pub const H3_STREAM_CREATION_ERROR: Self = Self(HttpProtocolError::H3_STREAM_CREATION_ERROR);
     /// RFC 9114 §8.1 `H3_CLOSED_CRITICAL_STREAM` (`0x0104`).
-    pub(crate) const H3_CLOSED_CRITICAL_STREAM: Self =
-        Self(HttpProtocolError::H3_CLOSED_CRITICAL_STREAM);
+    pub const H3_CLOSED_CRITICAL_STREAM: Self = Self(HttpProtocolError::H3_CLOSED_CRITICAL_STREAM);
     /// RFC 9114 §8.1 `H3_FRAME_UNEXPECTED` (`0x0105`).
-    pub(crate) const H3_FRAME_UNEXPECTED: Self = Self(HttpProtocolError::H3_FRAME_UNEXPECTED);
+    pub const H3_FRAME_UNEXPECTED: Self = Self(HttpProtocolError::H3_FRAME_UNEXPECTED);
     /// RFC 9114 §8.1 `H3_FRAME_ERROR` (`0x0106`).
-    pub(crate) const H3_FRAME_ERROR: Self = Self(HttpProtocolError::H3_FRAME_ERROR);
+    pub const H3_FRAME_ERROR: Self = Self(HttpProtocolError::H3_FRAME_ERROR);
     /// RFC 9114 §8.1 `H3_EXCESSIVE_LOAD` (`0x0107`).
-    pub(crate) const H3_EXCESSIVE_LOAD: Self = Self(HttpProtocolError::H3_EXCESSIVE_LOAD);
+    pub const H3_EXCESSIVE_LOAD: Self = Self(HttpProtocolError::H3_EXCESSIVE_LOAD);
     /// RFC 9114 §8.1 `H3_ID_ERROR` (`0x0108`).
-    pub(crate) const H3_ID_ERROR: Self = Self(HttpProtocolError::H3_ID_ERROR);
+    pub const H3_ID_ERROR: Self = Self(HttpProtocolError::H3_ID_ERROR);
     /// RFC 9114 §8.1 `H3_SETTINGS_ERROR` (`0x0109`).
-    pub(crate) const H3_SETTINGS_ERROR: Self = Self(HttpProtocolError::H3_SETTINGS_ERROR);
+    pub const H3_SETTINGS_ERROR: Self = Self(HttpProtocolError::H3_SETTINGS_ERROR);
     /// RFC 9114 §8.1 `H3_MISSING_SETTINGS` (`0x010a`).
-    pub(crate) const H3_MISSING_SETTINGS: Self = Self(HttpProtocolError::H3_MISSING_SETTINGS);
+    pub const H3_MISSING_SETTINGS: Self = Self(HttpProtocolError::H3_MISSING_SETTINGS);
     /// RFC 9114 §8.1 `H3_REQUEST_REJECTED` (`0x010b`).
     pub(crate) const H3_REQUEST_REJECTED: Self = Self(HttpProtocolError::H3_REQUEST_REJECTED);
     /// RFC 9114 §8.1 `H3_REQUEST_CANCELLED` (`0x010c`).
@@ -50,30 +47,30 @@ impl H3ErrorCode {
     /// RFC 9114 §8.1 `H3_REQUEST_INCOMPLETE` (`0x010d`).
     pub(crate) const H3_REQUEST_INCOMPLETE: Self = Self(HttpProtocolError::H3_REQUEST_INCOMPLETE);
     /// RFC 9114 §8.1 `H3_MESSAGE_ERROR` (`0x010e`).
-    pub(crate) const H3_MESSAGE_ERROR: Self = Self(HttpProtocolError::H3_MESSAGE_ERROR);
+    pub const H3_MESSAGE_ERROR: Self = Self(HttpProtocolError::H3_MESSAGE_ERROR);
     /// RFC 9114 §8.1 `H3_CONNECT_ERROR` (`0x010f`).
     pub(crate) const H3_CONNECT_ERROR: Self = Self(HttpProtocolError::H3_CONNECT_ERROR);
     /// RFC 9114 §8.1 `H3_VERSION_FALLBACK` (`0x0110`).
     pub(crate) const H3_VERSION_FALLBACK: Self = Self(HttpProtocolError::H3_VERSION_FALLBACK);
     /// RFC 9204 §6 `QPACK_DECOMPRESSION_FAILED` (`0x0200`).
-    pub(crate) const QPACK_DECOMPRESSION_FAILED: Self =
+    pub const QPACK_DECOMPRESSION_FAILED: Self =
         Self(HttpProtocolError::QPACK_DECOMPRESSION_FAILED);
     /// RFC 9204 §6 `QPACK_ENCODER_STREAM_ERROR` (`0x0201`).
-    pub(crate) const QPACK_ENCODER_STREAM_ERROR: Self =
+    pub const QPACK_ENCODER_STREAM_ERROR: Self =
         Self(HttpProtocolError::QPACK_ENCODER_STREAM_ERROR);
     /// RFC 9204 §6 `QPACK_DECODER_STREAM_ERROR` (`0x0202`).
-    pub(crate) const QPACK_DECODER_STREAM_ERROR: Self =
+    pub const QPACK_DECODER_STREAM_ERROR: Self =
         Self(HttpProtocolError::QPACK_DECODER_STREAM_ERROR);
 
     /// Return the raw 62-bit numeric code.
     #[inline]
-    pub(crate) const fn value(self) -> u64 {
+    pub const fn value(self) -> u64 {
         self.0
     }
 
     /// Return the canonical RFC identifier name for known HTTP/3, QPACK, and
     /// HTTP Datagram error codes.
-    pub(crate) const fn name(self) -> Option<&'static str> {
+    pub const fn name(self) -> Option<&'static str> {
         crate::error::http_protocol::h3_error_code_name(self.0)
     }
 }
@@ -81,14 +78,14 @@ impl H3ErrorCode {
 /// Connection-fatal HTTP/3 protocol violation that requires closing the QUIC
 /// connection with `code` and `reason` (RFC 9114 §8).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct H3ConnectionClose {
-    pub(crate) code: H3ErrorCode,
-    pub(crate) reason: Cow<'static, str>,
+pub struct H3ConnectionClose {
+    pub code: H3ErrorCode,
+    pub reason: Cow<'static, str>,
 }
 
 impl H3ConnectionClose {
     #[inline]
-    pub(crate) fn new(code: H3ErrorCode, reason: impl Into<Cow<'static, str>>) -> Self {
+    pub fn new(code: H3ErrorCode, reason: impl Into<Cow<'static, str>>) -> Self {
         Self {
             code,
             reason: reason.into(),
@@ -96,7 +93,7 @@ impl H3ConnectionClose {
     }
 
     #[inline]
-    pub(crate) fn frame_error(reason: impl Into<Cow<'static, str>>) -> Self {
+    pub fn frame_error(reason: impl Into<Cow<'static, str>>) -> Self {
         Self::new(H3ErrorCode::H3_FRAME_ERROR, reason)
     }
 
@@ -152,7 +149,7 @@ impl H3ConnectionClose {
 
     /// Convert into `aioduct`'s public value-typed [`HttpProtocolError`].
     #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
-    pub(crate) fn into_protocol_error(self) -> HttpProtocolError {
+    pub fn into_protocol_error(self) -> HttpProtocolError {
         HttpProtocolError::Http3Connection {
             origin: PeerOrigin::Local,
             code: Some(self.code.value()),
@@ -168,7 +165,7 @@ impl H3ConnectionClose {
 /// Stream-level or connection-level rejection emitted by the HTTP/3 response
 /// stream state machine.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum H3StreamRejection {
+pub enum H3StreamRejection {
     /// Connection-fatal protocol error; the transport MUST close the QUIC
     /// connection with `code` and fail all exchanges.
     Connection(H3ConnectionClose),
@@ -190,7 +187,7 @@ pub(crate) enum H3StreamRejection {
 
 impl H3StreamRejection {
     #[inline]
-    pub(crate) fn message_error(reason: impl Into<Cow<'static, str>>) -> Self {
+    pub fn message_error(reason: impl Into<Cow<'static, str>>) -> Self {
         Self::Stream {
             code: H3ErrorCode::H3_MESSAGE_ERROR,
             reason: reason.into(),
@@ -198,7 +195,7 @@ impl H3StreamRejection {
     }
 
     #[inline]
-    pub(crate) fn body_framing(error: crate::error::AioductError) -> Self {
+    pub fn body_framing(error: crate::error::AioductError) -> Self {
         match error {
             crate::error::AioductError::InvalidHeader(msg) => Self::BodyFraming(msg),
             other => Self::message_error(other.to_string()),
@@ -207,7 +204,7 @@ impl H3StreamRejection {
 
     /// Convert into `aioduct`'s public [`crate::error::AioductError`].
     #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
-    pub(crate) fn into_aioduct_error(self) -> crate::error::AioductError {
+    pub fn into_aioduct_error(self) -> crate::error::AioductError {
         match self {
             Self::BodyFraming(message) => crate::error::AioductError::InvalidHeader(message),
             Self::Connection(close) => {

@@ -56,10 +56,10 @@ impl AsQuicConnection for LocalQuicConnection {
 }
 
 /// Shared state for the driver, pooled senders and exchanges on one H3 connection.
-pub(super) struct Lifecycle {
+pub struct Lifecycle {
     pub(super) tasks: TaskGroup,
-    pub(super) responses: super::response::ResponseOwners,
-    pub(super) requests: super::ownership::RequestOwners,
+    pub responses: super::response::ResponseOwners,
+    pub requests: super::ownership::RequestOwners,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) upgrades: super::upgrade::UpgradeOwners,
     // This receipt retains no transport owners. Keep it separate from the H3
@@ -81,7 +81,7 @@ impl Lifecycle {
         }
     }
 
-    pub(super) fn cause(&self) -> Option<HttpProtocolError> {
+    pub fn cause(&self) -> Option<HttpProtocolError> {
         self.cause
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -103,7 +103,7 @@ impl Lifecycle {
         )
     }
 
-    pub(super) fn terminate_with(
+    pub fn terminate_with(
         &self,
         cause: HttpProtocolError,
         close_reason: impl Fn() -> Option<DriverReason>,
@@ -140,7 +140,7 @@ impl Lifecycle {
     // (Lifecycle::driver moved to LifecycleHandle<B>::driver)
 }
 
-pub(super) fn normalize_close_cause(
+pub fn normalize_close_cause(
     cause: HttpProtocolError,
     driver: &Driver,
     retired_by_pool: bool,
@@ -157,7 +157,7 @@ pub(super) fn normalize_close_cause(
     }
 }
 
-pub(super) fn h3_close_code(cause: &HttpProtocolError) -> u32 {
+pub fn h3_close_code(cause: &HttpProtocolError) -> u32 {
     if cause.is_h3_no_error_equivalent() {
         0x100
     } else {
@@ -286,13 +286,13 @@ impl<B> Drop for DriverOutcome<B> {
     }
 }
 
-pub(super) fn connection_error(cause: HttpProtocolError) -> crate::AioductError {
+pub fn connection_error(cause: HttpProtocolError) -> crate::AioductError {
     crate::AioductError::HttpProtocol(cause)
 }
 
 /// Watch the transport driver even when ordinary QUIC operations never wake.
 /// This observes termination only, not driver/core/route disposal.
-pub(super) async fn until_driver_ends<F: Future>(
+pub async fn until_driver_ends<F: Future>(
     driver: &Driver,
     future: F,
 ) -> Result<F::Output, Arc<DriverTermination>> {
@@ -310,7 +310,7 @@ pub(super) async fn until_driver_ends<F: Future>(
 
 /// The driver can wake before H3 polls a transport close already recorded
 /// by QUIC. A concurrent socket failure must not mask a fatal close.
-pub(super) fn setup_driver_cause(
+pub fn setup_driver_cause(
     outcome: &DriverTermination,
     reason: Option<DriverReason>,
 ) -> HttpProtocolError {
@@ -329,7 +329,7 @@ pub(super) fn setup_driver_cause(
 /// error, or idle timeout decoded before a concurrent `EndpointLost`/`Io`/
 /// `Stopped` termination must be preserved rather than overwritten by the
 /// driver failure.
-pub(super) fn established_driver_cause(
+pub fn established_driver_cause(
     outcome: &DriverTermination,
     reason: Option<DriverReason>,
 ) -> HttpProtocolError {
@@ -350,7 +350,7 @@ pub(super) fn transport_cause(error: DriverReason) -> HttpProtocolError {
     from_quic_connection_error(error)
 }
 
-pub(super) fn pool_retired() -> HttpProtocolError {
+pub fn pool_retired() -> HttpProtocolError {
     HttpProtocolError::Http3Connection {
         origin: PeerOrigin::Local,
         code: Some(HttpProtocolError::H3_NO_ERROR),
@@ -374,7 +374,7 @@ fn driver_can_explain_close_cause(cause: &HttpProtocolError) -> bool {
     )
 }
 
-pub(super) fn prefer_driver_cause(cause: HttpProtocolError, driver: &Driver) -> HttpProtocolError {
+pub fn prefer_driver_cause(cause: HttpProtocolError, driver: &Driver) -> HttpProtocolError {
     // Replace a QUIC close notification, not a distinct HTTP/3 protocol error,
     // timeout or peer application close that preceded a later driver failure.
     if let Some(exit) = driver.outcome()
@@ -386,7 +386,7 @@ pub(super) fn prefer_driver_cause(cause: HttpProtocolError, driver: &Driver) -> 
     cause
 }
 
-pub(super) fn driver_lost() -> HttpProtocolError {
+pub fn driver_lost() -> HttpProtocolError {
     HttpProtocolError::QuicDriver {
         kind: QuicDriverErrorKind::Stopped,
         endpoint_lost: false,

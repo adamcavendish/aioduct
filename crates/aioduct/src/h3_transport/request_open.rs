@@ -7,20 +7,20 @@ use http::{Request, request::Parts};
 use crate::body::BoxBodySend;
 
 // Keep the channel payload pointer-sized. Allocate the box only on recovery.
-pub(super) type ReturnRequest<B = BoxBodySend> = oneshot::Sender<Box<Request<B>>>;
+pub type ReturnRequest<B = BoxBodySend> = oneshot::Sender<Box<Request<B>>>;
 
 /// Owns the request head and body without cloning `HeaderMap` until either
 /// handed off to the upload task, discarded on invalid-head validation, or
 /// returned to `ExchangeFailureContext::finish_opening_failure` for
 /// post-synchronization recovery gating.
-pub(super) struct OpeningBody<B = BoxBodySend> {
+pub struct OpeningBody<B = BoxBodySend> {
     head: Option<Parts>,
     body: Option<B>,
     return_to: Option<ReturnRequest<B>>,
 }
 
 impl<B> OpeningBody<B> {
-    pub(super) fn prepare(request: Request<B>, return_to: Option<ReturnRequest<B>>) -> Self {
+    pub fn prepare(request: Request<B>, return_to: Option<ReturnRequest<B>>) -> Self {
         let (head, body) = request.into_parts();
         Self {
             head: Some(head),
@@ -29,12 +29,12 @@ impl<B> OpeningBody<B> {
         }
     }
 
-    pub(super) fn head(&self) -> Option<&Parts> {
+    pub fn head(&self) -> Option<&Parts> {
         self.head.as_ref()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(super) fn into_body(mut self) -> Option<B> {
+    pub fn into_body(mut self) -> Option<B> {
         self.take_body()
     }
 
@@ -47,7 +47,7 @@ impl<B> OpeningBody<B> {
     /// Drop the request without returning it (for example when pre-open
     /// header validation or peer `SETTINGS_MAX_FIELD_SECTION_SIZE` rejects
     /// the request head).
-    pub(super) fn discard(&mut self) {
+    pub fn discard(&mut self) {
         self.return_to = None;
         self.head = None;
         self.body = None;

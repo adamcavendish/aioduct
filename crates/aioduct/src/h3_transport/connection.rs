@@ -20,7 +20,7 @@ const NO_SUBMITTED_STREAM: u64 = u64::MAX;
 /// (for zero-write recovery, upload `write_timeout` progress, 1xx interim
 /// observation, and `Alt-Svc` response age).
 #[derive(Clone)]
-pub(super) struct WriteProgress(Arc<RequestWrites>);
+pub struct WriteProgress(Arc<RequestWrites>);
 
 struct RequestWrites {
     bytes: AtomicU64,
@@ -53,19 +53,19 @@ impl WriteProgress {
         }))
     }
 
-    pub(super) fn record(&self, written: usize) {
+    pub fn record(&self, written: usize) {
         self.0.bytes.fetch_add(written as u64, Ordering::Release);
     }
 
-    pub(super) fn record_first_headers(&self) -> MonoTime {
+    pub fn record_first_headers(&self) -> MonoTime {
         *self.0.first_headers.get_or_init(|| self.0.clock.now())
     }
 
-    pub(super) fn first_headers(&self) -> Option<MonoTime> {
+    pub fn first_headers(&self) -> Option<MonoTime> {
         self.0.first_headers.get().copied()
     }
 
-    pub(super) fn load(&self) -> u64 {
+    pub fn load(&self) -> u64 {
         self.0.bytes.load(Ordering::Acquire)
     }
 
@@ -123,11 +123,11 @@ impl Default for WriteProgress {
 /// Sentinel stored when no peer `GOAWAY` has been received yet (`u64::MAX` is
 /// outside the 62-bit QUIC varint range).
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
-pub(super) const NO_GOAWAY_ID: u64 = u64::MAX;
+pub const NO_GOAWAY_ID: u64 = u64::MAX;
 
 /// Atomically lower `slot` to `last_stream_id` if it is strictly smaller.
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
-pub(super) fn record_goaway_min(slot: &AtomicU64, last_stream_id: u64) {
+pub fn record_goaway_min(slot: &AtomicU64, last_stream_id: u64) {
     let mut current = slot.load(Ordering::Acquire);
     while last_stream_id < current {
         match slot.compare_exchange_weak(
@@ -145,7 +145,7 @@ pub(super) fn record_goaway_min(slot: &AtomicU64, last_stream_id: u64) {
 /// Prefer a persisted local HTTP/3 close cause over a fallback QUIC close
 /// error without masking a remote fatal HTTP/3 connection error.
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
-pub(super) fn prefer_local_close_cause(
+pub fn prefer_local_close_cause(
     local: Option<&crate::HttpProtocolError>,
     fallback: crate::HttpProtocolError,
 ) -> crate::HttpProtocolError {
@@ -176,7 +176,7 @@ pub(super) fn prefer_local_close_cause(
 /// Control-flow rejection returned when opening an HTTP/3 request stream.
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 #[derive(Debug)]
-pub(in crate::h3_transport) enum OpenRejection {
+pub enum OpenRejection {
     /// Guaranteed zero wire bytes were accepted by QUIC; the caller may
     /// recover the original `Request<BoxBodySend>` intact when the error is
     /// eligible.
@@ -193,7 +193,7 @@ pub(in crate::h3_transport) enum OpenRejection {
 
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 impl OpenRejection {
-    pub(in crate::h3_transport) fn into_error(self) -> crate::AioductError {
+    pub fn into_error(self) -> crate::AioductError {
         match self {
             Self::Unsent(error) | Self::Failed(error) => crate::AioductError::HttpProtocol(error),
             Self::WriteTimeout => crate::AioductError::WriteTimeout,

@@ -325,32 +325,16 @@ pub mod h3_admission {
 }
 
 pub mod h3_proto {
-    pub use crate::h3_proto::fuzz_harness::{
-        FuzzFrameSpec, FuzzSettingSpec, FuzzStreamStep, fuzz_control_and_uni_streams,
-        fuzz_control_structured_sequence, fuzz_frame_invariants, fuzz_headers_invariants,
-        fuzz_qpack_and_response_stream, fuzz_qpack_invariants, fuzz_request_encode_roundtrip,
-        fuzz_settings_invariants, fuzz_stream_and_error_invariants, fuzz_varint_and_framing,
-        fuzz_varint_invariants,
+    pub use crate::h3_proto::fuzz_shim::{
+        control, error, frame, headers, qpack, qpack_static, settings, stream, varint,
     };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub mod h3_transport_lifecycle {
-    pub use crate::h3_transport::fuzz_harness::{
-        FuzzConnError, FuzzDriverExit, FuzzDriverOp, FuzzInMemConnOp, FuzzLifecycleOp,
-        FuzzOpeningBodyOp, FuzzOwnershipOp, FuzzProtocolCause, FuzzRegistryOp, FuzzResponseFrame,
-        FuzzResponseOp, check_lifecycle_error_handshake_and_request,
-        check_response_head_validation, run_driver_sequence, run_in_memory_h3_connection_sequence,
-        run_lifecycle_sequence, run_opening_body_sequence, run_ownership_sequence,
-        run_response_sequence, run_stream_registry_sequence,
-    };
-}
-
-pub mod h3_uni_stream {
-    pub use crate::h3_proto::fuzz_harness::uni_stream::{
-        FuzzUniStreamSniffer, H3_CONTROL_STREAM_TYPE, H3_PUSH_STREAM_TYPE,
-        H3_QPACK_DECODER_STREAM_TYPE, H3_QPACK_ENCODER_STREAM_TYPE, check_chunk_independence,
-        is_push_stream_type,
+pub mod h3_transport {
+    pub use crate::h3_transport::fuzz_shim::{
+        admission, connection, error, handshake, lifecycle, ownership, request, request_open,
+        response, shim,
     };
 }
 
@@ -469,8 +453,10 @@ pub mod proxy_routing {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub mod quic_driver {
-    pub use crate::quic::fuzz_harness::fuzz_quic_driver;
+pub mod quic {
+    pub use crate::quic::fuzz_shim::{
+        bridge, connection, driver_state, endpoint, runtime, stream, udp, udp_api,
+    };
 }
 
 pub mod redirect {
@@ -505,6 +491,11 @@ pub mod retry_machine {
         FuzzBodyKind, FuzzClassifierMode, FuzzErrorKind, FuzzRetryStep, FuzzStepOutcome,
         run_retry_machine_sequence,
     };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod runtime {
+    pub use crate::runtime::fuzz_shim::FuzzTaskGroup;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
