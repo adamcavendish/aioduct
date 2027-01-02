@@ -1,58 +1,73 @@
-//! Deterministic single-threaded fuzz harness for `pool::scheduler::supervisor`.
-//!
-//! Drives `supervisor::run`, `supervisor::handoff`, `Ready::claim`,
-//! `CloseOnDrop`, and `TaskGroup` cancellation directly without runtime feature
-//! flags, verifying exact single-disposal and zero leaked slots across success,
-//! revocation, caller drop, and failure interleavings.
-
+use std::cell::RefCell;
 use std::future::Future;
-use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::task::Poll;
 
-use futures_channel::oneshot;
-use http::uri::{Authority, Scheme};
+use aioduct::__fuzz::pool_scheduler::{
+    FuzzSupervisorCompletion, FuzzSupervisorFuture, FuzzSupervisorHandoff, FuzzSupervisorLease,
+    FuzzSupervisorPool, FuzzSupervisorReady,
+};
+use arbitrary::Unstructured;
 
-use super::supervisor::{Ready, handoff, run};
-use super::{AcquireRejection, Acquired, Candidate, Completion, Lease, Limits, Scheduler};
-use crate::core::time::MonoTime;
-use crate::pool::PoolKey;
-use crate::runtime::time::MonoClock;
+use crate::virtual_clock::poll_noop;
 
-/// Scripted action applied inside the deterministic `supervisor` harness.
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug)]
-pub enum FuzzSupervisorOp {
-    /// Start a new supervised candidate attempt with scripted outcome mode.
-    Spawn {
-        /// `0` = immediate ok, `1` = deferred ok, `2` = immediate err,
-        /// `3` = deferred err, `4` = ok with deferred async disposer.
-        mode: u8,
-    },
-    /// Poll a live supervisor `run` future once.
+enum FuzzSupervisorOp {
+    Spawn { mode: u8 },
     PollSupervisor { idx: u8 },
-    /// Poll a live caller `handoff` future once.
     PollHandoff { idx: u8 },
-    /// Complete a deferred setup future with `Ok` or `Err`.
     ResolveSetup { idx: u8, succeed: bool },
-    /// Drop the caller `handoff` future before receiving `Ready`.
     DropHandoff { idx: u8 },
-    /// Claim a received `Ready` ticket and stash the resulting `Lease` (or verify error).
     ClaimReady { idx: u8 },
-    /// Drop a received `Ready` ticket without claiming it.
     DropReady { idx: u8 },
-    /// Check in or drop an established `Lease`.
     FinishLease { idx: u8, checkin: bool },
-    /// Complete a deferred `disposer` or `failure` I/O disposal receipt.
     CompleteDisposal { idx: u8 },
-    /// Retire a candidate's physical ID via the scheduler.
     Retire { idx: u8 },
-    /// Close a candidate's `TaskGroup` directly.
     CloseGroup { idx: u8 },
-    /// Close the entire scheduler.
     ClosePool,
+}
+
+fn next_supervisor_op(u: &mut Unstructured<'_>) -> FuzzSupervisorOp {
+    match u.int_in_range(0..=11).unwrap_or(0) {
+        0 => FuzzSupervisorOp::Spawn {
+            mode: u.arbitrary().unwrap_or(0),
+        },
+        1 => FuzzSupervisorOp::PollSupervisor {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        2 => FuzzSupervisorOp::PollHandoff {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        3 => FuzzSupervisorOp::ResolveSetup {
+            idx: u.arbitrary().unwrap_or(0),
+            succeed: u.arbitrary().unwrap_or(true),
+        },
+        4 => FuzzSupervisorOp::DropHandoff {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        5 => FuzzSupervisorOp::ClaimReady {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        6 => FuzzSupervisorOp::DropReady {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        7 => FuzzSupervisorOp::FinishLease {
+            idx: u.arbitrary().unwrap_or(0),
+            checkin: u.arbitrary().unwrap_or(false),
+        },
+        8 => FuzzSupervisorOp::CompleteDisposal {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        9 => FuzzSupervisorOp::Retire {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        10 => FuzzSupervisorOp::CloseGroup {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        _ => FuzzSupervisorOp::ClosePool,
+    }
 }
 
 struct Probe {
@@ -65,91 +80,80 @@ impl Drop for Probe {
     }
 }
 
-type SetupFut = Pin<Box<dyn Future<Output = Result<Probe, &'static str>>>>;
-type ScriptedSetup = (
-    Option<oneshot::Sender<Result<Probe, &'static str>>>,
-    SetupFut,
-    bool,
-    bool,
-);
-type Disposer = Box<dyn FnOnce(Probe, Completion<Probe>) + 'static>;
-type SupervisorFut = Pin<Box<dyn Future<Output = ()>>>;
-type HandoffFut =
-    Pin<Box<dyn Future<Output = Option<Result<Ready<Probe, Disposer>, &'static str>>>>>;
+struct DeferredSetupSlot {
+    value: Option<Result<Probe, &'static str>>,
+    closed: bool,
+}
+
+impl DeferredSetupSlot {
+    fn new() -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self {
+            value: None,
+            closed: false,
+        }))
+    }
+
+    fn send(slot: &Rc<RefCell<Self>>, val: Result<Probe, &'static str>) {
+        slot.borrow_mut().value = Some(val);
+    }
+
+    fn close(slot: &Rc<RefCell<Self>>) {
+        slot.borrow_mut().closed = true;
+    }
+
+    fn future(
+        slot: Rc<RefCell<Self>>,
+        fallback: &'static str,
+    ) -> impl Future<Output = Result<Probe, &'static str>> + 'static {
+        std::future::poll_fn(move |_cx| {
+            let mut state = slot.borrow_mut();
+            if let Some(res) = state.value.take() {
+                Poll::Ready(res)
+            } else if state.closed {
+                Poll::Ready(Err(fallback))
+            } else {
+                Poll::Pending
+            }
+        })
+    }
+}
 
 struct AttemptAccounting {
     drops: Arc<AtomicUsize>,
     disposer_calls: Arc<AtomicUsize>,
     failure_calls: Arc<AtomicUsize>,
-    completion: Completion<Probe>,
+    completion: FuzzSupervisorCompletion<Probe>,
     expect_setup_ok: bool,
-    pending_disposal: Option<Completion<Probe>>,
-    deferred_setup: Option<oneshot::Sender<Result<Probe, &'static str>>>,
+    pending_disposal: Option<FuzzSupervisorCompletion<Probe>>,
+    deferred_setup: Option<Rc<RefCell<DeferredSetupSlot>>>,
     had_deferred_setup: bool,
     resolved_setup: bool,
     deferred_disposer: bool,
-    supervisor: Option<SupervisorFut>,
-    handoff: Option<HandoffFut>,
-    ready: Option<Ready<Probe, Disposer>>,
-    lease: Option<Lease<Probe>>,
+    supervisor: Option<FuzzSupervisorFuture>,
+    handoff: Option<FuzzSupervisorHandoff<Probe>>,
+    ready: Option<FuzzSupervisorReady<Probe>>,
+    lease: Option<FuzzSupervisorLease<Probe>>,
     received_ok: bool,
     received_err: bool,
     claimed_ok: bool,
 }
 
-fn poll_noop<F: Future + ?Sized>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
-    fut.as_mut().poll(&mut Context::from_waker(Waker::noop()))
-}
-
-fn make_key(idx: u8) -> PoolKey {
-    match idx % 2 {
-        0 => PoolKey::new(Scheme::HTTP, Authority::from_static("sup-a.pool.test:80")),
-        _ => PoolKey::new(Scheme::HTTPS, Authority::from_static("sup-b.pool.test:443")),
+pub(crate) fn run_track(u: &mut Unstructured<'_>) {
+    let max_connections = u.int_in_range(1..=4).unwrap_or(1);
+    let op_count = u.int_in_range(1..=40).unwrap_or(10);
+    let mut ops = Vec::with_capacity(op_count);
+    for _ in 0..op_count {
+        ops.push(next_supervisor_op(u));
     }
+    run_supervisor_sequence(max_connections, &ops);
 }
 
-fn dial_candidate(
-    pool: &Scheduler<Probe>,
-    key: PoolKey,
-) -> Result<Candidate<Probe>, AcquireRejection> {
-    let mut acq = pool.acquire(key, None);
-    match poll_noop(Pin::new(&mut acq)) {
-        Poll::Ready(Ok(Acquired::Dial(res))) => res.start(),
-        Poll::Ready(Ok(Acquired::Reuse(_))) | Poll::Ready(Ok(Acquired::Stream(_, _))) => {
-            Err(AcquireRejection::Capacity)
-        }
-        Poll::Ready(Err(err)) => Err(err),
-        Poll::Pending => Err(AcquireRejection::Capacity),
-    }
-}
-
-fn charged_total(pool: &Scheduler<Probe>) -> usize {
-    pool.0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .counts
-        .values()
-        .map(|usage| usage.total)
-        .sum()
-}
-
-/// Drive arbitrary `supervisor` lifecycle operations and verify exact
-/// single-disposal and zero leaked slots after full teardown.
-pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
+fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
     let limit = usize::from(max_connections).clamp(1, 4);
-    let pool = Scheduler::<Probe>::new(
-        Limits {
-            connections: limit,
-            idle: limit,
-            waiters: 4,
-            idle_timeout: Duration::from_secs(30),
-            lifetime: None,
-        },
-        MonoClock::from_mono_fn(|| MonoTime::ZERO),
-    );
+    let pool = FuzzSupervisorPool::<Probe>::new(limit);
 
     let mut attempts: Vec<AttemptAccounting> = Vec::new();
-    let mut pending_disposals: Vec<Completion<Probe>> = Vec::new();
+    let mut pending_disposals: Vec<FuzzSupervisorCompletion<Probe>> = Vec::new();
     let mut closed = false;
     let mut spawn_counter = 0u8;
 
@@ -169,9 +173,9 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
                 if attempts.len() >= 12 {
                     continue;
                 }
-                let key = make_key(spawn_counter);
+                let key_idx = spawn_counter;
                 spawn_counter = spawn_counter.wrapping_add(1);
-                let Ok(candidate) = dial_candidate(&pool, key) else {
+                let Some(candidate) = pool.dial(key_idx) else {
                     continue;
                 };
                 let completion = candidate.completion();
@@ -180,85 +184,66 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
                 let failure_calls = Arc::new(AtomicUsize::new(0));
                 let mode = mode % 5;
 
-                let (deferred_tx, setup_fut, expect_setup_ok, deferred_disposer): ScriptedSetup =
-                    match mode {
-                        0 => {
-                            let d = Arc::clone(&drops);
-                            (
-                                None,
-                                Box::pin(async move { Ok(Probe { drops: d }) }),
-                                true,
-                                false,
-                            )
-                        }
-                        1 | 4 => {
-                            let (tx, rx) = oneshot::channel();
-                            (
-                                Some(tx),
-                                Box::pin(async move { rx.await.unwrap_or(Err("setup cancelled")) }),
-                                true,
-                                mode == 4,
-                            )
-                        }
-                        2 => (
+                let (deferred_slot, setup_fut, expect_setup_ok, deferred_disposer): (
+                    Option<Rc<RefCell<DeferredSetupSlot>>>,
+                    std::pin::Pin<Box<dyn Future<Output = Result<Probe, &'static str>>>>,
+                    bool,
+                    bool,
+                ) = match mode {
+                    0 => {
+                        let d = Arc::clone(&drops);
+                        (
                             None,
-                            Box::pin(async { Err("immediate setup failure") }),
+                            Box::pin(async move { Ok(Probe { drops: d }) }),
+                            true,
                             false,
-                            false,
-                        ),
-                        _ => {
-                            let (tx, rx) = oneshot::channel();
-                            (
-                                Some(tx),
-                                Box::pin(
-                                    async move { rx.await.unwrap_or(Err("deferred cancelled")) },
-                                ),
-                                false,
-                                false,
-                            )
-                        }
-                    };
-
-                let pending_slot = Arc::new(std::sync::Mutex::new(Vec::<Completion<Probe>>::new()));
-                let disposer_slot = Arc::clone(&pending_slot);
-                let disp_count = Arc::clone(&disposer_calls);
-                let disposer: Disposer = if deferred_disposer {
-                    Box::new(move |value: Probe, comp: Completion<Probe>| {
-                        disp_count.fetch_add(1, Ordering::SeqCst);
-                        drop(value);
-                        disposer_slot
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(comp);
-                    })
-                } else {
-                    Box::new(move |value: Probe, comp: Completion<Probe>| {
-                        disp_count.fetch_add(1, Ordering::SeqCst);
-                        drop(value);
-                        comp.io_disposed();
-                    })
+                        )
+                    }
+                    1 | 4 => {
+                        let slot = DeferredSetupSlot::new();
+                        let fut = DeferredSetupSlot::future(Rc::clone(&slot), "setup cancelled");
+                        (Some(slot), Box::pin(fut), true, mode == 4)
+                    }
+                    2 => (
+                        None,
+                        Box::pin(async { Err("immediate setup failure") }),
+                        false,
+                        false,
+                    ),
+                    _ => {
+                        let slot = DeferredSetupSlot::new();
+                        let fut =
+                            DeferredSetupSlot::future(Rc::clone(&slot), "deferred cancelled");
+                        (Some(slot), Box::pin(fut), false, false)
+                    }
                 };
 
-                let fail_count = Arc::clone(&failure_calls);
-                let fail_slot = Arc::clone(&pending_slot);
-                let failure = move |comp: Completion<Probe>| {
-                    fail_count.fetch_add(1, Ordering::SeqCst);
+                let pending_slot = Rc::new(RefCell::new(Vec::<FuzzSupervisorCompletion<Probe>>::new()));
+                let disposer_slot = Rc::clone(&pending_slot);
+                let disp_count = Arc::clone(&disposer_calls);
+                let disposer = move |value: Probe, comp: FuzzSupervisorCompletion<Probe>| {
+                    disp_count.fetch_add(1, Ordering::SeqCst);
+                    drop(value);
                     if deferred_disposer {
-                        fail_slot
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(comp);
+                        disposer_slot.borrow_mut().push(comp);
                     } else {
                         comp.io_disposed();
                     }
                 };
 
-                let (send, recv) = oneshot::channel();
-                let close = completion.group.close_on_drop();
-                let had_deferred_setup = deferred_tx.is_some();
-                let sup: SupervisorFut =
-                    Box::pin(run(candidate, setup_fut, disposer, failure, send));
-                let handoff_fut: HandoffFut = Box::pin(handoff(recv, close));
+                let fail_count = Arc::clone(&failure_calls);
+                let fail_slot = Rc::clone(&pending_slot);
+                let failure = move |comp: FuzzSupervisorCompletion<Probe>| {
+                    fail_count.fetch_add(1, Ordering::SeqCst);
+                    if deferred_disposer {
+                        fail_slot.borrow_mut().push(comp);
+                    } else {
+                        comp.io_disposed();
+                    }
+                };
+
+                let had_deferred_setup = deferred_slot.is_some();
+                let (sup, handoff_fut) = candidate.spawn_supervised(setup_fut, disposer, failure);
 
                 attempts.push(AttemptAccounting {
                     drops,
@@ -267,7 +252,7 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
                     completion,
                     expect_setup_ok,
                     pending_disposal: None,
-                    deferred_setup: deferred_tx,
+                    deferred_setup: deferred_slot,
                     had_deferred_setup,
                     resolved_setup: !had_deferred_setup,
                     deferred_disposer,
@@ -280,14 +265,7 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
                     claimed_ok: false,
                 });
 
-                // Move any synchronously stashed deferred disposals out of the shared slot.
-                if let Ok(mut guard) = pending_slot.lock() {
-                    pending_disposals.extend(guard.drain(..));
-                }
-                let _ = &pending_slot;
-                // Wait: deferred disposals may arrive on later polls; store slot on a separate vec?
-                // Actually, simply complete `attempt.completion` during CompleteDisposal/teardown
-                // because `Completion` is cloned from `candidate.completion()`!
+                pending_disposals.extend(pending_slot.borrow_mut().drain(..));
                 if let Some(last) = attempts.last_mut()
                     && deferred_disposer
                 {
@@ -330,7 +308,7 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
             FuzzSupervisorOp::ResolveSetup { idx, succeed } => {
                 if !attempts.is_empty() {
                     let i = usize::from(idx) % attempts.len();
-                    if let Some(tx) = attempts[i].deferred_setup.take() {
+                    if let Some(slot) = attempts[i].deferred_setup.take() {
                         attempts[i].resolved_setup = true;
                         attempts[i].expect_setup_ok = succeed;
                         let payload = if succeed {
@@ -340,7 +318,7 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
                         } else {
                             Err("scripted setup error")
                         };
-                        let _ = tx.send(payload);
+                        DeferredSetupSlot::send(&slot, payload);
                     }
                 }
             }
@@ -359,10 +337,9 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
                                 attempts[i].claimed_ok = true;
                                 attempts[i].lease = Some(lease);
                             }
-                            Err(err) => {
-                                assert_eq!(
-                                    err,
-                                    AcquireRejection::Closed,
+                            Err(is_closed) => {
+                                assert!(
+                                    is_closed,
                                     "revoked Ready::claim must fail with Closed"
                                 );
                             }
@@ -381,7 +358,7 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
                     let i = usize::from(idx) % attempts.len();
                     if let Some(lease) = attempts[i].lease.take() {
                         if checkin {
-                            lease.checkin(make_key(idx));
+                            lease.checkin(idx);
                         } else {
                             drop(lease);
                         }
@@ -400,13 +377,13 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
             FuzzSupervisorOp::Retire { idx } => {
                 if !attempts.is_empty() {
                     let i = usize::from(idx) % attempts.len();
-                    pool.retire(attempts[i].completion.id);
+                    pool.retire(&attempts[i].completion);
                 }
             }
             FuzzSupervisorOp::CloseGroup { idx } => {
                 if !attempts.is_empty() {
                     let i = usize::from(idx) % attempts.len();
-                    attempts[i].completion.group.close();
+                    attempts[i].completion.close_group();
                 }
             }
             FuzzSupervisorOp::ClosePool => {
@@ -415,8 +392,6 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
             }
         }
 
-        // Core invariant: every attempt invokes at most one disposer and at most
-        // one failure callback, never both.
         for attempt in &attempts {
             let d = attempt.disposer_calls.load(Ordering::SeqCst);
             let f = attempt.failure_calls.load(Ordering::SeqCst);
@@ -431,21 +406,22 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
                 "candidate cannot both succeed claim and report setup error"
             );
             if closed {
-                assert!(attempt.completion.group.is_closing() || attempt.claimed_ok);
+                assert!(attempt.completion.is_group_closing() || attempt.claimed_ok);
             }
         }
     }
 
-    // Teardown: resolve any remaining deferred setups, drop caller handles,
-    // close the pool, drain all supervisors, finish all disposals, and check
-    // exact single-disposal and zero leaked slots.
     for attempt in &mut attempts {
-        if let Some(tx) = attempt.deferred_setup.take() {
+        if let Some(slot) = attempt.deferred_setup.take() {
             attempt.resolved_setup = true;
             attempt.expect_setup_ok = true;
-            let _ = tx.send(Ok(Probe {
-                drops: Arc::clone(&attempt.drops),
-            }));
+            DeferredSetupSlot::send(
+                &slot,
+                Ok(Probe {
+                    drops: Arc::clone(&attempt.drops),
+                }),
+            );
+            DeferredSetupSlot::close(&slot);
         }
         attempt.handoff = None;
         attempt.ready = None;
@@ -463,8 +439,7 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
             comp.io_disposed();
         }
         attempt.completion.io_disposed();
-        let mut tasks = std::pin::pin!(attempt.completion.tasks_disposed());
-        let _ = poll_noop(tasks.as_mut());
+        attempt.completion.tasks_disposed_poll_once();
     }
     for _ in 0..4 {
         step_all_tasks(&mut attempts);
@@ -473,10 +448,7 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
     for attempt in &attempts {
         let d = attempt.disposer_calls.load(Ordering::SeqCst);
         let f = attempt.failure_calls.load(Ordering::SeqCst);
-        assert!(
-            attempt.supervisor.is_none(),
-            "supervisor failed to complete"
-        );
+        assert!(attempt.supervisor.is_none(), "supervisor failed to complete");
         if attempt.claimed_ok {
             assert_eq!(
                 d + f,
@@ -506,12 +478,5 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
         let _ = attempt.received_ok;
     }
 
-    assert_eq!(charged_total(&pool), 0, "supervisor leaked charged slots");
-    let state = pool.0.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(
-        state.physical.is_empty(),
-        "supervisor leaked physical records"
-    );
-    assert!(state.waiters.is_empty(), "supervisor leaked waiters");
-    assert!(state.idle.is_empty(), "supervisor leaked idle records");
+    pool.assert_drained_clean();
 }

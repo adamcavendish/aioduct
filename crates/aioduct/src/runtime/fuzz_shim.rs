@@ -7,6 +7,16 @@
 use super::task_group::{CloseOnDrop, TaskGroup};
 pub use super::transport::{DialTicket, DisposalReceipt, connect_send};
 
+/// Start a [`DialTicket`] and immediately signal its return channel, returning
+/// the active [`crate::runtime::TransportLifetime`] for fuzz scripts.
+pub fn dial_ticket_start(ticket: DialTicket) -> Option<crate::runtime::TransportLifetime> {
+    let Ok((lifetime, returned)) = ticket.start() else {
+        return None;
+    };
+    let _ = returned.send(());
+    Some(lifetime)
+}
+
 /// Opaque fuzz wrapper around crate-private [`CloseOnDrop`].
 pub struct FuzzCloseOnDrop(CloseOnDrop);
 

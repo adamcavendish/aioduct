@@ -32,11 +32,15 @@ mod inventory;
 mod membership;
 #[cfg(any(test, feature = "__fuzz"))]
 mod supervisor;
-#[cfg(feature = "__fuzz")]
-mod supervisor_fuzz_harness;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod supervisor_fuzz_shim;
 mod tcp;
-#[cfg(feature = "__fuzz")]
-mod tcp_wait_fuzz_harness;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod tcp_acquire_fuzz_shim;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod tcp_race_fuzz_shim;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod tcp_wait_fuzz_shim;
 
 #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 pub(super) use cache::AliasCheckout;
@@ -2400,11 +2404,6 @@ pub(crate) mod fuzz_harness {
         TcpReuse,
     };
     use crate::runtime::time::MonoClock;
-
-    pub use super::supervisor_fuzz_harness::{FuzzSupervisorOp, run_supervisor_sequence};
-    pub use super::tcp_wait_fuzz_harness::{
-        FuzzTcpWaitLimits, FuzzTcpWaitOp, run_tcp_wait_and_race_sequence,
-    };
 
     thread_local! {
         static SCHEDULER_CLOCK: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };

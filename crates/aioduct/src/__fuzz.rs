@@ -395,10 +395,19 @@ pub mod pool_h2_exchange {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pool_scheduler {
     pub use crate::pool::scheduler_fuzz_harness::{
-        FuzzNativeLimits, FuzzNativeOp, FuzzSchedulerLimits, FuzzSchedulerOp, FuzzSupervisorOp,
-        FuzzTcpWaitLimits, FuzzTcpWaitOp, run_native_scheduler_sequence, run_scheduler_sequence,
-        run_supervisor_sequence, run_tcp_wait_and_race_sequence,
+        FuzzNativeLimits, FuzzNativeOp, FuzzSchedulerLimits, FuzzSchedulerOp,
+        run_native_scheduler_sequence, run_scheduler_sequence,
     };
+    pub use crate::pool::supervisor_fuzz_shim::{
+        FuzzSupervisorCandidate, FuzzSupervisorCompletion, FuzzSupervisorFuture,
+        FuzzSupervisorHandoff, FuzzSupervisorLease, FuzzSupervisorPool, FuzzSupervisorReady,
+    };
+    pub use crate::pool::tcp_acquire_fuzz_shim::{
+        FuzzAcquireFuture, FuzzDiscoveryGuard, FuzzMockDriver, FuzzPooledConn, FuzzRaceFuture,
+        FuzzRecovery, FuzzTcpAdmission, FuzzTcpCompletion, with_remote_addr,
+    };
+    pub use crate::pool::tcp_race_fuzz_shim::{FuzzAttachOutcome, FuzzPendingDial};
+    pub use crate::pool::tcp_wait_fuzz_shim::FuzzTcpWaitPool;
 }
 
 #[cfg(feature = "json")]
@@ -470,6 +479,7 @@ pub mod retry_machine {
 pub mod runtime {
     pub use crate::runtime::fuzz_shim::{
         DialTicket, DisposalReceipt, FuzzCloseOnDrop, FuzzTaskGroup, connect_send,
+        dial_ticket_start,
     };
 }
 

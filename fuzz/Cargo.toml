@@ -323,7 +323,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_pool_scheduler"
-path = "fuzz_targets/fuzz_pool_scheduler.rs"
+path = "fuzz_targets/fuzz_pool_scheduler/main.rs"
 test = false
 doc = false
 bench = false

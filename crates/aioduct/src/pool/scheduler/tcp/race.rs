@@ -1159,6 +1159,37 @@ impl<B> DialCandidates<PooledConnection<B>> {
         .await
     }
 
+    /// Fuzz facade forwarding to [`Self::race`] without requiring `#[cfg(test)]`
+    /// inside out-of-crate fuzz shims.
+    #[cfg(feature = "__fuzz")]
+    pub(crate) async fn race_for_fuzz<
+        'a,
+        R: RuntimeCompletion,
+        S: 'a,
+        Dial: Future<Output = io::Result<S>> + 'a,
+    >(
+        &mut self,
+        active: &mut ActiveReservation<B>,
+        deadline: ConnectionDeadline,
+        observer: Option<&dyn ConnectAttemptObserver>,
+        spawn: impl Fn(DialObservation<PooledConnection<B>>),
+        connect: impl Fn(SocketAddr, DialTicket) -> Dial + 'a,
+    ) -> Result<BalancedDial<B, S>, AioductError>
+    where
+        B: 'a,
+    {
+        self.race::<R, S, Dial>(
+            active,
+            deadline,
+            observer,
+            spawn,
+            connect,
+            #[cfg(test)]
+            |_, _, _| {},
+        )
+        .await
+    }
+
     /// [`crate::mode::SendMode`] variant of [`Self::race`] keeping the returned future `Send`.
     pub(crate) async fn race_send<
         'a,
