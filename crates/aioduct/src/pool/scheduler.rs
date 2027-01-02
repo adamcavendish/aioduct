@@ -29,6 +29,9 @@ use crate::runtime::transport::{DialTicket, DisposalReceipt};
 mod aliases;
 mod cache;
 mod inventory;
+#[cfg(feature = "__fuzz")]
+pub(crate) mod membership;
+#[cfg(not(feature = "__fuzz"))]
 mod membership;
 #[cfg(any(test, feature = "__fuzz"))]
 mod supervisor;
@@ -94,8 +97,21 @@ impl From<&PoolKey> for CapacityKey {
     }
 }
 
+#[cfg_attr(feature = "__fuzz", allow(missing_docs))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PhysicalId(u64);
+pub struct PhysicalId(u64);
+
+#[cfg(feature = "__fuzz")]
+#[allow(missing_docs)]
+impl PhysicalId {
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 type WaiterId = u64;
 
@@ -124,8 +140,9 @@ pub(super) struct Limits {
     pub(super) lifetime: Option<Duration>,
 }
 
+#[cfg_attr(feature = "__fuzz", allow(missing_docs))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AcquireRejection {
+pub enum AcquireRejection {
     Capacity,
     Http2Busy,
     Withdrawn,

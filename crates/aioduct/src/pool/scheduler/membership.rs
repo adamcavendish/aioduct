@@ -2,7 +2,13 @@
 //! the physical limit, idle retention, waiter budget or FIFO.
 
 mod balance;
+#[cfg(feature = "__fuzz")]
+pub(crate) mod isolation;
+#[cfg(not(feature = "__fuzz"))]
 mod isolation;
+#[cfg(feature = "__fuzz")]
+pub(crate) mod machine;
+#[cfg(not(feature = "__fuzz"))]
 mod machine;
 mod observation;
 

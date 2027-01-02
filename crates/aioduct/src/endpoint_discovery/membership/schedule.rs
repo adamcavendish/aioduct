@@ -1,6 +1,7 @@
 //! Refresh attempts can move a retry deadline, never a confirmation's expiry.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use std::time::Duration;
 
@@ -17,11 +18,11 @@ impl Confirmation {
 }
 
 impl Membership {
-    pub(crate) fn confirmed_empty(&self) -> bool {
+    pub fn confirmed_empty(&self) -> bool {
         self.view.pinned(self.policy)
     }
 
-    pub(crate) fn eligible<'a>(
+    pub fn eligible<'a>(
         &'a self,
         now: MonoTime,
         config: &ClientSideLoadBalancingConfig,
@@ -32,7 +33,7 @@ impl Membership {
 
     /// Include retained members even when they have aged out. Passing a stale
     /// cutoff blocks new claims without changing the address's generation.
-    pub(crate) fn admissions<'a>(
+    pub fn admissions<'a>(
         &'a self,
         config: &ClientSideLoadBalancingConfig,
     ) -> impl Iterator<Item = (&'a Member, Option<MonoTime>)> + use<'a> {
@@ -42,7 +43,7 @@ impl Membership {
     }
 
     /// Every published member has a soft expiry, even without an admission cutoff.
-    pub(crate) fn freshness<'a>(
+    pub fn freshness<'a>(
         &'a self,
         config: &ClientSideLoadBalancingConfig,
     ) -> impl Iterator<Item = (&'a Member, MonoTime)> + use<'a> {
@@ -95,7 +96,7 @@ pub(crate) struct Schedule {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum NextRefresh {
+pub enum NextRefresh {
     Start(EndpointFamilies),
     Sleep(Duration),
 }

@@ -2,6 +2,9 @@
 //! transport. DNS publication can renew an existing permit without releasing
 //! a recovery dial. No timer or background probe owns a connection slot.
 
+#[cfg(feature = "__fuzz")]
+pub(crate) mod machine;
+#[cfg(not(feature = "__fuzz"))]
 mod machine;
 
 use super::PoolMembership;

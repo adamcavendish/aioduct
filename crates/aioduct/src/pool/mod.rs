@@ -21,6 +21,9 @@ pub(crate) use h2_exchange::{H2Body, H2Lease, H2Response, H2TrackedBody};
 pub(crate) use tcp_wait::{TcpAdmission, TcpFailover, TcpReuse};
 
 // TCP dispatch and exclusive H1 handoff share the same physical records.
+#[cfg(feature = "__fuzz")]
+pub(crate) mod scheduler;
+#[cfg(not(feature = "__fuzz"))]
 mod scheduler;
 #[cfg(feature = "__fuzz")]
 pub(crate) use scheduler::fuzz_harness as scheduler_fuzz_harness;

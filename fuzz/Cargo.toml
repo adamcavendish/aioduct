@@ -350,6 +350,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_endpoint_machines"
+path = "fuzz_targets/fuzz_endpoint_machines/main.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_dns_driver_pool"
 path = "fuzz_targets/fuzz_dns_driver_pool/main.rs"
 test = false

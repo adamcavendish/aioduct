@@ -260,6 +260,25 @@ pub mod doq_proto {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod endpoint_machines {
+    pub use crate::client::discovery::machine::{
+        Admission, DiscoveryOriginMachine, DriverStep, LOOKUP_TIMEOUT, LookupPlan, Outcome, Update,
+    };
+    pub use crate::core::time::MonoTime;
+    pub use crate::endpoint_discovery::membership::{Member, Membership, NextRefresh, RoundId};
+    pub use crate::pool::ProtocolHint;
+    pub use crate::pool::scheduler::membership::isolation::machine::{
+        Eligibility, Failure, FailureOutcome, IsolationMachine, RecoveryOutcome,
+    };
+    pub use crate::pool::scheduler::membership::machine::{
+        DialHistory, DialOrderContext, DialOutcome, MemberAvailability, MembershipMachine,
+        PoolMember, PublishOutcome, PublishedMember, SelectionContext, SelectionFilter,
+        SelectionMode, WaiterRecheck,
+    };
+    pub use crate::pool::scheduler::{AcquireRejection, PhysicalId};
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod endpoint_membership {
     pub use crate::endpoint_discovery::membership::fuzz_harness::{
         FuzzAddrSpec, FuzzMembershipOp, FuzzOutcomeSpec, run_membership_sequence,
