@@ -8,7 +8,7 @@ use aioduct::{
 use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
 use http::header::{
-    AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, SET_COOKIE,
+    AUTHORIZATION, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue, LOCATION, SET_COOKIE,
     STRICT_TRANSPORT_SECURITY, USER_AGENT, WWW_AUTHENTICATE,
 };
 use http::{Method, Response, StatusCode};
@@ -342,6 +342,67 @@ fn spawn_hsts_http_server() -> H1Server {
     })
 }
 
+fn spawn_cookie_isolation_server() -> H1Server {
+    H1Server::spawn(|req| async move {
+        let host = req
+            .headers()
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let (host_only, port) = host.split_once(':').unwrap_or((host.as_str(), "80"));
+        let path = req.uri().path().to_owned();
+        let cookie = req
+            .headers()
+            .get(COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+
+        match (host_only, path.as_str()) {
+            ("evil.com", "/set") => Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(SET_COOKIE, "tld=bad; Domain=com; Path=/")
+                .body(Full::new(Bytes::from_static(b"set")))
+                .unwrap()),
+            ("evil.co.uk", "/set") => Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(SET_COOKIE, "icann=bad; Domain=CO.UK; Path=/")
+                .header(SET_COOKIE, "dot=bad; Domain=.co.uk; Path=/")
+                .body(Full::new(Bytes::from_static(b"set")))
+                .unwrap()),
+            ("evil.github.io", "/set") => Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(SET_COOKIE, "priv=bad; Domain=github.io; Path=/")
+                .body(Full::new(Bytes::from_static(b"set")))
+                .unwrap()),
+            ("victim.github.io", "/set") => Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(SET_COOKIE, "victim_strict=secret; SameSite=Strict; Path=/")
+                .body(Full::new(Bytes::from_static(b"set")))
+                .unwrap()),
+            ("evil.github.io", "/redirect-to-victim") => Ok(Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, format!("http://victim.github.io:{port}/check"))
+                .body(Full::new(Bytes::new()))
+                .unwrap()),
+            ("127.0.0.1", "/set") => Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(SET_COOKIE, "ip=local; Domain=127.0.0.1; Path=/")
+                .body(Full::new(Bytes::from_static(b"set")))
+                .unwrap()),
+            (_, "/check") => Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from(format!("cookie={cookie}"))))
+                .unwrap()),
+            _ => Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::from_static(b"not-found")))
+                .unwrap()),
+        }
+    })
+}
+
 async fn assert_ok_body(response: impl ResponseExt, expected_body: &str) {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.text().await.unwrap(), expected_body);
@@ -362,8 +423,8 @@ macro_rules! headers_contract {
                     CookieJar, CrossOriginRedirectFixture, HeaderOrigin, HstsStore,
                     MessageSignatureComponent, MessageSignatureConfig, RuntimeCompletion,
                     StatusCode, X_OVERRIDE, X_TRACE, assert_ok_body, default_contract_headers,
-                    spawn_digest_post_echo_server, spawn_hsts_http_server,
-                    spawn_signature_echo_server, static_contract_signature,
+                    spawn_cookie_isolation_server, spawn_digest_post_echo_server,
+                    spawn_hsts_http_server, spawn_signature_echo_server, static_contract_signature,
                 };
 
                 #[test]
@@ -392,6 +453,104 @@ macro_rules! headers_contract {
                         assert_ok_body(second, "checked").await;
 
                         origin.assert_cookie_roundtrip();
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn cookie_jar_isolates_public_suffixes_samesite_siblings_and_ip_literals() {
+                    $runtime::block_on(async {
+                        let server = spawn_cookie_isolation_server();
+                        let port = server.addr.port();
+                        let jar = CookieJar::new();
+                        let client = Client::builder()
+                            .cookie_jar(jar)
+                            .resolve("evil.com", server.addr)
+                            .resolve("bank.com", server.addr)
+                            .resolve("evil.co.uk", server.addr)
+                            .resolve("bank.co.uk", server.addr)
+                            .resolve("evil.github.io", server.addr)
+                            .resolve("victim.github.io", server.addr)
+                            .resolve("evil.127.0.0.1", server.addr)
+                            .build()
+                            .unwrap();
+
+                        // Single-label TLD, mixed-case ICANN PSL, and private PSL supercookies
+                        // must all be rejected and never leak to sibling origins.
+                        for (setter, victim) in [
+                            ("evil.com", "bank.com"),
+                            ("evil.co.uk", "bank.co.uk"),
+                            ("evil.github.io", "victim.github.io"),
+                        ] {
+                            let set_resp = client
+                                .get(&format!("http://{setter}:{port}/set"))
+                                .unwrap()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_ok_body(set_resp, "set").await;
+
+                            let check_resp = client
+                                .get(&format!("http://{victim}:{port}/check"))
+                                .unwrap()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_ok_body(check_resp, "cookie=").await;
+                        }
+
+                        // Exact IP-literal Domain= stays host-only and never leaks to
+                        // `evil.127.0.0.1`.
+                        let ip_set = client
+                            .get(&format!("http://127.0.0.1:{port}/set"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(ip_set, "set").await;
+
+                        let ip_own = client
+                            .get(&format!("http://127.0.0.1:{port}/check"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(ip_own, "cookie=ip=local").await;
+
+                        let ip_spoof = client
+                            .get(&format!("http://evil.127.0.0.1:{port}/check"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(ip_spoof, "cookie=").await;
+
+                        // Private-PSL sibling redirect is cross-site: `victim.github.io`'s
+                        // SameSite=Strict cookie is sent on direct requests, but excluded on
+                        // a redirect initiated by `evil.github.io`.
+                        let victim_set = client
+                            .get(&format!("http://victim.github.io:{port}/set"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(victim_set, "set").await;
+
+                        let victim_direct = client
+                            .get(&format!("http://victim.github.io:{port}/check"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(victim_direct, "cookie=victim_strict=secret").await;
+
+                        let cross_site_redirect = client
+                            .get(&format!("http://evil.github.io:{port}/redirect-to-victim"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(cross_site_redirect, "cookie=").await;
                     })
                     .unwrap();
                 }

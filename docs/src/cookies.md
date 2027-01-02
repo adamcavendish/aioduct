@@ -101,7 +101,7 @@ for cookie in jar.cookies() {
 
 ## SameSite Cookies
 
-aioduct parses the `SameSite` attribute from `Set-Cookie` headers per the RFC 6265bis draft:
+aioduct parses the `SameSite` attribute from `Set-Cookie` headers per the RFC 6265bis draft and determines site boundaries by comparing registrable domains (eTLD+1) against the Mozilla Public Suffix List (both ICANN and private sections). Sibling subdomains under a multi-label or private public suffix (such as `a.co.uk` vs `b.co.uk`, or `a.github.io` vs `b.github.io`) and distinct IP literals are treated as cross-site:
 
 - **`Strict`** — cookie is only sent in first-party context (same-site requests)
 - **`Lax`** — the client treats cross-site requests as unsafe and has no top-level navigation exception
@@ -140,6 +140,8 @@ The `Domain` attribute controls subdomain matching.
 - A cookie with `Domain=example.com` matches requests to `example.com` and `sub.example.com`
 - A cookie stored for `sub.example.com` does **not** match `example.com` or `other.example.com`
 - Leading dots in the `Domain` attribute are stripped (`Domain=.example.com` becomes `example.com`)
+- Public suffixes from the Mozilla Public Suffix List (both ICANN registries like `com` and `co.uk`, and private suffixes like `github.io` or `cloudfront.net`) as well as unlisted single-label domains are enforced per RFC 6265 §5.3 Step 5: a subdomain setting a public suffix as `Domain` is rejected, while an exact match (such as `localhost` setting `Domain=localhost`) is downgraded to a host-only cookie
+- IPv4 and IPv6 literal origins never participate in subdomain matching; even an exact matching `Domain` attribute (such as `Domain=127.0.0.1` from `127.0.0.1`) is stored as host-only and will not match hostnames like `evil.127.0.0.1`
 
 ### Path Scoping
 

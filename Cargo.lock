@@ -64,6 +64,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "percent-encoding",
  "pin-project-lite",
+ "psl2",
  "quinn-proto",
  "quinn-udp 0.6.3",
  "rcgen",
@@ -4260,6 +4261,12 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "psl2"
+version = "0.1.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df6d10b890489c0b915518f173ee290bfc5fd15352eead44cdb4463de0c9d7bd"
 
 [[package]]
 name = "psm"

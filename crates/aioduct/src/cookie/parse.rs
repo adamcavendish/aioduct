@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use super::date::parse_cookie_date;
-use super::matching::{default_cookie_path, domain_matches};
+use super::matching::{
+    canonicalize_host, default_cookie_path, domain_matches, is_ip_address, is_public_suffix,
+};
 use super::{Cookie, SameSite};
 use crate::core::time::UnixTime;
 
@@ -74,6 +76,7 @@ pub(crate) fn parse_set_cookie_at(
     }
 
     let mut domain_attr: Option<String> = None;
+    let mut had_domain_attr = false;
     let mut path: Option<String> = None;
     let mut secure = false;
     let mut http_only = false;
@@ -117,11 +120,10 @@ pub(crate) fn parse_set_cookie_at(
             //#    Let cookie-domain be the entire attribute-value.
             //#
             //# Convert the cookie-domain to lower case.
+            had_domain_attr = true;
             if !attr_value.is_empty() {
-                let d = attr_value
-                    .strip_prefix('.')
-                    .unwrap_or(attr_value)
-                    .to_ascii_lowercase();
+                let raw = attr_value.strip_prefix('.').unwrap_or(attr_value);
+                let d = canonicalize_host(raw).into_owned();
                 domain_attr = Some(d);
             }
         } else if attr_name.eq_ignore_ascii_case("path") {
@@ -208,6 +210,31 @@ pub(crate) fn parse_set_cookie_at(
         expires_at = None;
     }
 
+    let canonical_request_domain = canonicalize_host(request_domain).into_owned();
+
+    //= references/rfc/rfc6265.txt#section-5.3
+    //# 5.   If the user agent is configured to reject "public suffixes" and
+    //#      the domain-attribute is a public suffix:
+    //#
+    //#         If the domain-attribute is identical to the canonicalized
+    //#         request-host:
+    //#
+    //#            Let the domain-attribute be the empty string.
+    //#
+    //#         Otherwise:
+    //#
+    //#            Ignore the cookie entirely and abort these steps.
+    if let Some(ref d) = domain_attr
+        && !d.is_empty()
+        && is_public_suffix(d)
+    {
+        if *d == canonical_request_domain {
+            domain_attr = None;
+        } else {
+            return None;
+        }
+    }
+
     //= references/rfc/rfc6265.txt#section-5.3
     //# 6.   If the domain-attribute is non-empty:
     //#
@@ -227,13 +254,19 @@ pub(crate) fn parse_set_cookie_at(
     //#         Set the cookie's host-only-flag to true.
     //#
     //#         Set the cookie's domain to the canonicalized request-host.
-    let canonical_request_domain = request_domain.to_ascii_lowercase();
     let (domain, host_only) = match domain_attr {
         Some(d) if !d.is_empty() => {
             if !domain_matches(&canonical_request_domain, &d) {
                 return None;
             }
-            (Some(d), false)
+            // An IP literal has no subdomains; even an exact matching `Domain`
+            // attribute must remain host-only so hostnames such as
+            // `evil.127.0.0.1` can never match the stored cookie.
+            if is_ip_address(&canonical_request_domain) {
+                (Some(canonical_request_domain), true)
+            } else {
+                (Some(d), false)
+            }
         }
         _ => (Some(canonical_request_domain), true),
     };
@@ -245,7 +278,7 @@ pub(crate) fn parse_set_cookie_at(
 
     // Cookie prefix validation (RFC 6265bis §4.1.3 / §5.7, ASCII case-insensitive).
     if starts_with_ignore_ascii_case(&name, "__Host-") {
-        if !secure || !host_only || path.as_deref() != Some("/") {
+        if !secure || !host_only || had_domain_attr || path.as_deref() != Some("/") {
             return None;
         }
     } else if starts_with_ignore_ascii_case(&name, "__Secure-") && !secure {

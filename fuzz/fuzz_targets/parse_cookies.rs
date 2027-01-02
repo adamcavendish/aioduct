@@ -25,6 +25,8 @@ const RAW_CONTEXTS: &[(&str, &str, Option<&str>)] = &[
         "/api/v1/items",
         Some("a.sub.example.com"),
     ),
+    ("sub.example.co.uk", "/", Some("deep.sub.example.co.uk")),
+    ("app.github.io", "/", Some("docs.app.github.io")),
     ("127.0.0.1", "/local", None),
     ("[::1]", "/", None),
 ];
@@ -209,6 +211,23 @@ fn assert_stored_cookie_invariants(cookie: &Cookie, canonical_request_domain: &s
             d.to_ascii_lowercase(),
             "stored cookie domain must be canonicalized to ASCII lowercase"
         );
+        if canonical_request_domain != "com"
+            && canonical_request_domain != "co.uk"
+            && canonical_request_domain != "github.io"
+        {
+            assert_ne!(
+                d, "com",
+                "public suffix 'com' must never be stored from {canonical_request_domain}"
+            );
+            assert_ne!(
+                d, "co.uk",
+                "public suffix 'co.uk' must never be stored from {canonical_request_domain}"
+            );
+            assert_ne!(
+                d, "github.io",
+                "public suffix 'github.io' must never be stored from {canonical_request_domain}"
+            );
+        }
     }
     if cookie.same_site() == Some(&SameSite::None) {
         assert!(
@@ -250,6 +269,7 @@ fn fuzz_structured_cookies(data: &[u8]) {
     exercise_structured_parsing(&mut u);
     exercise_path_ordering(&mut u);
     exercise_ip_isolation(&mut u);
+    exercise_public_suffix_isolation(&mut u);
     exercise_max_age_deletion(&mut u);
 }
 
@@ -406,6 +426,102 @@ fn exercise_ip_isolation(u: &mut Unstructured<'_>) {
         same_ip.get(COOKIE).and_then(|v| v.to_str().ok()),
         Some(format!("s={val}").as_str())
     );
+
+    // Exact IP literal Domain= must remain host-only and never leak to `evil.127.0.0.1`.
+    let mut exact_ip = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&format!("ip={val}; Domain=127.0.0.1")) {
+        exact_ip.append(SET_COOKIE, hv);
+    }
+    jar.store_from_response("127.0.0.1", "/", &exact_ip);
+    let mut spoof_host = HeaderMap::new();
+    jar.apply_to_request("evil.127.0.0.1", false, "/", None, &mut spoof_host);
+    assert!(
+        spoof_host.get(COOKIE).is_none(),
+        "IP-origin cookie must never match non-IP hostname suffix evil.127.0.0.1"
+    );
+
+    // Percent-encoded IP literals must not bypass IP isolation.
+    let pct_jar = CookieJar::new();
+    let mut pct_bad = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&format!("p={val}; Domain=0.%31")) {
+        pct_bad.append(SET_COOKIE, hv);
+    }
+    pct_jar.store_from_response("127.0.0.%31", "/", &pct_bad);
+    assert!(
+        pct_jar.cookies().is_empty(),
+        "percent-encoded partial IP suffix must never be stored"
+    );
+}
+
+fn exercise_public_suffix_isolation(u: &mut Unstructured<'_>) {
+    let Ok(val) = gen_string(u, NAME_ALPHABET, 1..=8) else {
+        return;
+    };
+
+    let jar = CookieJar::new();
+    for (host, domain_attr) in [
+        ("evil.com", "com"),
+        ("evil.co.uk", "CO.UK"),
+        ("evil.co.uk", ".co.uk"),
+        ("evil.co.%75k", "co.%75k"),
+        ("evil.%63o.uk", "%63o.uk"),
+        ("evil.github.io", "github.io"),
+        ("evil.github.%69o", "github.%69o"),
+        ("bar.foo.ck", "foo.ck"),
+        ("sub.localhost", "localhost"),
+    ] {
+        let mut headers = HeaderMap::new();
+        if let Ok(hv) = HeaderValue::from_str(&format!("p={val}; Domain={domain_attr}")) {
+            headers.append(SET_COOKIE, hv);
+        }
+        jar.store_from_response(host, "/", &headers);
+    }
+    assert!(
+        jar.cookies().is_empty(),
+        "public-suffix supercookies must never be stored"
+    );
+
+    // Exact public-suffix host downgrades to host-only and never leaks to subdomains.
+    let mut localhost_hdr = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&format!("lh={val}; Domain=localhost")) {
+        localhost_hdr.append(SET_COOKIE, hv);
+    }
+    jar.store_from_response("localhost", "/", &localhost_hdr);
+    let mut sub_lh = HeaderMap::new();
+    jar.apply_to_request("sub.localhost", false, "/", None, &mut sub_lh);
+    assert!(
+        sub_lh.get(COOKIE).is_none(),
+        "downgraded localhost cookie must stay host-only"
+    );
+
+    // Multi-label and private PSL siblings must be cross-site for SameSite=Strict.
+    let samesite_jar = CookieJar::new();
+    let mut strict = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&format!("s={val}; SameSite=Strict")) {
+        strict.append(SET_COOKIE, hv);
+    }
+    samesite_jar.store_from_response("a.co.uk", "/", &strict);
+    samesite_jar.store_from_response("alice.github.io", "/", &strict);
+
+    let mut cross_uk = HeaderMap::new();
+    samesite_jar.apply_to_request("a.co.uk", true, "/", Some("b.co.uk"), &mut cross_uk);
+    assert!(
+        cross_uk.get(COOKIE).is_none(),
+        "a.co.uk and b.co.uk must be cross-site"
+    );
+
+    let mut cross_gh = HeaderMap::new();
+    samesite_jar.apply_to_request(
+        "alice.github.io",
+        true,
+        "/",
+        Some("bob.github.io"),
+        &mut cross_gh,
+    );
+    assert!(
+        cross_gh.get(COOKIE).is_none(),
+        "alice.github.io and bob.github.io must be cross-site"
+    );
 }
 
 fn exercise_max_age_deletion(u: &mut Unstructured<'_>) {
@@ -473,7 +589,7 @@ fn gen_set_cookie_header(u: &mut Unstructured<'_>) -> arbitrary::Result<String> 
     let mut out = format!("{wsp}{prefix}{base_name}{wsp}={wsp}{value}{wsp}");
 
     if u.arbitrary::<bool>()? {
-        let domain = match u.int_in_range(0..=7)? {
+        let domain = match u.int_in_range(0..=11)? {
             0 => "example.com",
             1 => ".example.com",
             2 => "EXAMPLE.COM",
@@ -481,6 +597,10 @@ fn gen_set_cookie_header(u: &mut Unstructured<'_>) -> arbitrary::Result<String> 
             4 => "",
             5 => ".",
             6 => "..example.com",
+            7 => "com",
+            8 => "CO.UK",
+            9 => ".co.uk",
+            10 => "github.io",
             _ => "evil.test",
         };
         out.push_str(&format!("; Domain{wsp}={wsp}{domain}"));

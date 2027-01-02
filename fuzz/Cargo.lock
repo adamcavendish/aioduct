@@ -34,6 +34,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "pin-project-lite",
+ "psl2",
  "quinn-proto",
  "serde",
  "serde_json",
@@ -767,6 +768,12 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "psl2"
+version = "0.1.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df6d10b890489c0b915518f173ee290bfc5fd15352eead44cdb4463de0c9d7bd"
 
 [[package]]
 name = "quick-xml"

@@ -60,6 +60,7 @@ opentelemetry_sdk = "0.33"
 parking_lot = "0.13"
 percent-encoding = "2"
 pin-project-lite = "0.2"
+psl2 = { version = "0.1", default-features = false, features = ["fast-lookup"] }
 quick-xml = "0.42"
 quinn-proto = { version = "0.11.19", default-features = false }
 quinn-udp = { version = "0.6.3", default-features = false }
