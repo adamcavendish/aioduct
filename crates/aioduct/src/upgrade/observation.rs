@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use std::sync::Arc;
 
 use crate::{
@@ -17,14 +19,14 @@ enum Protocol {
 
 /// Only actual accepted handoffs carry this private dispatch-owned metadata.
 #[derive(Clone)]
-pub(crate) struct HandoffMetadata {
+pub struct HandoffMetadata {
     connection: Option<ConnectionAssociation>,
     mode: ChannelHandoffMode,
     protocol: Option<Protocol>,
     status: http::StatusCode,
 }
 
-pub(crate) struct HandoffRequest {
+pub struct HandoffRequest {
     method: http::Method,
     protocol: Option<crate::http2::Protocol>,
     upgrade_offered: bool,
@@ -32,7 +34,7 @@ pub(crate) struct HandoffRequest {
 }
 
 impl HandoffRequest {
-    pub(crate) fn capture<B>(request: &http::Request<B>) -> Option<Self> {
+    pub fn capture<B>(request: &http::Request<B>) -> Option<Self> {
         let interest = request
             .extensions()
             .get::<crate::observer::RequestAttemptCounter>()?
@@ -69,7 +71,7 @@ impl HandoffRequest {
 }
 
 impl HandoffMetadata {
-    pub(crate) fn selected(
+    pub fn selected(
         request: &HandoffRequest,
         version: http::Version,
         status: http::StatusCode,
@@ -142,14 +144,14 @@ impl HandoffMetadata {
 }
 
 /// A started handoff has its own cancellation responsibility, not a channel guard.
-pub(super) struct Handoff {
+pub struct Handoff {
     receiver: Option<Arc<dyn BodyObserver>>,
     metadata: HandoffMetadata,
     waiting: bool,
 }
 
 impl Handoff {
-    pub(super) fn resolved(&mut self) {
+    pub fn resolved(&mut self) {
         self.waiting = false;
     }
 
@@ -175,7 +177,7 @@ impl Handoff {
         handoff
     }
 
-    pub(super) fn failed(&mut self, error: &AioductError) {
+    pub fn failed(&mut self, error: &AioductError) {
         self.waiting = false;
         if let Some(receiver) = &self.receiver
             && receiver
@@ -192,7 +194,7 @@ impl Handoff {
         }
     }
 
-    pub(super) fn succeeded(mut self) -> Option<Box<Channel>> {
+    pub fn succeeded(mut self) -> Option<Box<Channel>> {
         self.waiting = false;
         let receiver = self.receiver.take()?;
         if receiver
@@ -233,7 +235,7 @@ impl Drop for Handoff {
     }
 }
 
-pub(super) struct Channel {
+pub struct Channel {
     receiver: Arc<dyn BodyObserver>,
     // Allocated only when byte collection is selected, not on lifecycle-only paths.
     bytes: Option<Box<(u64, u64)>>,
@@ -263,7 +265,7 @@ impl Channel {
     }
 
     #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-    pub(super) fn set_bytes_for_fuzz(&mut self, read: u64, write: u64) {
+    pub fn set_bytes_for_fuzz(&mut self, read: u64, write: u64) {
         if let Some(bytes) = &mut self.bytes {
             *bytes.as_mut() = (read, write);
         }
@@ -277,7 +279,7 @@ impl Channel {
         self.bytes.as_ref().map(|bytes| bytes.1)
     }
 
-    pub(super) fn read(&mut self, available: usize, delivered: usize) {
+    pub fn read(&mut self, available: usize, delivered: usize) {
         if self.detached || self.read_eof {
             return;
         }
@@ -292,7 +294,7 @@ impl Channel {
         }
     }
 
-    pub(super) fn written(&mut self, accepted: usize) {
+    pub fn written(&mut self, accepted: usize) {
         if !self.detached
             && !self.write_shutdown
             && let Some(bytes) = &mut self.bytes
@@ -301,7 +303,7 @@ impl Channel {
         }
     }
 
-    pub(super) fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) {
         if !self.detached && !std::mem::replace(&mut self.write_shutdown, true) {
             self.receiver.on_channel_io(&ChannelIoEvent::WriteShutdown {
                 write_bytes_so_far: self.write_bytes(),
@@ -326,7 +328,7 @@ impl Channel {
         }
     }
 
-    pub(super) fn detach(&mut self, reason: ChannelDetachReason) {
+    pub fn detach(&mut self, reason: ChannelDetachReason) {
         if std::mem::replace(&mut self.detached, true) || (self.read_eof && self.write_shutdown) {
             return;
         }
@@ -347,7 +349,7 @@ impl Drop for Channel {
 }
 
 /// Preserve the original io::Error allocation while reporting it as aioduct::AioductError.
-pub(super) fn io_error<T>(
+pub fn io_error<T>(
     channel: &Option<Box<Channel>>,
     operation: ChannelIoOperation,
     error: std::io::Error,

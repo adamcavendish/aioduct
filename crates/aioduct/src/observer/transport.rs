@@ -1,5 +1,7 @@
 //! Physical H1 transport responsibility, independent of HTTP and channel owners.
 
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use std::sync::Arc;
 
 use super::{ConnectionObservationOwner, Interest};
@@ -56,21 +58,21 @@ impl Drop for State {
 }
 
 #[derive(Clone)]
-pub(crate) struct TransportObservation(Arc<parking_lot::Mutex<State>>);
+pub struct TransportObservation(Arc<parking_lot::Mutex<State>>);
 
 impl TransportObservation {
-    pub(crate) fn new(owner: &ConnectionObservationOwner) -> Option<Self> {
+    pub fn new(owner: &ConnectionObservationOwner) -> Option<Self> {
         owner
             .interest()
             .contains(Interest::CONNECTION_LIFECYCLE)
             .then(|| Self(Arc::new(parking_lot::Mutex::new(State::new(owner.clone())))))
     }
 
-    pub(crate) fn established(&self) {
+    pub fn established(&self) {
         self.0.lock().established();
     }
 
-    pub(crate) fn driver_ended(&self, mut error: Option<AioductError>) {
+    pub fn driver_ended(&self, mut error: Option<AioductError>) {
         self.0.lock().driver_ended(&mut error);
         drop(error);
     }

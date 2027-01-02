@@ -27,14 +27,14 @@ fn admit_establishment(state: &AtomicU8, event: &ConnectionObservationEvent<'_>)
 
 /// This guard belongs outside the establishment deadline, never to a nested
 /// handshake. Its owner remains available when a timeout drops that handshake.
-pub(crate) struct EstablishmentScope(ConnectionObservationOwner);
+pub struct EstablishmentScope(ConnectionObservationOwner);
 
 impl EstablishmentScope {
-    pub(crate) fn failed(&self, error: &AioductError) {
+    pub fn failed(&self, error: &AioductError) {
         self.0.establishment_failed(error);
     }
 
-    pub(crate) fn result<U>(&self, result: &Result<U, AioductError>) {
+    pub fn result<U>(&self, result: &Result<U, AioductError>) {
         if let Err(error) = result {
             self.0.establishment_failed(error);
         }
@@ -128,10 +128,7 @@ pub struct ConnectAttemptScope<'a> {
 }
 
 impl<'a> ConnectAttemptScope<'a> {
-    pub(crate) fn open(
-        observer: &'a dyn ConnectAttemptObserver,
-        attempt: ConnectAttempt,
-    ) -> Option<Self> {
+    pub fn open(observer: &'a dyn ConnectAttemptObserver, attempt: ConnectAttempt) -> Option<Self> {
         observer.connect_attempts_enabled().then(|| {
             observer.connect_attempt_started(attempt);
             Self {
@@ -142,14 +139,14 @@ impl<'a> ConnectAttemptScope<'a> {
         })
     }
 
-    pub(crate) fn succeeded(&mut self) {
+    pub fn succeeded(&mut self) {
         if !self.completed {
             self.completed = true;
             self.observer.connect_attempt_succeeded(self.attempt);
         }
     }
 
-    pub(crate) fn failed(&mut self, error: &AioductError) {
+    pub fn failed(&mut self, error: &AioductError) {
         if !self.completed {
             self.completed = true;
             self.observer.connect_attempt_failed(self.attempt, error);
@@ -263,7 +260,7 @@ struct Inner {
 }
 
 #[derive(Clone)]
-pub(crate) struct ConnectionObservationOwner(Arc<Inner>);
+pub struct ConnectionObservationOwner(Arc<Inner>);
 
 /// Type-erased connection-observation factory stored on [`crate::client::HttpEngineInner`].
 ///
@@ -282,7 +279,7 @@ impl<O: Observer> ConnectionObserverFactory for O {
 
 impl ConnectionObservationOwner {
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn new<O: Observer>(observer: &O) -> Option<Self> {
+    pub fn new<O: Observer>(observer: &O) -> Option<Self> {
         Self::new_with_precision(observer, observer.timing_precision())
     }
 
@@ -336,17 +333,13 @@ impl ConnectionObservationOwner {
         drop(lease);
     }
 
-    pub(crate) fn establishment_scope(&self) -> Option<EstablishmentScope> {
+    pub fn establishment_scope(&self) -> Option<EstablishmentScope> {
         self.interest()
             .contains(Interest::CONNECTION_ESTABLISHMENT)
             .then(|| EstablishmentScope(self.clone()))
     }
 
-    pub(crate) fn emit_established(
-        &self,
-        connection: ConnectionAssociation,
-        version: http::Version,
-    ) {
+    pub fn emit_established(&self, connection: ConnectionAssociation, version: http::Version) {
         self.emit(&ConnectionObservationEvent::Established {
             connection,
             version,
@@ -354,7 +347,7 @@ impl ConnectionObservationOwner {
         });
     }
 
-    pub(crate) fn emit_establishment_phase_started(&self, phase: ConnectionEstablishmentPhase) {
+    pub fn emit_establishment_phase_started(&self, phase: ConnectionEstablishmentPhase) {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::PhaseStarted {
                 phase,
@@ -363,7 +356,7 @@ impl ConnectionObservationOwner {
         }
     }
 
-    pub(crate) fn emit_establishment_phase_completed(&self, phase: ConnectionEstablishmentPhase) {
+    pub fn emit_establishment_phase_completed(&self, phase: ConnectionEstablishmentPhase) {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::PhaseCompleted {
                 phase,
@@ -372,7 +365,7 @@ impl ConnectionObservationOwner {
         }
     }
 
-    pub(crate) fn establishment_failed(&self, error: &AioductError) {
+    pub fn establishment_failed(&self, error: &AioductError) {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::EstablishmentFailed {
                 error,
@@ -389,7 +382,7 @@ impl ConnectionObservationOwner {
         }
     }
 
-    pub(crate) fn closed(&self, error: Option<AioductError>) {
+    pub fn closed(&self, error: Option<AioductError>) {
         let Some(state) = &self.0.state else {
             return;
         };
@@ -415,7 +408,7 @@ impl ConnectionObservationOwner {
         }
     }
 
-    pub(crate) fn reserve_eligibility(&self, reusable: bool) -> Option<EligibilityChange> {
+    pub fn reserve_eligibility(&self, reusable: bool) -> Option<EligibilityChange> {
         let revision = self.0.state.as_ref()?.lock().eligibility(reusable)?;
         Some(EligibilityChange {
             receiver: self.clone(),
@@ -444,7 +437,7 @@ impl Drop for Lease<'_> {
 
 /// Admission happens at the actual pool state commit. Delivery and even
 /// abandoning a committed batch happen only after releasing the pool lock.
-pub(crate) struct EligibilityChange {
+pub struct EligibilityChange {
     receiver: ConnectionObservationOwner,
     reusable: bool,
     revision: u64,
@@ -452,7 +445,7 @@ pub(crate) struct EligibilityChange {
 }
 
 impl EligibilityChange {
-    pub(crate) fn dispatch(self) {
+    pub fn dispatch(self) {
         let event = ConnectionObservationEvent::PoolEligibilityChanged {
             reusable: self.reusable,
             revision: self.revision,

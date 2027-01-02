@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use atomic_waker::AtomicWaker;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use parking_lot::Mutex;
@@ -24,13 +26,13 @@ impl<T> Drop for Owner<T> {
     }
 }
 
-pub(super) struct ManagedIo<T>(Weak<Owner<T>>);
+pub struct ManagedIo<T>(Weak<Owner<T>>);
 
 impl<T> ManagedIo<T> {
     /// The registered driver holds the only long-lived strong reference.
     /// Each poll borrows one through waker registration. Revocation can
     /// never destroy I/O under a poll, even on another thread.
-    pub(super) fn new(io: T) -> (Self, impl Future<Output = ()> + use<T>) {
+    pub fn new(io: T) -> (Self, impl Future<Output = ()> + use<T>) {
         let owner = Arc::new(Owner {
             io: Mutex::new(io),
             reader: AtomicWaker::new(),

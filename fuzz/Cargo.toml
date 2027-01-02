@@ -421,7 +421,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_observer_lifecycle"
-path = "fuzz_targets/fuzz_observer_lifecycle.rs"
+path = "fuzz_targets/fuzz_observer_lifecycle/main.rs"
 test = false
 doc = false
 bench = false
@@ -442,7 +442,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_upgrade_and_websocket"
-path = "fuzz_targets/fuzz_upgrade_and_websocket.rs"
+path = "fuzz_targets/fuzz_upgrade_and_websocket/main.rs"
 test = false
 doc = false
 bench = false

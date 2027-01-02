@@ -5,12 +5,28 @@
 //! targets can observe lifecycle counters without widening pool internals.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use crate::error::AioductError;
 use crate::observer::{ConnectionObservationOwner, Observer};
 
-use super::connection::ConnectionMetrics;
+use super::connection::{ActiveStreamPermit, ConnectionMetrics};
 pub use super::h2_exchange::FuzzH2PermitProbe;
+
+/// Opaque fuzz wrapper around crate-private [`ActiveStreamPermit`].
+pub struct FuzzActiveStreamPermit(ActiveStreamPermit);
+
+impl FuzzActiveStreamPermit {
+    /// Construct a legacy synthetic permit incrementing `active` until dropped.
+    pub fn legacy_for_fuzz(active: Arc<AtomicUsize>) -> Self {
+        Self(ActiveStreamPermit::legacy_for_fuzz(active))
+    }
+
+    /// Unwrap the inner crate-private [`ActiveStreamPermit`].
+    pub(crate) fn into_inner(self) -> ActiveStreamPermit {
+        self.0
+    }
+}
 
 /// Opaque fuzz wrapper around crate-private `Arc<ConnectionMetrics>`.
 #[derive(Clone)]

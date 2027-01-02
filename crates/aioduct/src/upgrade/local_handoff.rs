@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -12,13 +14,13 @@ use super::{LocalBufferedIo, PendingUpgrade, RawUpgraded};
 use crate::mode::LocalMode;
 use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
 
-pub(crate) struct LocalUpgrade(oneshot::Sender<Claim>);
+pub struct LocalUpgrade(oneshot::Sender<Claim>);
 
 // Hyper's without_shutdown returns parts for both an ordinary EOF and a
 // successful upgrade, so the driver must only retain the I/O when the
 // completed response explicitly selected a tunnel.
 #[derive(Clone, Default)]
-pub(crate) struct LocalH1Handoff(Arc<Mutex<State>>);
+pub struct LocalH1Handoff(Arc<Mutex<State>>);
 
 #[derive(Default)]
 enum State {
@@ -30,13 +32,13 @@ enum State {
 }
 
 impl LocalH1Handoff {
-    pub(crate) fn request_started(&self) {
+    pub fn request_started(&self) {
         let previous = std::mem::replace(&mut *self.0.lock(), State::AwaitingHeaders);
         debug_assert!(matches!(previous, State::Idle));
     }
 
     #[cfg(test)]
-    pub(crate) fn is_idle(&self) -> bool {
+    pub fn is_idle(&self) -> bool {
         matches!(*self.0.lock(), State::Idle)
     }
 
@@ -47,7 +49,7 @@ impl LocalH1Handoff {
     //# application protocol being used on this connection.  The server MUST
     //# generate an Upgrade header field in the response that indicates which
     //# protocol(s) will be in effect after this response.
-    pub(crate) fn finish_headers(&self, tunnel: bool) -> Option<LocalUpgrade> {
+    pub fn finish_headers(&self, tunnel: bool) -> Option<LocalUpgrade> {
         let mut state = self.0.lock();
         match (std::mem::take(&mut *state), tunnel) {
             (State::DriverFinished(upgrade), true) => Some(upgrade),
@@ -159,7 +161,7 @@ impl LocalUpgrade {
 }
 
 impl LocalH1Handoff {
-    pub(crate) async fn deliver<I>(self, parts: hyper::client::conn::http1::Parts<I>)
+    pub async fn deliver<I>(self, parts: hyper::client::conn::http1::Parts<I>)
     where
         I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -183,7 +185,7 @@ impl LocalH1Handoff {
 }
 
 #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-pub(super) fn active_claims_for_fuzz() -> usize {
+pub fn active_claims_for_fuzz() -> usize {
     CLAIMS.with_borrow(HashMap::len)
 }
 

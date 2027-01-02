@@ -2,7 +2,8 @@
 
 mod driver;
 #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-pub(crate) mod fuzz_harness;
+#[doc(hidden)]
+pub(crate) mod fuzz_shim;
 mod local_handoff;
 mod managed;
 mod observation;
