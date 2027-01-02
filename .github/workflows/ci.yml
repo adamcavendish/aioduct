@@ -449,3 +449,11 @@ jobs:
             cargo check -p aioduct-cli --target "$target"
             echo "::endgroup::"
           done
+      - name: Verify Windows Compio IOCP backend
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          test_name="runtime::compio_rt::tests::compio_driver_backend_matches_platform_policy"
+          cargo test -p aioduct --no-default-features --features compio --lib -- --exact "${test_name}" | tee compio-iocp-test.log
+          grep -Fq "test result: ok. 1 passed; 0 failed;" compio-iocp-test.log
+          rm -f compio-iocp-test.log

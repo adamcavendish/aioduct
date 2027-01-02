@@ -86,8 +86,8 @@ async-io.workspace = true
 atomic-waker.workspace = true
 aws-lc-rs = { workspace = true, optional = true }
 blocking = { workspace = true, optional = true }
-compio-buf = { workspace = true, optional = true }
-compio-driver = { workspace = true, features = ["polling"], optional = true }
+compio-buf = { workspace = true, features = ["bytes"], optional = true }
+compio-driver = { workspace = true, features = ["io-uring", "polling"], optional = true }
 compio-io = { workspace = true, features = ["compat", "ancillary"], optional = true }
 compio-net = { workspace = true, optional = true }
 compio-runtime = { workspace = true, features = ["time"], optional = true }

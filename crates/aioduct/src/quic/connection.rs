@@ -2851,6 +2851,8 @@ async fn run_compio_connection(
         });
 
         let mut in_flight_count = 0usize;
+        let mut staged_tx: Option<QuicDatagram> = None;
+        let mut stage_buf: Vec<u8> = Vec::new();
 
         std::future::poll_fn(|cx| {
             teardown.shared.driver_waker.register(cx.waker());
@@ -2906,6 +2908,16 @@ async fn run_compio_connection(
                     let _ = tx_fut.as_mut().poll(cx);
                     in_flight_count = 0;
                 }
+                if let Some(staged) = staged_tx.as_ref()
+                    && should_discard_pending_tx(
+                        staged.generated_while_closed,
+                        close_reason.is_some(),
+                        received_while_closed,
+                    )
+                    && let Some(discarded) = staged_tx.take()
+                {
+                    stage_buf = discarded.payload;
+                }
 
                 let mut sent_datagrams = 0usize;
                 let mut yielded_eintr = false;
@@ -2930,15 +2942,23 @@ async fn run_compio_connection(
                 // `tx_loop` until idle, budget reached, or a kernel send pends.
                 if !yielded_eintr {
                     while !link.in_flight.get() && sent_datagrams < MAX_TRANSMIT_DATAGRAMS {
-                        let mut buf = std::mem::take(&mut *link.recycle_buf.borrow_mut());
-                        let maybe_dgram = teardown.shared.poll_next_datagram(
-                            now,
-                            socket_ref.max_transmit_segments(),
-                            &mut buf,
-                        );
-                        let Some(dgram) = maybe_dgram else {
-                            *link.recycle_buf.borrow_mut() = buf;
-                            break;
+                        let dgram = if let Some(staged) = staged_tx.take() {
+                            if stage_buf.capacity() == 0 {
+                                std::mem::swap(&mut stage_buf, &mut *link.recycle_buf.borrow_mut());
+                            }
+                            staged
+                        } else {
+                            let mut buf = std::mem::take(&mut *link.recycle_buf.borrow_mut());
+                            let maybe_dgram = teardown.shared.poll_next_datagram(
+                                now,
+                                socket_ref.max_transmit_segments(),
+                                &mut buf,
+                            );
+                            let Some(dgram) = maybe_dgram else {
+                                *link.recycle_buf.borrow_mut() = buf;
+                                break;
+                            };
+                            dgram
                         };
                         let count = dgram.datagram_count();
                         *link.next_tx.borrow_mut() = Some(dgram);
@@ -2958,11 +2978,29 @@ async fn run_compio_connection(
                         }
                         sent_datagrams = sent_datagrams.saturating_add(count);
                     }
+
+                    // Under completion-based I/O (`io_uring` / `IOCP`), a single
+                    // datagram leaves `link.in_flight == true` before
+                    // `quinn-proto::Connection::poll_transmit` observes an empty
+                    // send queue and marks `app_limited = true`. Without a
+                    // lookahead probe, an ACK arriving before the next transmit
+                    // drives BBR with `app_limited = false` and triggers an
+                    // immediate `ProbeRtt` (`cwnd = 4 * MTU`) on the first flight.
+                    // Staging at most one next datagram lets `poll_transmit`
+                    // classify app-limited flights accurately and readies the
+                    // next burst packet without extra locking.
+                    if !yielded_eintr && link.in_flight.get() && staged_tx.is_none() {
+                        staged_tx = teardown.shared.poll_next_datagram(
+                            now,
+                            socket_ref.max_transmit_segments(),
+                            &mut stage_buf,
+                        );
+                    }
                 }
 
                 let tx_blocked = yielded_eintr || link.in_flight.get();
                 let hit_budget = !tx_blocked && sent_datagrams >= MAX_TRANSMIT_DATAGRAMS;
-                let flushing = hit_budget || link.in_flight.get();
+                let flushing = hit_budget || link.in_flight.get() || staged_tx.is_some();
 
                 teardown
                     .shared

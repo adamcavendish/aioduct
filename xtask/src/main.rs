@@ -1,4 +1,5 @@
 mod ci_symmetry;
+mod dep_boundaries;
 mod docs_links;
 mod feature_docs;
 mod fuzz;
@@ -61,6 +62,7 @@ fn main() -> ExitCode {
 
     let result = match command.as_str() {
         "check-ci-symmetry" => ci_symmetry::run(args),
+        "check-dep-boundaries" => dep_boundaries::run(args),
         "check-test-matrix" => test_matrix::run(args),
         "check-docs-links" => docs_links::run(args),
         "check-feature-docs" => feature_docs::run(args),
@@ -92,8 +94,8 @@ fn print_usage() {
 Usage: cargo xtask <COMMAND> [OPTIONS]
 
 Commands:
-Commands:
   check-ci-symmetry         Verify CI and Justfile runtime symmetry across tokio, smol, and compio
+  check-dep-boundaries      Verify Compio backend manifest features and ratcheted hyper dependency allowlist
   check-test-matrix         Verify multi-runtime contract test symmetry and discovery invariants
   check-docs-links          Verify local Markdown links in user, contributor, and agent documentation
   check-feature-docs        Verify public Cargo features match docs/src/feature_flags.md

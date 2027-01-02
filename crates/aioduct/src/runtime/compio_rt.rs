@@ -810,4 +810,225 @@ mod tests {
         let result = CompioRuntime::block_on(async { "hello".len() }).unwrap();
         assert_eq!(result, 5);
     }
+
+    fn parse_require_io_uring(raw: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let value = raw
+            .to_str()
+            .ok_or_else(|| "invalid AIODUCT_REQUIRE_IO_URING: non-UTF-8 value".to_owned())?;
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "no" => Ok(false),
+            "1" | "true" | "yes" => Ok(true),
+            other => Err(format!(
+                "invalid AIODUCT_REQUIRE_IO_URING value `{other}`: expected one of 1, true, yes, 0, false, no, or empty"
+            )),
+        }
+    }
+
+    #[test]
+    fn parse_require_io_uring_handles_booleans_and_rejects_invalid_values() {
+        use std::ffi::OsStr;
+
+        assert!(!parse_require_io_uring(None).unwrap());
+        for falsy in ["", "   ", "0", "false", "FALSE", "No", " no "] {
+            assert!(
+                !parse_require_io_uring(Some(OsStr::new(falsy))).unwrap(),
+                "expected `{falsy}` to parse as false"
+            );
+        }
+        for truthy in ["1", " 1 ", "true", "TRUE", "Yes", " yes "] {
+            assert!(
+                parse_require_io_uring(Some(OsStr::new(truthy))).unwrap(),
+                "expected `{truthy}` to parse as true"
+            );
+        }
+        for invalid in ["2", "maybe", "on", "off", "enabled"] {
+            let err = parse_require_io_uring(Some(OsStr::new(invalid))).unwrap_err();
+            assert!(
+                err.contains("AIODUCT_REQUIRE_IO_URING") && err.contains(invalid),
+                "unexpected error for `{invalid}`: {err}"
+            );
+        }
+    }
+
+    struct EchoPeerGuard {
+        addr: SocketAddr,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl EchoPeerGuard {
+        fn spawn(payload: &'static [u8]) -> Self {
+            use std::io::{Read as _, Write as _};
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let peer_cancelled = Arc::clone(&cancelled);
+            let thread = std::thread::spawn(move || {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                if peer_cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
+                socket.set_nodelay(true).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                socket
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buf = vec![0_u8; payload.len()];
+                socket.read_exact(&mut buf).unwrap();
+                assert_eq!(buf.as_slice(), payload);
+                socket.write_all(&buf).unwrap();
+                socket.flush().unwrap();
+            });
+            Self {
+                addr,
+                cancelled,
+                thread: Some(thread),
+            }
+        }
+
+        fn finish(mut self) {
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    impl Drop for EchoPeerGuard {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+
+            self.cancelled.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = std::net::TcpStream::connect(self.addr);
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn assert_loopback_tcp_echo(rt: &compio_runtime::Runtime) {
+        use std::future::poll_fn;
+
+        const PAYLOAD: &[u8] = b"compio-driver-echo";
+
+        let peer = EchoPeerGuard::spawn(PAYLOAD);
+        let addr = peer.addr;
+
+        let echoed = rt.block_on(async {
+            compio_runtime::time::timeout(Duration::from_secs(5), async {
+                let connector = TcpConnector;
+                let mut stream = connector
+                    .connect(addr, crate::runtime::transport::test_lifetime())
+                    .await
+                    .unwrap();
+
+                let mut written = 0;
+                while written < PAYLOAD.len() {
+                    let n = poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, &PAYLOAD[written..]))
+                        .await
+                        .unwrap();
+                    assert!(n > 0, "unexpected zero-byte write on loopback socket");
+                    written += n;
+                }
+                poll_fn(|cx| Pin::new(&mut stream).poll_flush(cx))
+                    .await
+                    .unwrap();
+
+                let mut received = [0_u8; PAYLOAD.len()];
+                let mut read_buf = rt::ReadBuf::new(&mut received);
+                while read_buf.filled().len() < PAYLOAD.len() {
+                    let before = read_buf.filled().len();
+                    poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, read_buf.unfilled()))
+                        .await
+                        .unwrap();
+                    assert!(
+                        read_buf.filled().len() > before,
+                        "unexpected EOF before echo payload completed"
+                    );
+                }
+                received
+            })
+            .await
+            .unwrap()
+        });
+
+        peer.finish();
+        assert_eq!(&echoed, PAYLOAD);
+    }
+
+    #[test]
+    fn compio_driver_backend_matches_platform_policy() {
+        use compio_driver::DriverType;
+
+        #[cfg(target_os = "windows")]
+        {
+            let rt = compio_runtime::Runtime::new().unwrap();
+            assert_eq!(rt.driver_type(), DriverType::IOCP);
+            assert_loopback_tcp_echo(&rt);
+        }
+
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let rt = compio_runtime::Runtime::new().unwrap();
+            assert_eq!(rt.driver_type(), DriverType::Poll);
+            assert_loopback_tcp_echo(&rt);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let require_io_uring =
+                parse_require_io_uring(std::env::var_os("AIODUCT_REQUIRE_IO_URING").as_deref())
+                    .unwrap_or_else(|msg| panic!("{msg}"));
+
+            let mut proactor = compio_driver::ProactorBuilder::new();
+            proactor
+                .driver_type(DriverType::IoUring)
+                .detect_opcode_support(compio_driver::op::OpCodeFlag::basic());
+            let mut builder = compio_runtime::Runtime::builder();
+            builder.with_proactor(proactor);
+            match builder.build() {
+                Ok(rt) => {
+                    assert_eq!(rt.driver_type(), DriverType::IoUring);
+                    assert_loopback_tcp_echo(&rt);
+
+                    let default_rt = compio_runtime::Runtime::new().unwrap();
+                    assert_eq!(
+                        default_rt.driver_type(),
+                        DriverType::IoUring,
+                        "default Linux compio runtime must select io_uring when available"
+                    );
+                }
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+                    ) || err.kind() == io::ErrorKind::Unsupported =>
+                {
+                    if require_io_uring {
+                        panic!(
+                            "AIODUCT_REQUIRE_IO_URING is enabled, but explicit io_uring creation failed: {err}"
+                        );
+                    }
+                    let default_rt = compio_runtime::Runtime::new().unwrap();
+                    assert_eq!(
+                        default_rt.driver_type(),
+                        DriverType::Poll,
+                        "default Linux compio runtime must fall back to Poll when io_uring is blocked"
+                    );
+                    assert_loopback_tcp_echo(&default_rt);
+                }
+                Err(err) => {
+                    panic!("unexpected error creating explicit io_uring compio runtime: {err}");
+                }
+            }
+        }
+    }
 }

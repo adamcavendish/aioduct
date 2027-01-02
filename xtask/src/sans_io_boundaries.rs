@@ -2196,6 +2196,10 @@ fn forbidden_crate_reason(name: &str) -> Option<String> {
         "system_configuration" => {
             Some("forbidden macOS system configuration crate `system_configuration`".to_owned())
         }
+        "hyper" => Some("forbidden HTTP runtime crate `hyper`".to_owned()),
+        other if other.starts_with("hyper_") => {
+            Some(format!("forbidden HTTP runtime crate `{other}`"))
+        }
         _ => None,
     }
 }
@@ -2788,6 +2792,46 @@ fn bad_calls() {
             "bad.rs:23: forbidden OS socket I/O `UnixStream`",
             "bad.rs:24: forbidden blocking threadpool crate `blocking`",
             "bad.rs:25: forbidden OS/FFI crate `libc`",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catches_hyper_and_hyper_util_imports_and_paths() {
+        let root = temp_repo_root("hyper-bans");
+        write_src(
+            &root,
+            "bad_hyper.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use hyper::rt::Read;
+use hyper_util::client::legacy::Client;
+use hyper_rustls::HttpsConnector;
+
+extern crate hyper;
+
+fn touch() {
+    let _ = hyper::http::StatusCode::OK;
+    let _ = hyper_util::rt::TokioExecutor::new();
+    let _ = hyper_rustls::ConfigBuilderExt::with_native_roots;
+}
+",
+        );
+
+        let err =
+            check_repo_boundaries(&root, &[SansIoTarget::strict("bad_hyper.rs")]).unwrap_err();
+        for expected in [
+            "bad_hyper.rs:3: forbidden HTTP runtime crate `hyper`",
+            "bad_hyper.rs:4: forbidden HTTP runtime crate `hyper_util`",
+            "bad_hyper.rs:5: forbidden HTTP runtime crate `hyper_rustls`",
+            "bad_hyper.rs:7: forbidden HTTP runtime crate `hyper`",
+            "bad_hyper.rs:10: forbidden HTTP runtime crate `hyper`",
+            "bad_hyper.rs:11: forbidden HTTP runtime crate `hyper_util`",
+            "bad_hyper.rs:12: forbidden HTTP runtime crate `hyper_rustls`",
         ] {
             assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
         }

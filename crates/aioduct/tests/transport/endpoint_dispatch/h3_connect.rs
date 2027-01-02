@@ -876,6 +876,7 @@ where
         let (endpoint, addr, cert_der) = spawn_endpoint(loopback_server_transport());
         let observed_cancel = Arc::new(AtomicUsize::new(0));
         let srv_cancel = Arc::clone(&observed_cancel);
+        let (cancel_done_tx, cancel_done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let server_task = peers().spawn(async move {
             let (_conn, mut h3) = accept_connect_h3(&endpoint).await;
@@ -899,7 +900,7 @@ where
             {
                 srv_cancel.fetch_add(1, Ordering::SeqCst);
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = cancel_done_tx.send(());
             drop(h3);
         });
 
@@ -919,7 +920,20 @@ where
                 .unwrap();
             let io = r.upgrade().await.unwrap();
             drop(io);
-            R::sleep(Duration::from_millis(60)).await;
+            // Keep `client` alive until the server observes the stream
+            // cancellation; dropping `client` after a fixed sleep can transmit
+            // `CONNECTION_CLOSE(H3_NO_ERROR)` first under slow coverage/CI load.
+            let wait = std::pin::pin!(cancel_done_rx);
+            let deadline = std::pin::pin!(R::sleep(Duration::from_secs(5)));
+            match futures_util::future::select(wait, deadline).await {
+                futures_util::future::Either::Left((res, _)) => {
+                    res.expect("server task exited before reporting cancellation");
+                }
+                futures_util::future::Either::Right(((), _)) => {
+                    panic!("timed out waiting for server to observe H3_REQUEST_CANCELLED");
+                }
+            }
+            drop(client);
         })
         .unwrap();
 
