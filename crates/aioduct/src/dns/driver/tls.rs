@@ -717,4 +717,173 @@ mod tests {
             "expected transient EOF/Io on abrupt peer close during TLS handshake, got {live_err:?}"
         );
     }
+
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    #[test]
+    fn connect_dns_tls_ip_literal_verifies_ip_san_and_rejects_mismatched_or_dns_only_sans() {
+        crate::tls::install_default_crypto_provider();
+        let mut ca_params = rcgen::CertificateParams::new(vec!["DNS Test CA".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .key_usages
+            .push(rcgen::KeyUsagePurpose::KeyCertSign);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+        let connector = RustlsConnector::with_extra_roots(&[crate::tls::Certificate::from_der(
+            ca_cert.der().to_vec(),
+        )]);
+        let dns_tls = DnsTlsConfig::from_connector(&connector);
+
+        let protocols: Vec<(&str, Arc<rustls::ClientConfig>, &'static [u8])> = vec![
+            #[cfg(feature = "dot")]
+            ("dot", dns_tls.dot_client_config(), DOT_ALPN),
+            #[cfg(feature = "doh")]
+            ("doh", dns_tls.doh_client_config(), HTTP11_ALPN),
+        ];
+
+        let mut ip_cases: Vec<(&str, &str, &str, Vec<rcgen::SanType>, bool)> = vec![
+            (
+                "IPv4 matching SAN",
+                "127.0.0.1:0",
+                "127.0.0.1",
+                vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())],
+                true,
+            ),
+            (
+                "IPv4 wrong SAN",
+                "127.0.0.1:0",
+                "127.0.0.1",
+                vec![rcgen::SanType::IpAddress("127.0.0.2".parse().unwrap())],
+                false,
+            ),
+            (
+                "IPv4 DNS-only SAN including dNSName 127.0.0.1",
+                "127.0.0.1:0",
+                "127.0.0.1",
+                vec![
+                    rcgen::SanType::DnsName("localhost".try_into().unwrap()),
+                    rcgen::SanType::DnsName("127.0.0.1".try_into().unwrap()),
+                ],
+                false,
+            ),
+        ];
+        if std::net::TcpListener::bind("[::1]:0").is_ok() {
+            ip_cases.extend([
+                (
+                    "IPv6 matching SAN",
+                    "[::1]:0",
+                    "[::1]",
+                    vec![rcgen::SanType::IpAddress("::1".parse().unwrap())],
+                    true,
+                ),
+                (
+                    "IPv6 wrong SAN",
+                    "[::1]:0",
+                    "[::1]",
+                    vec![rcgen::SanType::IpAddress("::2".parse().unwrap())],
+                    false,
+                ),
+                (
+                    "IPv6 DNS-only SAN",
+                    "[::1]:0",
+                    "[::1]",
+                    vec![rcgen::SanType::DnsName("localhost".try_into().unwrap())],
+                    false,
+                ),
+            ]);
+        }
+
+        for (proto_label, client_cfg, alpn) in &protocols {
+            for (label, bind_addr, raw_server_name, sans, should_succeed) in &ip_cases {
+                let server_name = crate::dns::config::parse_tls_server_name(raw_server_name)
+                    .unwrap()
+                    .to_pki_server_name();
+                let mut leaf_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+                leaf_params.is_ca = rcgen::IsCa::NoCa;
+                leaf_params.subject_alt_names = sans.clone();
+                let leaf_key = rcgen::KeyPair::generate().unwrap();
+                let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+                let mut srv_cfg =
+                    rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                        .with_protocol_versions(&[&rustls::version::TLS13])
+                        .expect("TLS 1.3")
+                        .with_no_client_auth()
+                        .with_single_cert(
+                            vec![rustls::pki_types::CertificateDer::from(
+                                leaf_cert.der().to_vec(),
+                            )],
+                            rustls::pki_types::PrivateKeyDer::Pkcs8(
+                                leaf_key.serialize_der().into(),
+                            ),
+                        )
+                        .unwrap();
+                srv_cfg.alpn_protocols = vec![alpn.to_vec()];
+                let srv_cfg = Arc::new(srv_cfg);
+
+                let listener = std::net::TcpListener::bind(bind_addr).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let addr = listener.local_addr().unwrap();
+                let peer = std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    loop {
+                        match listener.accept() {
+                            Ok((mut sock, _)) => {
+                                let _ = sock.set_nonblocking(false);
+                                let _ = sock.set_nodelay(true);
+                                let mut conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+                                let _ = conn.complete_io(&mut sock);
+                                return Some(conn.server_name().map(str::to_owned));
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                if std::time::Instant::now() >= deadline {
+                                    return None;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            Err(_) => return None,
+                        }
+                    }
+                });
+
+                let result = smol::block_on(connect_dns_tls::<TestAsyncIoTransport>(
+                    addr,
+                    server_name,
+                    Arc::clone(client_cfg),
+                ));
+                let observed_sni = peer.join().unwrap();
+                assert_eq!(
+                    observed_sni,
+                    Some(None),
+                    "{proto_label} / {label}: IP literal must omit SNI per RFC 6066 §3"
+                );
+
+                if *should_succeed {
+                    let stream = result.unwrap_or_else(|e| {
+                        panic!("{proto_label} / {label} must succeed, got {e:?}")
+                    });
+                    assert_eq!(stream.tls_connection().alpn_protocol(), Some(*alpn));
+                } else {
+                    let err = match result {
+                        Ok(_) => {
+                            panic!("{proto_label} / {label} must fail certificate verification")
+                        }
+                        Err(err) => err,
+                    };
+                    assert!(
+                        matches!(
+                            err,
+                            DnsError::Tls {
+                                kind: DnsTlsKind::Certificate,
+                                ..
+                            }
+                        ),
+                        "{proto_label} / {label}: expected DnsError::Tls(Certificate), got {err:?}"
+                    );
+                }
+            }
+        }
+    }
 }

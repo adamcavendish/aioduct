@@ -641,4 +641,44 @@ mod tests {
             assert_eq!(route.protocol_hint(), expected);
         }
     }
+
+    #[test]
+    fn from_env_variables_isolates_authed_http_proxy_from_unauthed_https_proxy() {
+        let password = test_secret(b'a');
+        let authed_http_proxy = format!("http://alice:{password}@proxy-a.test:8080");
+        let settings = ProxySettings::from_env_variables(
+            crate::proxy::tests::proxy_env(&[
+                ("HTTP_PROXY", &authed_http_proxy),
+                ("HTTPS_PROXY", "http://proxy-b.test:8081"),
+            ]),
+            crate::proxy::NoProxy::default(),
+        );
+
+        let http_uri: Uri = "http://origin.test/a".parse().unwrap();
+        let https_uri: Uri = "https://origin.test/b".parse().unwrap();
+
+        let route_a =
+            ProxyDispatchRoute::resolve(&http_uri, None, Some(&settings), ProtocolHint::Auto, None)
+                .unwrap();
+        let route_b = ProxyDispatchRoute::resolve(
+            &https_uri,
+            None,
+            Some(&settings),
+            ProtocolHint::Auto,
+            None,
+        )
+        .unwrap();
+
+        assert_ne!(route_a.pool_identity(), route_b.pool_identity());
+        let plan_a = route_a.establishment_plan().unwrap().unwrap();
+        let plan_b = route_b.establishment_plan().unwrap().unwrap();
+        let proxy_a = plan_a.first().proxy();
+        let proxy_b = plan_b.first().proxy();
+        assert_eq!(proxy_a.auth.as_ref().unwrap().username, "alice");
+        assert_eq!(proxy_a.auth.as_ref().unwrap().password, password);
+        assert!(
+            proxy_b.auth.is_none(),
+            "HTTPS_PROXY without credentials must never inherit HTTP_PROXY auth"
+        );
+    }
 }

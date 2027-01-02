@@ -3104,7 +3104,13 @@ mod tests {
     use std::task::Wake;
     use std::task::Waker;
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    use quinn_proto::ServerConfig;
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    use quinn_proto::crypto::rustls::QuicServerConfig;
     use quinn_proto::{ApplicationClose, ConnectionClose, TransportError, TransportErrorCode};
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
     #[cfg(all(
         feature = "doq",
@@ -3116,6 +3122,8 @@ mod tests {
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     use super::virtual_quic_test::{VirtualUdpFabric, VirtualUdpTransport, build_virtual_quic_tls};
     use super::*;
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    use crate::Certificate;
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     use crate::dns::driver::tls::DnsTlsConfig;
     use crate::runtime::RuntimeCompletion;
@@ -3869,14 +3877,18 @@ mod tests {
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
-    fn pump_proto_handshake(
+    fn pump_proto_handshake_outcome(
         proto: &mut DnsQuicProto,
         server_ep: &mut Endpoint,
         server_bridge: QuinnInstantBridge,
         client_addr: SocketAddr,
         now: MonoTime,
-    ) -> Option<(ConnectionHandle, Connection)> {
+    ) -> (
+        Option<(ConnectionHandle, Connection)>,
+        Option<ConnectionError>,
+    ) {
         let mut server_conn: Option<(ConnectionHandle, Connection)> = None;
+        let mut lost_reason: Option<ConnectionError> = None;
         let mut resp_buf = Vec::new();
         let mut server_tx_buf = Vec::new();
         let mut t = now;
@@ -3898,13 +3910,14 @@ mod tests {
                 ) {
                     Some(DatagramEvent::NewConnection(incoming)) => {
                         resp_buf.clear();
-                        let (ch, conn) = server_ep
-                            .accept(incoming, server_now, &mut resp_buf, None)
-                            .unwrap();
-                        if !resp_buf.is_empty() {
-                            proto.handle_datagram(t, &resp_buf);
+                        if let Ok((ch, conn)) =
+                            server_ep.accept(incoming, server_now, &mut resp_buf, None)
+                        {
+                            if !resp_buf.is_empty() {
+                                proto.handle_datagram(t, &resp_buf);
+                            }
+                            server_conn = Some((ch, conn));
                         }
-                        server_conn = Some((ch, conn));
                     }
                     Some(DatagramEvent::ConnectionEvent(_, ev)) => {
                         if let Some((_, sc)) = server_conn.as_mut() {
@@ -3947,11 +3960,13 @@ mod tests {
             proto.pump_endpoint_events();
             while let Some(ev) = proto.conn.poll() {
                 moved = true;
-                if matches!(ev, Event::Connected) {
-                    proto.connected = true;
+                match ev {
+                    Event::Connected => proto.connected = true,
+                    Event::ConnectionLost { reason } => lost_reason = Some(reason),
+                    _ => {}
                 }
             }
-            if proto.is_connected() && !moved {
+            if (proto.is_connected() && !moved) || lost_reason.is_some() {
                 break;
             }
             if !moved {
@@ -3959,7 +3974,18 @@ mod tests {
                 proto.handle_timeout(t);
             }
         }
-        server_conn
+        (server_conn, lost_reason)
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    fn pump_proto_handshake(
+        proto: &mut DnsQuicProto,
+        server_ep: &mut Endpoint,
+        server_bridge: QuinnInstantBridge,
+        client_addr: SocketAddr,
+        now: MonoTime,
+    ) -> Option<(ConnectionHandle, Connection)> {
+        pump_proto_handshake_outcome(proto, server_ep, server_bridge, client_addr, now).0
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -4651,6 +4677,196 @@ mod tests {
                     );
                 }
             });
+        }
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn dns_quic_proto_ip_literal_verifies_ip_san_and_rejects_wrong_ip_and_dns_only_sans() {
+        crate::tls::install_default_crypto_provider();
+        let mut ca_params = rcgen::CertificateParams::new(vec!["DNS QUIC CA".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .key_usages
+            .push(rcgen::KeyUsagePurpose::KeyCertSign);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+        let connector =
+            RustlsConnector::with_extra_roots(&[Certificate::from_der(ca_cert.der().to_vec())]);
+        let provider = Arc::clone(connector.config().crypto_provider());
+        let client_tls = DnsTlsConfig::from_connector(&connector);
+
+        struct IpSanQuicCase {
+            label: &'static str,
+            raw_name: &'static str,
+            client_addr: SocketAddr,
+            server_addr: SocketAddr,
+            sans: Vec<rcgen::SanType>,
+            should_succeed: bool,
+        }
+
+        let protocols: Vec<(&str, &rustls::ClientConfig, &'static [u8])> = vec![
+            #[cfg(feature = "doq")]
+            ("doq", client_tls.doq_client_config(), b"doq"),
+            #[cfg(feature = "doh3")]
+            ("doh3", client_tls.doh3_client_config(), b"h3"),
+        ];
+
+        let cases = vec![
+            IpSanQuicCase {
+                label: "IPv4 matching SAN",
+                raw_name: "127.0.0.1",
+                client_addr: "127.0.0.1:41234".parse().unwrap(),
+                server_addr: "127.0.0.1:853".parse().unwrap(),
+                sans: vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())],
+                should_succeed: true,
+            },
+            IpSanQuicCase {
+                label: "IPv4 wrong IP SAN",
+                raw_name: "127.0.0.1",
+                client_addr: "127.0.0.1:41235".parse().unwrap(),
+                server_addr: "127.0.0.1:853".parse().unwrap(),
+                sans: vec![rcgen::SanType::IpAddress("127.0.0.2".parse().unwrap())],
+                should_succeed: false,
+            },
+            IpSanQuicCase {
+                label: "IPv4 DNS-only SAN including dNSName 127.0.0.1",
+                raw_name: "127.0.0.1",
+                client_addr: "127.0.0.1:41236".parse().unwrap(),
+                server_addr: "127.0.0.1:853".parse().unwrap(),
+                sans: vec![
+                    rcgen::SanType::DnsName("localhost".try_into().unwrap()),
+                    rcgen::SanType::DnsName("127.0.0.1".try_into().unwrap()),
+                ],
+                should_succeed: false,
+            },
+            IpSanQuicCase {
+                label: "IPv6 matching SAN",
+                raw_name: "[::1]",
+                client_addr: "[::1]:41234".parse().unwrap(),
+                server_addr: "[::1]:853".parse().unwrap(),
+                sans: vec![rcgen::SanType::IpAddress("::1".parse().unwrap())],
+                should_succeed: true,
+            },
+            IpSanQuicCase {
+                label: "IPv6 wrong IP SAN",
+                raw_name: "[::1]",
+                client_addr: "[::1]:41235".parse().unwrap(),
+                server_addr: "[::1]:853".parse().unwrap(),
+                sans: vec![rcgen::SanType::IpAddress("::2".parse().unwrap())],
+                should_succeed: false,
+            },
+            IpSanQuicCase {
+                label: "IPv6 DNS-only SAN",
+                raw_name: "[::1]",
+                client_addr: "[::1]:41236".parse().unwrap(),
+                server_addr: "[::1]:853".parse().unwrap(),
+                sans: vec![rcgen::SanType::DnsName("localhost".try_into().unwrap())],
+                should_succeed: false,
+            },
+        ];
+
+        for &(proto_label, rustls_cfg, alpn) in &protocols {
+            for IpSanQuicCase {
+                label,
+                raw_name,
+                client_addr,
+                server_addr,
+                sans,
+                should_succeed,
+            } in &cases
+            {
+                let validated_name = crate::dns::config::parse_tls_server_name(raw_name).unwrap();
+                let mut leaf_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+                leaf_params.is_ca = rcgen::IsCa::NoCa;
+                leaf_params.subject_alt_names = sans.clone();
+                let leaf_key = rcgen::KeyPair::generate().unwrap();
+                let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+                let mut server_tls =
+                    rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+                        .with_protocol_versions(&[&rustls::version::TLS13])
+                        .unwrap()
+                        .with_no_client_auth()
+                        .with_single_cert(
+                            vec![CertificateDer::from(leaf_cert.der().to_vec())],
+                            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                                leaf_key.serialize_der(),
+                            )),
+                        )
+                        .unwrap();
+                server_tls.alpn_protocols = vec![alpn.to_vec()];
+                let mut transport = TransportConfig::default();
+                transport.initial_rtt(Duration::from_millis(10));
+                let mut server_cfg = ServerConfig::with_crypto(Arc::new(
+                    QuicServerConfig::try_from(server_tls).unwrap(),
+                ));
+                server_cfg.transport_config(Arc::new(transport));
+
+                let client_cfg = build_dns_quic_client_config(
+                    rustls_cfg,
+                    dns_quic_transport_config(Duration::from_secs(10), 0),
+                    alpn,
+                )
+                .unwrap();
+
+                let t0 = MonoTime::ZERO;
+                let mut proto =
+                    DnsQuicProto::new_client(t0, *server_addr, validated_name.as_str(), client_cfg)
+                        .unwrap();
+                let mut server_ep = Endpoint::new(
+                    Arc::new(EndpointConfig::default()),
+                    Some(Arc::new(server_cfg)),
+                    false,
+                    Some([23u8; 32]),
+                );
+                let server_bridge = QuinnInstantBridge::new(t0);
+                let (server_conn, lost_reason) = pump_proto_handshake_outcome(
+                    &mut proto,
+                    &mut server_ep,
+                    server_bridge,
+                    *client_addr,
+                    t0,
+                );
+
+                // RFC 6066 §3: literal IPv4/IPv6 targets must omit SNI on the wire.
+                let (_, sc) = server_conn
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{proto_label} / {label}: server never saw Initial"));
+                let hs = sc
+                    .crypto_session()
+                    .handshake_data()
+                    .expect("handshake_data must be populated on server")
+                    .downcast::<HandshakeData>()
+                    .expect("rustls HandshakeData");
+                assert_eq!(
+                    hs.server_name, None,
+                    "{proto_label} / {label}: IP literal must omit SNI per RFC 6066 §3"
+                );
+
+                if *should_succeed {
+                    assert!(
+                        proto.is_connected(),
+                        "{proto_label} / {label}: expected QUIC handshake to succeed, lost={lost_reason:?}"
+                    );
+                } else {
+                    assert!(
+                        !proto.is_connected(),
+                        "{proto_label} / {label}: mismatched IP/DNS SAN must not complete QUIC handshake"
+                    );
+                    let reason = lost_reason.unwrap_or_else(|| {
+                        panic!("{proto_label} / {label}: expected ConnectionLost on cert failure")
+                    });
+                    let mapped = map_quic_connection_error(&reason);
+                    assert_eq!(
+                        mapped.tls_kind(),
+                        Some(DnsTlsKind::Certificate),
+                        "{proto_label} / {label}: expected DnsTlsKind::Certificate, got {mapped:?} (raw: {reason:?})"
+                    );
+                }
+            }
         }
     }
 }

@@ -59,13 +59,11 @@ fn prepare_tls_connector(
     tls: Option<&RustlsConnector>,
     protocol_hint: ProtocolHint,
 ) -> Result<RustlsConnector, AioductError> {
-    let mut connector = tls
-        .ok_or_else(|| AioductError::Tls(crate::tls::TlsError::ConnectorNotConfigured))?
-        .clone();
-    if let Some(alpn_protocols) = alpn_protocols_for_hint(protocol_hint) {
-        connector.config_mut().alpn_protocols = alpn_protocols;
+    let tls = tls.ok_or_else(|| AioductError::Tls(crate::tls::TlsError::ConnectorNotConfigured))?;
+    match alpn_protocols_for_hint(protocol_hint) {
+        Some(alpn_protocols) => Ok(tls.with_alpn_override(alpn_protocols)),
+        None => Ok(tls.clone()),
     }
-    Ok(connector)
 }
 
 #[cfg(feature = "rustls")]

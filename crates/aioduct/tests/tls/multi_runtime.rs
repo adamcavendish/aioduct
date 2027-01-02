@@ -10,7 +10,9 @@ use std::time::Duration;
 use aioduct::body::StreamingBody;
 use aioduct::cookie::CookieJar;
 use aioduct::hsts::HstsStore;
-use aioduct::tls::{Certificate, Identity, RustlsConnector, TlsVersion};
+use aioduct::tls::{
+    Certificate, CertificateRevocationList, Identity, RustlsConnector, TlsError, TlsVersion,
+};
 use aioduct::{
     AddressFamily, AioductError, ConnectionAcquisitionEvent, Interest, Netrc,
     NoopConnectionObservation, Observer, PoolLookupResult, RequestInfo, RequestObservation,
@@ -1050,6 +1052,131 @@ impl DualHttpHttpsFixture {
     }
 }
 
+struct IpSanCrlTlsFixture {
+    addr: SocketAddr,
+    ca_cert_der: Vec<u8>,
+    revoked_crl_der: Vec<u8>,
+    _thread: LoopbackThread,
+}
+
+impl IpSanCrlTlsFixture {
+    fn spawn(bind_addr: &str, sans: Vec<rcgen::SanType>) -> Option<Self> {
+        install_crypto_provider();
+        let std_listener = std::net::TcpListener::bind(bind_addr).ok()?;
+        std_listener.set_nonblocking(true).unwrap();
+
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_cert_der = ca_cert.der().to_vec();
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+        let serial = rcgen::SerialNumber::from(0x7777u64);
+        let mut leaf_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf_params.is_ca = rcgen::IsCa::NoCa;
+        leaf_params.serial_number = Some(serial.clone());
+        leaf_params.subject_alt_names = sans;
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_cert_der = CertificateDer::from(leaf_cert.der().to_vec());
+        let leaf_key_der = PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
+
+        let now = time::OffsetDateTime::now_utc();
+        let crl_params = rcgen::CertificateRevocationListParams {
+            this_update: now - time::Duration::hours(1),
+            next_update: now + time::Duration::days(30),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: serial,
+                revocation_time: now - time::Duration::minutes(5),
+                reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        };
+        let revoked_crl_der = crl_params.signed_by(&issuer).unwrap().der().to_vec();
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_cert_der], leaf_key_der)
+            .unwrap();
+        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+        let (thread, addr) = LoopbackThread::spawn(async move {
+            let listener = TcpListener::from_std(std_listener).unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = match listener.accept().await {
+                        Ok(pair) => pair,
+                        Err(_) => return,
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls_stream) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let io = aioduct_test_server::TokioIo::new(tls_stream);
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(
+                                io,
+                                hyper::service::service_fn(|_req| async {
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::from_static(b"ip-ok")))
+                                            .unwrap(),
+                                    )
+                                }),
+                            )
+                            .await;
+                    });
+                }
+            });
+            addr
+        });
+
+        Some(Self {
+            addr,
+            ca_cert_der,
+            revoked_crl_der,
+            _thread: thread,
+        })
+    }
+
+    fn ca_certificate(&self) -> Certificate {
+        Certificate::from_der(self.ca_cert_der.clone())
+    }
+
+    fn revoked_crl(&self) -> CertificateRevocationList {
+        CertificateRevocationList::from_der(self.revoked_crl_der.clone())
+    }
+
+    fn url(&self, host: &str) -> String {
+        format!("https://{host}:{}/check", self.addr.port())
+    }
+}
+
+fn assert_tls_certificate_error(err: &AioductError, context: &str) {
+    assert!(
+        matches!(
+            err.inner().unwrap_or(err),
+            AioductError::Tls(TlsError::Certificate { .. })
+        ),
+        "{context}: expected TlsError::Certificate, got {err:?}"
+    );
+}
+
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 macro_rules! tls_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
@@ -1071,10 +1198,11 @@ macro_rules! tls_contract {
 
                 use super::super::super::{
                     AddressFamily, CoalescingH2Fixture, CookieJar, DualHttpHttpsFixture,
-                    HstsStore, HttpLandingFixture, LoopbackThread, Netrc, PoolLookupRecorder,
-                    PoolLookupResult, RetryConfig, RuntimeCompletion, StreamingBody,
-                    TlsOriginFixture, TlsVersion, UnknownAlpnPeer, WWW_AUTHENTICATE, X_TRACE,
-                    assert_downgrade_stripped_sensitive_headers, assert_untrusted_ca_error,
+                    HstsStore, HttpLandingFixture, IpSanCrlTlsFixture, LoopbackThread, Netrc,
+                    PoolLookupRecorder, PoolLookupResult, RetryConfig, RuntimeCompletion,
+                    StreamingBody, TlsOriginFixture, TlsVersion, UnknownAlpnPeer, WWW_AUTHENTICATE,
+                    X_TRACE, assert_downgrade_stripped_sensitive_headers,
+                    assert_tls_certificate_error, assert_untrusted_ca_error,
                 };
 
                 #[test]
@@ -1643,6 +1771,137 @@ macro_rules! tls_contract {
                     .unwrap();
 
                     assert_eq!(origin.request_count(), 6);
+                }
+
+                #[test]
+                fn ip_literal_rejects_wrong_ip_san_dns_only_san_and_revoked_crl() {
+                    let valid_v4 = IpSanCrlTlsFixture::spawn(
+                        "127.0.0.1:0",
+                        vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())],
+                    )
+                    .expect("127.0.0.1 bind must succeed");
+                    let wrong_v4 = IpSanCrlTlsFixture::spawn(
+                        "127.0.0.1:0",
+                        vec![rcgen::SanType::IpAddress("127.0.0.2".parse().unwrap())],
+                    )
+                    .expect("127.0.0.1 bind must succeed");
+                    let dns_only_v4 = IpSanCrlTlsFixture::spawn(
+                        "127.0.0.1:0",
+                        vec![
+                            rcgen::SanType::DnsName("localhost".try_into().unwrap()),
+                            rcgen::SanType::DnsName("127.0.0.1".try_into().unwrap()),
+                        ],
+                    )
+                    .expect("127.0.0.1 bind must succeed");
+
+                    // Optional IPv6 loopback checks when the host supports ::1.
+                    let valid_v6 = IpSanCrlTlsFixture::spawn(
+                        "[::1]:0",
+                        vec![rcgen::SanType::IpAddress("::1".parse().unwrap())],
+                    );
+                    let wrong_v6 = valid_v6.as_ref().and_then(|_| {
+                        IpSanCrlTlsFixture::spawn(
+                            "[::1]:0",
+                            vec![rcgen::SanType::IpAddress("::2".parse().unwrap())],
+                        )
+                    });
+                    let dns_only_v6 = valid_v6.as_ref().and_then(|_| {
+                        IpSanCrlTlsFixture::spawn(
+                            "[::1]:0",
+                            vec![rcgen::SanType::DnsName("localhost".try_into().unwrap())],
+                        )
+                    });
+
+                    $runtime::block_on(async {
+                        // 1. Valid IPv4 SAN succeeds without CRL, and fails closed when revoked by CRL.
+                        let ok_client = Client::builder()
+                            .add_root_certificates(&[valid_v4.ca_certificate()])
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        let resp = ok_client
+                            .get(&valid_v4.url("127.0.0.1"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().await.unwrap(), "ip-ok");
+
+                        let revoked_client = Client::builder()
+                            .add_root_certificates(&[valid_v4.ca_certificate()])
+                            .add_crls([valid_v4.revoked_crl()])
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        let revoked_err = revoked_client
+                            .get(&valid_v4.url("127.0.0.1"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert_tls_certificate_error(&revoked_err, "revoked IPv4 leaf CRL");
+                        assert!(
+                            revoked_err.to_string().to_ascii_lowercase().contains("revok"),
+                            "expected revocation detail in error, got: {revoked_err}"
+                        );
+
+                        // 2. CA-trusted cert with wrong IPv4 SAN or DNS-only SAN fails verification.
+                        for (label, fixture) in
+                            [("wrong IPv4 SAN", &wrong_v4), ("DNS-only SAN for IPv4", &dns_only_v4)]
+                        {
+                            let client = Client::builder()
+                                .add_root_certificates(&[fixture.ca_certificate()])
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap();
+                            let err = client
+                                .get(&fixture.url("127.0.0.1"))
+                                .unwrap()
+                                .send()
+                                .await
+                                .unwrap_err();
+                            assert_tls_certificate_error(&err, label);
+                        }
+
+                        // 3. IPv6 loopback parity when available on the test host.
+                        if let (Some(v6_ok), Some(v6_wrong), Some(v6_dns)) =
+                            (valid_v6.as_ref(), wrong_v6.as_ref(), dns_only_v6.as_ref())
+                        {
+                            let ok_v6_client = Client::builder()
+                                .add_root_certificates(&[v6_ok.ca_certificate()])
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap();
+                            let resp = ok_v6_client
+                                .get(&v6_ok.url("[::1]"))
+                                .unwrap()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            assert_eq!(resp.text().await.unwrap(), "ip-ok");
+
+                            for (label, fixture) in [
+                                ("wrong IPv6 SAN", v6_wrong),
+                                ("DNS-only SAN for IPv6", v6_dns),
+                            ] {
+                                let client = Client::builder()
+                                    .add_root_certificates(&[fixture.ca_certificate()])
+                                    .timeout(Duration::from_secs(5))
+                                    .build()
+                                    .unwrap();
+                                let err = client
+                                    .get(&fixture.url("[::1]"))
+                                    .unwrap()
+                                    .send()
+                                    .await
+                                    .unwrap_err();
+                                assert_tls_certificate_error(&err, label);
+                            }
+                        }
+                    })
+                    .unwrap();
                 }
 
                 #[test]

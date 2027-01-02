@@ -364,6 +364,10 @@ such a configuration before proxy transport I/O rather than offering the
 origin's ECH configuration to the proxy. Use a TLS configuration without ECH
 for HTTPS proxy routes, or a proxy scheme that does not add an outer TLS layer.
 
+The outer HTTPS proxy TLS handshake also disables session resumption and early
+data so proxy hops never resume origin TLS sessions or evict cached origin
+TLS 1.3 session tickets.
+
 ### SOCKS Proxies
 
 SOCKS proxies operate at the TCP level. After the SOCKS handshake (which
