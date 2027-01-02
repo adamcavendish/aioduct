@@ -38,10 +38,11 @@ use crate::message_signatures::{
     MessageSignatureSigner,
 };
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
+use crate::netrc::Netrc;
 use crate::observer::{ResponseDisposition, ResponseSource};
 use crate::pool::{ConnectionPool, ProtocolHint, RejectedAlias};
 use crate::redirect::RedirectPolicy;
-use crate::response::Response;
+use crate::response::{Response, ResponseBody};
 use crate::retry::RetryBudget;
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
@@ -6617,6 +6618,287 @@ fn hsts_retry_upgrade_reconciles_force_addr_redirected_hop_and_one_shot_body() {
                     .unwrap()
                     .try_start_configured_retry()
                     .is_none()
+            );
+        }
+    }
+
+    run::<SendMode>();
+    run::<LocalMode>();
+}
+
+#[test]
+fn execute_machine_enforces_cross_origin_and_downgrade_auth_boundaries_across_redirects_and_replays()
+ {
+    fn input_for<'a, M: ExecutionMode>(
+        uri: &str,
+        finalized: Option<&'a Mutex<FinalizedRequestState>>,
+    ) -> ExecuteInput<'a, M> {
+        ExecuteInput::<M> {
+            method: Method::GET,
+            original_uri: uri.parse().unwrap(),
+            headers: HeaderMap::new(),
+            body: None,
+            version: None,
+            timeouts: AttemptTimeouts::default(),
+            read_timeout: None,
+            no_decompression: false,
+            bypass_cache: false,
+            force_addr: None,
+            protocol_hint: ProtocolHint::Auto,
+            extended_connect_protocol: None,
+            automatic_content_digest: false,
+            original_fragment: None,
+            finalized_request: finalized,
+            retry_peers: None,
+        }
+    }
+
+    fn resp_for<M: ExecutionMode>(
+        status: StatusCode,
+        headers: &[(&str, &str)],
+        uri: &Uri,
+    ) -> Response<ResponseBody<M>> {
+        let mut builder = http::Response::builder().status(status);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        Response::from_boxed(builder.body(M::empty_body()).unwrap(), uri.clone())
+    }
+
+    fn follow_redirect<M: ExecutionMode>(
+        machine: &mut ExecuteMachine<'_, (), M>,
+        location: &str,
+    ) -> super::super::execute_machine::PreparedDispatch<M> {
+        let redir = resp_for::<M>(
+            StatusCode::FOUND,
+            &[(LOCATION.as_str(), location)],
+            machine.current_uri(),
+        );
+        assert!(matches!(
+            machine.step(ExecuteEvent::Dispatched(Ok(redir))),
+            ExecuteAction::DiscardBody(_)
+        ));
+        match machine.step(ExecuteEvent::BodyDiscarded(Ok(0))) {
+            ExecuteAction::Dispatch(dispatch) => dispatch,
+            _ => panic!("expected redirect Dispatch to {location}"),
+        }
+    }
+
+    fn assert_401_refused<M: ExecutionMode>(
+        machine: &mut ExecuteMachine<'_, (), M>,
+        digest_header: &str,
+        context: &str,
+    ) {
+        let challenge = resp_for::<M>(
+            StatusCode::UNAUTHORIZED,
+            &[(WWW_AUTHENTICATE.as_str(), digest_header)],
+            machine.current_uri(),
+        );
+        match machine.step(ExecuteEvent::Dispatched(Ok(challenge))) {
+            ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } => assert_eq!(pending.response.status(), StatusCode::UNAUTHORIZED),
+            _ => panic!("{context}: 401 Digest must return directly without retry"),
+        }
+    }
+
+    fn run<M: ExecutionMode>() {
+        let digest_header = r#"Digest realm="api", nonce="nonce-1", qop="auth", algorithm=SHA-256"#;
+
+        // 1. Same-origin redirect still answers 401 Digest automatically.
+        {
+            let mut core = empty_core();
+            core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+            let mut machine =
+                ExecuteMachine::<_, M>::new(&core, input_for("https://origin.example/start", None));
+            assert!(matches!(
+                machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let _ = follow_redirect(&mut machine, "/protected");
+            let challenge = resp_for::<M>(
+                StatusCode::UNAUTHORIZED,
+                &[(WWW_AUTHENTICATE.as_str(), digest_header)],
+                machine.current_uri(),
+            );
+            assert!(matches!(
+                machine.step(ExecuteEvent::Dispatched(Ok(challenge))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            let ExecuteAction::Dispatch(retry) = machine.step(ExecuteEvent::BodyDiscarded(Ok(0)))
+            else {
+                panic!("expected same-origin Digest retry Dispatch");
+            };
+            let auth = retry
+                .request
+                .headers()
+                .get(AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(auth.contains("nc=00000001"), "{auth}");
+            assert!(auth.contains(r#"uri="/protected""#), "{auth}");
+        }
+
+        // 2. Cross-origin redirect refuses 401 Digest challenge directly.
+        {
+            let mut core = empty_core();
+            core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+            let mut machine =
+                ExecuteMachine::<_, M>::new(&core, input_for("https://origin.example/start", None));
+            assert!(matches!(
+                machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let _ = follow_redirect(&mut machine, "https://evil.example/trap");
+            assert_401_refused(&mut machine, digest_header, "cross-origin");
+        }
+
+        // 3. Cross-origin bounce-back (origin -> evil -> origin) stays locked out of Digest auth.
+        {
+            let mut core = empty_core();
+            core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+            let mut machine =
+                ExecuteMachine::<_, M>::new(&core, input_for("https://origin.example/start", None));
+            assert!(matches!(
+                machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let _ = follow_redirect(&mut machine, "https://evil.example/bounce");
+            let _ = follow_redirect(&mut machine, "https://origin.example/protected");
+            assert_401_refused(&mut machine, digest_header, "bounce-back");
+        }
+
+        // 4. Cross-origin redirect + 503 configured retry AND 421 Misdirected Request recovery
+        //    both preserve crossed_origin on FinalizedRequestSnapshot so Digest 401 challenges
+        //    and netrc default credentials stay suppressed across replays.
+        for is_421_recovery in [false, true] {
+            let mut core = empty_core();
+            core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+            core.netrc = Some(Netrc::parse(
+                "machine origin.example login orig password opass\n\
+                 default login def password dpass\n",
+            ));
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                input_for("https://origin.example/start", Some(&finalized)),
+            );
+            let ExecuteAction::Dispatch(hop0) = m0.step(ExecuteEvent::Start) else {
+                panic!("expected hop0 Dispatch");
+            };
+            assert!(hop0.request.headers().contains_key(AUTHORIZATION));
+
+            let hop1 = follow_redirect(&mut m0, "https://unlisted.example/target");
+            assert!(
+                !hop1.request.headers().contains_key(AUTHORIZATION),
+                "netrc default must be suppressed on cross-origin redirect"
+            );
+            let status = if is_421_recovery {
+                StatusCode::MISDIRECTED_REQUEST
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            let retryable = resp_for::<M>(status, &[], m0.current_uri());
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(retryable))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+
+            let attempt = finalized
+                .lock()
+                .unwrap()
+                .try_start_configured_retry()
+                .unwrap();
+            if is_421_recovery {
+                finalized.lock().unwrap().record_421_recovery(
+                    attempt,
+                    Some(Arc::new(RejectedAlias::for_test("alt.example"))),
+                );
+            }
+            let mut m1 = ExecuteMachine::<_, M>::new(
+                &core,
+                input_for("https://origin.example/start", Some(&finalized)),
+            );
+            let ExecuteAction::Dispatch(replay_dispatch) = m1.step(ExecuteEvent::Start) else {
+                panic!("expected replay Dispatch");
+            };
+            assert!(
+                !replay_dispatch
+                    .request
+                    .headers()
+                    .contains_key(AUTHORIZATION),
+                "netrc default must stay suppressed on replay (is_421_recovery={is_421_recovery})"
+            );
+            assert_401_refused(
+                &mut m1,
+                digest_header,
+                if is_421_recovery {
+                    "cross-origin 421 recovery"
+                } else {
+                    "cross-origin 503 replay"
+                },
+            );
+        }
+
+        // 5. HTTPS->HTTP downgrade and remote HTTP->loopback HTTP both block explicit
+        //    machine 127.0.0.1 on the redirected hop and across configured replays.
+        for start_uri in ["https://origin.example/start", "http://evil.example/start"] {
+            let mut core = empty_core();
+            core.netrc = Some(Netrc::parse(
+                "machine origin.example login orig password opass\n\
+                 machine 127.0.0.1 login local password lpass\n\
+                 default login def password dpass\n",
+            ));
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+
+            let mut m0 = ExecuteMachine::<_, M>::new(&core, input_for(start_uri, Some(&finalized)));
+            let ExecuteAction::Dispatch(hop0) = m0.step(ExecuteEvent::Start) else {
+                panic!("expected hop0 Dispatch for {start_uri}");
+            };
+            assert_eq!(
+                hop0.request.headers().contains_key(AUTHORIZATION),
+                start_uri.starts_with("https://"),
+                "{start_uri}"
+            );
+
+            let hop1 = follow_redirect(&mut m0, "http://127.0.0.1:8080/downgraded");
+            assert!(
+                !hop1.request.headers().contains_key(AUTHORIZATION),
+                "{start_uri} -> loopback must block explicit loopback netrc machine"
+            );
+            let unavailable = resp_for::<M>(StatusCode::SERVICE_UNAVAILABLE, &[], m0.current_uri());
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(unavailable))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+
+            assert_eq!(
+                finalized.lock().unwrap().try_start_configured_retry(),
+                Some(1)
+            );
+            let mut m1 = ExecuteMachine::<_, M>::new(&core, input_for(start_uri, Some(&finalized)));
+            let ExecuteAction::Dispatch(replay_dispatch) = m1.step(ExecuteEvent::Start) else {
+                panic!("expected replay Dispatch for {start_uri}");
+            };
+            assert!(
+                !replay_dispatch
+                    .request
+                    .headers()
+                    .contains_key(AUTHORIZATION),
+                "{start_uri} -> loopback must keep blocking loopback netrc machine on replay"
             );
         }
     }

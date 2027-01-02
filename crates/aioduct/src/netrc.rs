@@ -9,6 +9,8 @@ use std::sync::Arc;
 use http::header::AUTHORIZATION;
 use http::{HeaderMap, Uri};
 
+use crate::redirect::{RedirectAuthContext, is_loopback_host};
+
 /// A parsed .netrc file mapping machine names to credentials.
 #[derive(Debug, Clone)]
 pub struct Netrc {
@@ -49,6 +51,12 @@ enum ExpectedValue {
     Login,
     Password,
     IgnoreValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultFallback {
+    Allow,
+    Suppress,
 }
 
 impl Netrc {
@@ -159,14 +167,21 @@ impl Netrc {
         }
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     fn lookup(&self, host: &str) -> Option<(&str, &str)> {
+        self.lookup_with_default(host, DefaultFallback::Allow)
+    }
+
+    fn lookup_with_default(&self, host: &str, fallback: DefaultFallback) -> Option<(&str, &str)> {
         let normalized = normalize_host(host);
         if !normalized.is_empty()
             && let Some(entry) = self.inner.entries.get(&normalized)
         {
             return Some((&entry.login, &entry.password));
         }
-        if let Some(ref entry) = self.inner.default {
+        if fallback == DefaultFallback::Allow
+            && let Some(ref entry) = self.inner.default
+        {
             return Some((&entry.login, &entry.password));
         }
         None
@@ -284,8 +299,34 @@ fn default_netrc_path() -> Result<PathBuf, io::Error> {
 }
 
 impl Netrc {
-    pub(crate) fn apply(&self, headers: &mut HeaderMap, uri: &Uri) {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn apply(&self, headers: &mut HeaderMap, uri: &Uri) {
+        self.apply_with_redirect_auth(headers, uri, RedirectAuthContext::default());
+    }
+
+    /// Apply matching `.netrc` credentials while honoring redirect security
+    /// boundaries:
+    ///
+    /// - Never overwrites an existing `Authorization` header.
+    /// - Never injects `.netrc` credentials (neither explicit `machine` nor
+    ///   `default`) after an HTTPS-to-HTTP redirect downgrade, even to loopback.
+    /// - Allows plaintext loopback HTTP only when the redirect chain has not
+    ///   traversed a non-loopback host, preventing remote cleartext origins
+    ///   from pivoting into local services with loopback `.netrc` credentials.
+    /// - Suppresses `default` fallback credentials after a cross-origin
+    ///   redirect so untrusted redirect targets cannot harvest default logins,
+    ///   while still allowing an explicit `machine <host>` entry on a
+    ///   non-downgraded target.
+    pub(crate) fn apply_with_redirect_auth(
+        &self,
+        headers: &mut HeaderMap,
+        uri: &Uri,
+        redirect_auth: RedirectAuthContext,
+    ) {
         if headers.contains_key(AUTHORIZATION) {
+            return;
+        }
+        if redirect_auth.downgraded_from_https() {
             return;
         }
 
@@ -302,20 +343,13 @@ impl Netrc {
         if host.is_empty() {
             return;
         }
-        let trimmed_host = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host);
-        let is_loopback = trimmed_host.eq_ignore_ascii_case("localhost")
-            || trimmed_host
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
+        let is_loopback = is_loopback_host(host);
 
         //= references/rfc/rfc7617.txt#section-4
         //# Because Basic authentication involves the cleartext transmission of
         //# passwords, it SHOULD NOT be used (without enhancements such as HTTPS
         //# [RFC2818]) to protect sensitive or valuable information.
-        if !is_https && !is_loopback {
+        if !is_https && (!is_loopback || redirect_auth.left_loopback()) {
             return;
         }
 
@@ -325,7 +359,12 @@ impl Netrc {
         //# receiving a 401 (Unauthorized) response.  Its value consists of
         //# credentials containing the authentication information of the user
         //# agent for the realm of the resource being requested.
-        if let Some((login, password)) = self.lookup(host)
+        let fallback = if redirect_auth.crossed_origin() {
+            DefaultFallback::Suppress
+        } else {
+            DefaultFallback::Allow
+        };
+        if let Some((login, password)) = self.lookup_with_default(host, fallback)
             && let Ok(val) = crate::proxy_credential::basic_auth_header_value(login, password)
         {
             headers.insert(AUTHORIZATION, val);
@@ -336,6 +375,7 @@ impl Netrc {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::proxy_credential::basic_auth_header_value;
 
     #[test]
     fn parse_simple_netrc() {
@@ -854,6 +894,139 @@ mod tests {
         let ftp_uri: Uri = "ftp://localhost/file".parse().unwrap();
         let mut headers = HeaderMap::new();
         netrc.apply(&mut headers, &ftp_uri);
+        assert!(!headers.contains_key(AUTHORIZATION));
+    }
+
+    #[test]
+    fn netrc_redirect_auth_suppresses_default_cross_origin_and_blocks_https_downgrade() {
+        let netrc = Netrc::parse(
+            "machine origin.example login orig password opass\n\
+             machine target.example login targ password tpass\n\
+             machine 127.0.0.1 login local password lpass\n\
+             default login def password dpass\n",
+        );
+
+        let expected_def = basic_auth_header_value("def", "dpass").unwrap();
+        let expected_targ = basic_auth_header_value("targ", "tpass").unwrap();
+        let expected_local = basic_auth_header_value("local", "lpass").unwrap();
+
+        // 1. Initial hop allows default fallback on HTTPS and loopback HTTP.
+        for raw in ["https://unlisted.example/a", "http://localhost:8080/a"] {
+            let uri: Uri = raw.parse().unwrap();
+            let mut headers = HeaderMap::new();
+            netrc.apply_with_redirect_auth(&mut headers, &uri, RedirectAuthContext::default());
+            assert_eq!(headers.get(AUTHORIZATION), Some(&expected_def), "{raw}");
+        }
+
+        // 2. Non-downgraded cross-origin HTTPS->HTTPS redirect suppresses default
+        //    but still injects an explicit machine entry for the destination.
+        let mut cross_https = RedirectAuthContext::default();
+        cross_https.record_hop(
+            &"https://origin.example/a".parse().unwrap(),
+            &"https://target.example/b".parse().unwrap(),
+        );
+        let mut headers = HeaderMap::new();
+        netrc.apply_with_redirect_auth(
+            &mut headers,
+            &"https://target.example/b".parse().unwrap(),
+            cross_https,
+        );
+        assert_eq!(headers.get(AUTHORIZATION), Some(&expected_targ));
+
+        let mut headers = HeaderMap::new();
+        netrc.apply_with_redirect_auth(
+            &mut headers,
+            &"https://unlisted.example/b".parse().unwrap(),
+            cross_https,
+        );
+        assert!(!headers.contains_key(AUTHORIZATION));
+
+        // 3. Non-downgraded cross-origin HTTP->HTTP loopback redirect suppresses
+        //    default while allowing an explicit loopback machine entry.
+        let mut cross_loopback = RedirectAuthContext::default();
+        cross_loopback.record_hop(
+            &"http://localhost:8080/a".parse().unwrap(),
+            &"http://127.0.0.1:8081/b".parse().unwrap(),
+        );
+        let mut headers = HeaderMap::new();
+        netrc.apply_with_redirect_auth(
+            &mut headers,
+            &"http://127.0.0.1:8081/b".parse().unwrap(),
+            cross_loopback,
+        );
+        assert_eq!(headers.get(AUTHORIZATION), Some(&expected_local));
+
+        let mut headers = HeaderMap::new();
+        netrc.apply_with_redirect_auth(
+            &mut headers,
+            &"http://localhost:8081/b".parse().unwrap(),
+            cross_loopback,
+        );
+        assert!(!headers.contains_key(AUTHORIZATION));
+
+        // 4. HTTPS->HTTP downgrade suppresses ALL netrc injection (even explicit
+        //    machine 127.0.0.1 on loopback) and stays sticky on a later HTTPS hop.
+        let mut downgraded = RedirectAuthContext::default();
+        downgraded.record_hop(
+            &"https://origin.example/a".parse().unwrap(),
+            &"http://127.0.0.1:8080/b".parse().unwrap(),
+        );
+        let mut headers = HeaderMap::new();
+        netrc.apply_with_redirect_auth(
+            &mut headers,
+            &"http://127.0.0.1:8080/b".parse().unwrap(),
+            downgraded,
+        );
+        assert!(!headers.contains_key(AUTHORIZATION));
+
+        downgraded.record_hop(
+            &"http://127.0.0.1:8080/b".parse().unwrap(),
+            &"https://target.example/c".parse().unwrap(),
+        );
+        let mut headers = HeaderMap::new();
+        netrc.apply_with_redirect_auth(
+            &mut headers,
+            &"https://target.example/c".parse().unwrap(),
+            downgraded,
+        );
+        assert!(!headers.contains_key(AUTHORIZATION));
+
+        // 5. Remote plaintext HTTP -> loopback HTTP blocks even explicit loopback
+        //    machine credentials (direct or bounced via a remote origin).
+        let mut remote_to_loopback = RedirectAuthContext::default();
+        remote_to_loopback.record_hop(
+            &"http://evil.example/start".parse().unwrap(),
+            &"http://127.0.0.1:8080/admin".parse().unwrap(),
+        );
+        let mut headers = HeaderMap::new();
+        netrc.apply_with_redirect_auth(
+            &mut headers,
+            &"http://127.0.0.1:8080/admin".parse().unwrap(),
+            remote_to_loopback,
+        );
+        assert!(!headers.contains_key(AUTHORIZATION));
+
+        // 6. Remote HTTP -> HTTPS upgrade still allows an explicit machine entry
+        //    over HTTPS while keeping default credentials suppressed.
+        let mut http_to_https = RedirectAuthContext::default();
+        http_to_https.record_hop(
+            &"http://target.example/start".parse().unwrap(),
+            &"https://target.example/secure".parse().unwrap(),
+        );
+        let mut headers = HeaderMap::new();
+        netrc.apply_with_redirect_auth(
+            &mut headers,
+            &"https://target.example/secure".parse().unwrap(),
+            http_to_https,
+        );
+        assert_eq!(headers.get(AUTHORIZATION), Some(&expected_targ));
+
+        let mut headers = HeaderMap::new();
+        netrc.apply_with_redirect_auth(
+            &mut headers,
+            &"https://unlisted.example/secure".parse().unwrap(),
+            http_to_https,
+        );
         assert!(!headers.contains_key(AUTHORIZATION));
     }
 }

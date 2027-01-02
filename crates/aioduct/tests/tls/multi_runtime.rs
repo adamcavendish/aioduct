@@ -12,8 +12,9 @@ use aioduct::cookie::CookieJar;
 use aioduct::hsts::HstsStore;
 use aioduct::tls::{Certificate, Identity, RustlsConnector, TlsVersion};
 use aioduct::{
-    AddressFamily, AioductError, ConnectionAcquisitionEvent, Interest, NoopConnectionObservation,
-    Observer, PoolLookupResult, RequestInfo, RequestObservation, RetryConfig, RuntimeCompletion,
+    AddressFamily, AioductError, ConnectionAcquisitionEvent, Interest, Netrc,
+    NoopConnectionObservation, Observer, PoolLookupResult, RequestInfo, RequestObservation,
+    RetryConfig, RuntimeCompletion,
 };
 use aioduct_test_server::TokioExec;
 use aioduct_test_server::h1::H1Server;
@@ -21,6 +22,7 @@ use aioduct_test_server::tls::{crypto_provider, install_crypto_provider};
 use bytes::Bytes;
 use http::header::{
     AUTHORIZATION, COOKIE, HeaderMap, HeaderName, LOCATION, SET_COOKIE, STRICT_TRANSPORT_SECURITY,
+    WWW_AUTHENTICATE,
 };
 use http::{Method, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
@@ -497,14 +499,27 @@ struct HttpLandingFixture {
 
 impl HttpLandingFixture {
     fn spawn() -> Self {
+        Self::spawn_with(|_index, _req| {
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(b"landed")))
+                .unwrap()
+        })
+    }
+
+    fn spawn_with(
+        responder: impl Fn(usize, &RecordedRequest) -> Response<Full<Bytes>> + Send + Sync + 'static,
+    ) -> Self {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
+        let responder = Arc::new(responder);
         let server = H1Server::spawn(move |req| {
             let recorded = Arc::clone(&recorded);
+            let responder = Arc::clone(&responder);
             async move {
                 let (parts, body) = req.into_parts();
                 let body_bytes = body.collect().await.unwrap().to_bytes();
-                recorded.lock().unwrap().push(RecordedRequest {
+                let entry = RecordedRequest {
                     method: parts.method,
                     version: parts.version,
                     path: parts.uri.path().to_owned(),
@@ -512,11 +527,14 @@ impl HttpLandingFixture {
                     cookie: header_str(&parts.headers, &COOKIE),
                     x_trace: header_str(&parts.headers, &X_TRACE),
                     body: body_bytes,
-                });
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .body(Full::new(Bytes::from_static(b"landed")))
-                    .unwrap())
+                };
+                let index = {
+                    let mut guard = recorded.lock().unwrap();
+                    let idx = guard.len();
+                    guard.push(entry.clone());
+                    idx
+                };
+                Ok(responder(index, &entry))
             }
         });
         Self { server, requests }
@@ -1053,9 +1071,9 @@ macro_rules! tls_contract {
 
                 use super::super::super::{
                     AddressFamily, CoalescingH2Fixture, CookieJar, DualHttpHttpsFixture,
-                    HstsStore, HttpLandingFixture, LoopbackThread, PoolLookupRecorder,
+                    HstsStore, HttpLandingFixture, LoopbackThread, Netrc, PoolLookupRecorder,
                     PoolLookupResult, RetryConfig, RuntimeCompletion, StreamingBody,
-                    TlsOriginFixture, TlsVersion, UnknownAlpnPeer, X_TRACE,
+                    TlsOriginFixture, TlsVersion, UnknownAlpnPeer, WWW_AUTHENTICATE, X_TRACE,
                     assert_downgrade_stripped_sensitive_headers, assert_untrusted_ca_error,
                 };
 
@@ -1265,6 +1283,71 @@ macro_rules! tls_contract {
                     .unwrap();
 
                     assert_downgrade_stripped_sensitive_headers(&origin, &target);
+                }
+
+                #[test]
+                fn https_to_http_loopback_redirect_suppresses_netrc_and_digest_auth() {
+                    let target = HttpLandingFixture::spawn_with(|index, _req| {
+                        if index == 0 {
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Full::new(Bytes::from_static(b"retry-once")))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header(
+                                    WWW_AUTHENTICATE,
+                                    r#"Digest realm="downgraded@example.com", nonce="trap-n1", qop="auth", algorithm=SHA-256"#,
+                                )
+                                .body(Full::new(Bytes::from_static(b"downgraded-401")))
+                                .unwrap()
+                        }
+                    });
+                    let origin = TlsOriginFixture::spawn_redirect_to(target.url("/downgraded"));
+                    let netrc = Netrc::parse(
+                        "machine localhost login orig password opass\n\
+                         machine 127.0.0.1 login local password lpass\n\
+                         default login def password dpass\n",
+                    );
+                    let password = aioduct_test_support::random_password();
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .add_root_certificates(&[origin.ca_certificate()])
+                            .address_family(AddressFamily::Ipv4Only)
+                            .netrc(netrc)
+                            .digest_auth("alice", &password)
+                            .retry(
+                                RetryConfig::default()
+                                    .max_retries(2)
+                                    .initial_backoff(Duration::ZERO),
+                            )
+                            .build()
+                            .unwrap();
+
+                        let response = client
+                            .get(&origin.url("/start"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                        assert_eq!(response.text().await.unwrap(), "downgraded-401");
+                    })
+                    .unwrap();
+
+                    let origin_reqs = origin.requests();
+                    assert_eq!(origin_reqs.len(), 1);
+                    assert_eq!(
+                        origin_reqs[0].authorization.as_deref(),
+                        Some("Basic b3JpZzpvcGFzcw==")
+                    );
+
+                    let target_reqs = target.requests();
+                    assert_eq!(target_reqs.len(), 2);
+                    assert_eq!(target_reqs[0].authorization, None);
+                    assert_eq!(target_reqs[1].authorization, None);
                 }
 
                 #[test]

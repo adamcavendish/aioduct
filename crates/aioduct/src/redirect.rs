@@ -122,21 +122,21 @@ impl RedirectPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum OriginScheme {
     Http,
     Https,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Origin {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Origin {
     scheme: OriginScheme,
     host: String,
     port: u16,
 }
 
 impl Origin {
-    fn from_uri(uri: &Uri) -> Option<Self> {
+    pub(crate) fn from_uri(uri: &Uri) -> Option<Self> {
         //= references/rfc/rfc6454.txt#section-4
         //# 1.  If the URI does not use a hierarchical element as a naming
         //#     authority (see [RFC3986], Section 3.2) or if the URI is not an
@@ -241,6 +241,64 @@ pub(crate) fn same_origin(a: &Uri, b: &Uri) -> bool {
         (Origin::from_uri(a), Origin::from_uri(b)),
         (Some(origin_a), Some(origin_b)) if origin_a == origin_b
     )
+}
+
+/// Returns `true` when `host` is a loopback hostname (`localhost`) or loopback
+/// IP literal (`127.0.0.0/8`, `::1`, with or without IPv6 brackets).
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Sticky redirect boundary state governing automatic credential behavior.
+///
+/// Carried across redirect chains and persisted into finalized request
+/// snapshots so configured retries and 421 recoveries on a redirected hop
+/// never regain credential privileges revoked when crossing an origin,
+/// loopback, or scheme boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RedirectAuthContext {
+    crossed_origin: bool,
+    downgraded_from_https: bool,
+    left_loopback: bool,
+}
+
+impl RedirectAuthContext {
+    pub(crate) fn record_hop(&mut self, from_uri: &Uri, to_uri: &Uri) {
+        if !same_origin(from_uri, to_uri) {
+            self.crossed_origin = true;
+        }
+        let from_https = from_uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"));
+        let to_https = to_uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"));
+        if from_https && !to_https {
+            self.downgraded_from_https = true;
+        }
+        let from_loopback = from_uri.host().is_some_and(is_loopback_host);
+        let to_loopback = to_uri.host().is_some_and(is_loopback_host);
+        if !from_loopback || !to_loopback {
+            self.left_loopback = true;
+        }
+    }
+
+    pub(crate) const fn crossed_origin(self) -> bool {
+        self.crossed_origin
+    }
+
+    pub(crate) const fn downgraded_from_https(self) -> bool {
+        self.downgraded_from_https
+    }
+
+    pub(crate) const fn left_loopback(self) -> bool {
+        self.left_loopback
+    }
 }
 
 /// Strip credential and sensitive headers when following a cross-origin redirect.
@@ -798,5 +856,89 @@ mod tests {
         let ipv6_base: Uri = "http://[0:0:0:0:0:0:0:1]:8080/start".parse().unwrap();
         let (ipv6_next, _) = resolve_redirect(&ipv6_base, "/next", None).unwrap();
         assert!(same_origin(&ipv6_base, &ipv6_next));
+    }
+
+    #[test]
+    fn redirect_auth_context_is_sticky_across_cross_origin_and_downgrade_hops() {
+        let mut ctx = RedirectAuthContext::default();
+        assert!(!ctx.crossed_origin());
+        assert!(!ctx.downgraded_from_https());
+
+        // Same-origin (including RFC 6454 host case and default port normalization) leaves both false.
+        ctx.record_hop(
+            &"https://EXAMPLE.COM:443/a".parse().unwrap(),
+            &"https://example.com/b".parse().unwrap(),
+        );
+        assert!(!ctx.crossed_origin());
+        assert!(!ctx.downgraded_from_https());
+
+        // Cross-origin HTTPS->HTTPS sets crossed_origin and remains sticky across
+        // subsequent same-origin and bounce-back hops.
+        ctx.record_hop(
+            &"https://example.com/b".parse().unwrap(),
+            &"https://other.example/c".parse().unwrap(),
+        );
+        assert!(ctx.crossed_origin());
+        assert!(!ctx.downgraded_from_https());
+
+        ctx.record_hop(
+            &"https://other.example/c".parse().unwrap(),
+            &"https://other.example/d".parse().unwrap(),
+        );
+        ctx.record_hop(
+            &"https://other.example/d".parse().unwrap(),
+            &"https://example.com/e".parse().unwrap(),
+        );
+        assert!(ctx.crossed_origin());
+        assert!(!ctx.downgraded_from_https());
+
+        // HTTPS->HTTP sets both flags and remains sticky even after redirecting back to HTTPS.
+        let mut downgrade = RedirectAuthContext::default();
+        downgrade.record_hop(
+            &"https://example.com/start".parse().unwrap(),
+            &"http://127.0.0.1:8080/downgraded".parse().unwrap(),
+        );
+        assert!(downgrade.crossed_origin());
+        assert!(downgrade.downgraded_from_https());
+
+        downgrade.record_hop(
+            &"http://127.0.0.1:8080/downgraded".parse().unwrap(),
+            &"https://example.com/back".parse().unwrap(),
+        );
+        assert!(downgrade.crossed_origin());
+        assert!(downgrade.downgraded_from_https());
+
+        // HTTP->HTTPS upgrade crosses origin without setting downgraded_from_https.
+        let mut upgrade = RedirectAuthContext::default();
+        upgrade.record_hop(
+            &"http://example.com/start".parse().unwrap(),
+            &"https://example.com/upgraded".parse().unwrap(),
+        );
+        assert!(upgrade.crossed_origin());
+        assert!(!upgrade.downgraded_from_https());
+        assert!(upgrade.left_loopback());
+
+        // Loopback-to-loopback HTTP keeps left_loopback false while marking crossed_origin.
+        let mut loopback_only = RedirectAuthContext::default();
+        loopback_only.record_hop(
+            &"http://127.0.0.1:8080/a".parse().unwrap(),
+            &"http://localhost:8081/b".parse().unwrap(),
+        );
+        assert!(loopback_only.crossed_origin());
+        assert!(!loopback_only.downgraded_from_https());
+        assert!(!loopback_only.left_loopback());
+
+        // Traversing any non-loopback host permanently marks left_loopback, even if
+        // a later hop returns to loopback.
+        loopback_only.record_hop(
+            &"http://localhost:8081/b".parse().unwrap(),
+            &"http://evil.example/mid".parse().unwrap(),
+        );
+        loopback_only.record_hop(
+            &"http://evil.example/mid".parse().unwrap(),
+            &"http://127.0.0.1:8080/admin".parse().unwrap(),
+        );
+        assert!(loopback_only.left_loopback());
+        assert!(!loopback_only.downgraded_from_https());
     }
 }

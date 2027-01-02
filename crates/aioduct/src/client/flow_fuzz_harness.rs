@@ -1234,17 +1234,11 @@ pub fn run_request_flow_sequence(cfg: &FuzzFlowConfig, ops: &[FuzzFlowOp]) {
                 {
                     headers.insert(COOKIE, val);
                 }
-                let applied = core.prepare_request_headers_tracking(
-                    &parsed,
-                    site_for_cookies.as_deref(),
-                    &mut headers,
-                );
-                let _ = core.refresh_replay_headers(
-                    &parsed,
-                    site_for_cookies.as_deref(),
-                    applied.as_ref(),
-                    &mut headers,
-                );
+                let site = site_for_cookies.as_deref();
+                let auth = Default::default();
+                let applied =
+                    core.prepare_request_headers_tracking(&parsed, site, auth, &mut headers);
+                core.refresh_replay_headers(&parsed, site, auth, applied.as_ref(), &mut headers);
                 // Refresh must never emit more than one Cookie header line.
                 assert!(headers.get_all(COOKIE).iter().count() <= 1);
             }

@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aioduct::hsts::HstsStore;
 use aioduct::{
-    AioductError, CookieJar, MessageSignatureComponent, MessageSignatureConfig, ResponseExt,
-    RuntimeCompletion,
+    AioductError, CookieJar, MessageSignatureComponent, MessageSignatureConfig, Netrc, ResponseExt,
+    RetryConfig, RuntimeCompletion,
 };
 use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
@@ -413,16 +414,21 @@ macro_rules! headers_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
+                use std::sync::{Arc, OnceLock};
+
                 use aioduct::runtime::$runtime;
                 use aioduct::$client as Client;
+                use bytes::Bytes;
                 use http::header::{
                     AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
                 };
+                use http_body_util::Full;
 
                 use super::super::super::{
-                    CookieJar, CrossOriginRedirectFixture, HeaderOrigin, HstsStore,
-                    MessageSignatureComponent, MessageSignatureConfig, RuntimeCompletion,
-                    StatusCode, X_OVERRIDE, X_TRACE, assert_ok_body, default_contract_headers,
+                    CookieJar, CrossOriginRedirectFixture, Duration, HeaderOrigin, HstsStore,
+                    LOCATION, MessageSignatureComponent, MessageSignatureConfig, Netrc, Response,
+                    RetryConfig, RuntimeCompletion, StatusCode, WWW_AUTHENTICATE, X_OVERRIDE,
+                    X_TRACE, assert_ok_body, default_contract_headers,
                     spawn_cookie_isolation_server, spawn_digest_post_echo_server,
                     spawn_hsts_http_server, spawn_signature_echo_server, static_contract_signature,
                 };
@@ -781,6 +787,318 @@ macro_rules! headers_contract {
                         );
                     })
                     .unwrap();
+                }
+
+                #[test]
+                fn digest_auth_refuses_cross_origin_redirect_challenges_and_allows_same_origin() {
+                    let password = aioduct_test_support::random_password();
+
+                    // 1. Same-origin redirect still completes Digest auth on the target path.
+                    let same_origin = HeaderOrigin::spawn(|_index, req| {
+                        if req.path == "/start" {
+                            Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(LOCATION, "/protected")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap()
+                        } else if req.authorization.is_none() {
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header(
+                                    WWW_AUTHENTICATE,
+                                    r#"Digest realm="same@example.com", nonce="same-n1", qop="auth", algorithm=SHA-256"#,
+                                )
+                                .body(Full::new(Bytes::from_static(b"challenge")))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"same-origin-ok")))
+                                .unwrap()
+                        }
+                    });
+
+                    // 2. Cross-origin redirect returns 401 directly without answering Digest.
+                    let evil_target = HeaderOrigin::spawn_digest_challenge();
+                    let origin = HeaderOrigin::spawn_redirect_to(evil_target.url("/trap"));
+
+                    // 3. True A -> B -> A bounce-back (origin -> middle -> origin) keeps Digest auth refused.
+                    let middle_url = Arc::new(OnceLock::<String>::new());
+                    let bounce_middle_url = Arc::clone(&middle_url);
+                    let bounce_origin = HeaderOrigin::spawn(move |_index, req| {
+                        if req.path == "/start" {
+                            Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(LOCATION, bounce_middle_url.get().unwrap().as_str())
+                                .body(Full::new(Bytes::new()))
+                                .unwrap()
+                        } else if req.path == "/protected" {
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header(
+                                    WWW_AUTHENTICATE,
+                                    r#"Digest realm="bounce@example.com", nonce="bounce-n1", qop="auth", algorithm=SHA-256"#,
+                                )
+                                .body(Full::new(Bytes::from_static(b"bounce-401")))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap()
+                        }
+                    });
+                    let middle =
+                        HeaderOrigin::spawn_redirect_to(bounce_origin.url("/protected"));
+                    middle_url.set(middle.url("/hop")).unwrap();
+
+                    // 4. Cross-origin redirect followed by retryable 503 and then 401 Digest
+                    //    keeps Digest auth refused on the replayed hop.
+                    let flaky_target = HeaderOrigin::spawn(|index, _req| {
+                        if index == 0 {
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Full::new(Bytes::from_static(b"try-again")))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header(
+                                    WWW_AUTHENTICATE,
+                                    r#"Digest realm="flaky@example.com", nonce="flaky-n1", qop="auth", algorithm=SHA-256"#,
+                                )
+                                .body(Full::new(Bytes::from_static(b"flaky-401")))
+                                .unwrap()
+                        }
+                    });
+                    let flaky_origin =
+                        HeaderOrigin::spawn_redirect_to(flaky_target.url("/target"));
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .digest_auth("alice", &password)
+                            .build()
+                            .unwrap();
+
+                        let resp = client
+                            .get(&same_origin.url("/start"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(resp, "same-origin-ok").await;
+
+                        let resp = client
+                            .get(&origin.url("/start"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                        assert_eq!(resp.text().await.unwrap(), "unauthorized");
+
+                        let resp = client
+                            .get(&bounce_origin.url("/start"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                        assert_eq!(resp.text().await.unwrap(), "bounce-401");
+
+                        let retry_client = Client::builder()
+                            .digest_auth("alice", &password)
+                            .retry(
+                                RetryConfig::default()
+                                    .max_retries(2)
+                                    .initial_backoff(Duration::ZERO),
+                            )
+                            .build()
+                            .unwrap();
+                        let resp = retry_client
+                            .get(&flaky_origin.url("/start"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                        assert_eq!(resp.text().await.unwrap(), "flaky-401");
+                    })
+                    .unwrap();
+
+                    let same_reqs = same_origin.requests();
+                    assert_eq!(same_reqs.len(), 3);
+                    assert_eq!(same_reqs[1].authorization, None);
+                    assert!(
+                        same_reqs[2]
+                            .authorization
+                            .as_deref()
+                            .is_some_and(|h| h.starts_with("Digest "))
+                    );
+
+                    let evil_reqs = evil_target.requests();
+                    assert_eq!(evil_reqs.len(), 1);
+                    assert_eq!(evil_reqs[0].authorization, None);
+
+                    let bounce_reqs = bounce_origin.requests();
+                    assert_eq!(bounce_reqs.len(), 2);
+                    assert_eq!(bounce_reqs[0].path, "/start");
+                    assert_eq!(bounce_reqs[0].authorization, None);
+                    assert_eq!(bounce_reqs[1].path, "/protected");
+                    assert_eq!(bounce_reqs[1].authorization, None);
+                    assert_eq!(middle.requests().len(), 1);
+
+                    let flaky_reqs = flaky_target.requests();
+                    assert_eq!(flaky_reqs.len(), 2);
+                    assert_eq!(flaky_reqs[0].authorization, None);
+                    assert_eq!(flaky_reqs[1].authorization, None);
+                }
+
+                #[test]
+                fn netrc_suppresses_default_cross_origin_and_strips_bearer_before_destination_lookup()
+                {
+                    let token = aioduct_test_support::random_password();
+                    let default_only = Netrc::parse("default login def password dpass\n");
+                    let with_machine = Netrc::parse(
+                        "machine localhost login dest password dpass\n\
+                         machine 127.0.0.1 login local password lpass\n\
+                         default login def password dpass\n",
+                    );
+
+                    // 1. Default credentials apply on the initial hop, but are suppressed
+                    //    across a cross-origin redirect and its configured 503 replay.
+                    let target = HeaderOrigin::spawn(|index, _req| {
+                        if index == 0 {
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Full::new(Bytes::from_static(b"retry")))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"target-ok")))
+                                .unwrap()
+                        }
+                    });
+                    let origin = HeaderOrigin::spawn_redirect_to(target.url("/target"));
+
+                    // 2. Explicit Bearer + .netrc: cross-origin loopback redirect strips
+                    //    Bearer and injects an explicit destination machine when present.
+                    let dest_with_machine = HeaderOrigin::spawn_echo_ok(b"dest-machine-ok");
+                    let dest_url = format!(
+                        "http://localhost:{}/dest",
+                        dest_with_machine.server.addr.port()
+                    );
+                    let bearer_origin = HeaderOrigin::spawn_redirect_to(dest_url);
+
+                    // 3. Explicit Bearer + default-only .netrc: cross-origin redirect strips
+                    //    Bearer and does NOT fall back to default credentials.
+                    let dest_default_only = HeaderOrigin::spawn_echo_ok(b"dest-no-auth");
+                    let dest_default_url = format!(
+                        "http://localhost:{}/dest",
+                        dest_default_only.server.addr.port()
+                    );
+                    let bearer_origin_2 = HeaderOrigin::spawn_redirect_to(dest_default_url);
+
+                    // 4. Remote plaintext HTTP -> loopback HTTP blocks even explicit
+                    //    loopback machine credentials.
+                    let loopback_admin = HeaderOrigin::spawn_echo_ok(b"admin-no-auth");
+                    let remote_origin =
+                        HeaderOrigin::spawn_redirect_to(loopback_admin.url("/admin"));
+                    let remote_url = format!(
+                        "http://evil.example:{}/start",
+                        remote_origin.server.addr.port()
+                    );
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .netrc(default_only.clone())
+                            .retry(
+                                RetryConfig::default()
+                                    .max_retries(2)
+                                    .initial_backoff(Duration::ZERO),
+                            )
+                            .build()
+                            .unwrap();
+                        let resp = client
+                            .get(&origin.url("/start"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(resp, "target-ok").await;
+
+                        let machine_client = Client::builder()
+                            .netrc(with_machine.clone())
+                            .resolve("localhost", dest_with_machine.server.addr)
+                            .build()
+                            .unwrap();
+                        let resp = machine_client
+                            .get(&bearer_origin.url("/start"))
+                            .unwrap()
+                            .bearer_auth(&token)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(resp, "dest-machine-ok").await;
+
+                        let default_client = Client::builder()
+                            .netrc(default_only)
+                            .resolve("localhost", dest_default_only.server.addr)
+                            .build()
+                            .unwrap();
+                        let resp = default_client
+                            .get(&bearer_origin_2.url("/start"))
+                            .unwrap()
+                            .bearer_auth(&token)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(resp, "dest-no-auth").await;
+
+                        let remote_client = Client::builder()
+                            .netrc(with_machine)
+                            .resolve("evil.example", remote_origin.server.addr)
+                            .build()
+                            .unwrap();
+                        let resp = remote_client
+                            .get(&remote_url)
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(resp, "admin-no-auth").await;
+                    })
+                    .unwrap();
+
+                    let origin_reqs = origin.requests();
+                    assert_eq!(origin_reqs.len(), 1);
+                    assert_eq!(
+                        origin_reqs[0].authorization.as_deref(),
+                        Some("Basic ZGVmOmRwYXNz")
+                    );
+                    let target_reqs = target.requests();
+                    assert_eq!(target_reqs.len(), 2);
+                    assert_eq!(target_reqs[0].authorization, None);
+                    assert_eq!(target_reqs[1].authorization, None);
+
+                    assert_eq!(
+                        bearer_origin.requests()[0].authorization.as_deref(),
+                        Some(format!("Bearer {token}").as_str())
+                    );
+                    assert_eq!(
+                        dest_with_machine.requests()[0].authorization.as_deref(),
+                        Some("Basic ZGVzdDpkcGFzcw==")
+                    );
+
+                    assert_eq!(
+                        bearer_origin_2.requests()[0].authorization.as_deref(),
+                        Some(format!("Bearer {token}").as_str())
+                    );
+                    assert_eq!(dest_default_only.requests()[0].authorization, None);
+
+                    assert_eq!(remote_origin.requests()[0].authorization, None);
+                    assert_eq!(loopback_admin.requests()[0].authorization, None);
                 }
             }
         }

@@ -1232,10 +1232,12 @@ fn nonce_count_overflow_returns_none_instead_of_replaying() {
         HeaderValue::from_static(r#"Digest realm="r", nonce="exhausted", qop="auth""#),
     );
     let challenge = auth.prepare(&headers).unwrap();
-    auth.nonce_counts
-        .lock()
-        .unwrap()
-        .insert("exhausted".into(), u32::MAX);
+    let key = NonceCountKey {
+        origin: Origin::from_uri(&uri).unwrap(),
+        realm: "r".into(),
+        nonce: "exhausted".into(),
+    };
+    auth.nonce_counts.lock().unwrap().insert(key, u32::MAX);
 
     assert!(
         auth.authorize_prepared(&Method::GET, &uri, &challenge)
@@ -1409,4 +1411,135 @@ fn authorize_prepared_with_entropy_fails_closed_without_advancing_nc_and_skips_q
         .unwrap()
         .unwrap();
     assert!(!legacy_val.to_str().unwrap().contains("cnonce="));
+}
+
+#[test]
+fn nonce_counts_are_scoped_by_origin_realm_and_nonce() {
+    let auth = DigestAuth::new("alice".into(), "secret".into());
+    let api_headers = www_auth_header(
+        r#"Digest realm="api", nonce="shared-nonce", qop="auth", algorithm=SHA-256"#,
+    );
+    let admin_headers = www_auth_header(
+        r#"Digest realm="admin", nonce="shared-nonce", qop="auth", algorithm=SHA-256"#,
+    );
+    let api_challenge = auth.prepare(&api_headers).unwrap();
+    let admin_challenge = auth.prepare(&admin_headers).unwrap();
+
+    // Distinct origins (host, scheme, port) and distinct realms start at nc=00000001
+    // independently even when reusing the same server nonce.
+    for (uri_str, challenge) in [
+        ("https://a.example/one", &api_challenge),
+        ("https://b.example/one", &api_challenge),
+        ("http://a.example/one", &api_challenge),
+        ("https://a.example:8443/one", &api_challenge),
+        ("https://a.example/one", &admin_challenge),
+    ] {
+        let uri: Uri = uri_str.parse().unwrap();
+        let value = auth
+            .authorize_prepared(&Method::GET, &uri, challenge)
+            .unwrap();
+        let params = parse_auth_header(&value);
+        assert_eq!(
+            params.get("nc").map(String::as_str),
+            Some("00000001"),
+            "expected independent nc=00000001 for {uri_str} realm={}",
+            challenge.realm
+        );
+    }
+
+    // RFC 6454 equivalent origin (case + explicit default port) shares the counter.
+    let equivalent_uri: Uri = "https://A.EXAMPLE:443/two".parse().unwrap();
+    let next = auth
+        .authorize_prepared(&Method::GET, &equivalent_uri, &api_challenge)
+        .unwrap();
+    assert_eq!(
+        parse_auth_header(&next).get("nc").map(String::as_str),
+        Some("00000002")
+    );
+
+    // Equivalent IPv6 literal origins share their counter too.
+    let v6_expanded: Uri = "https://[2001:0DB8::1]:443/a".parse().unwrap();
+    let v6_compressed: Uri = "https://[2001:db8::1]/b".parse().unwrap();
+    let v6_first = auth
+        .authorize_prepared(&Method::GET, &v6_expanded, &api_challenge)
+        .unwrap();
+    let v6_second = auth
+        .authorize_prepared(&Method::GET, &v6_compressed, &api_challenge)
+        .unwrap();
+    assert_eq!(
+        parse_auth_header(&v6_first).get("nc").map(String::as_str),
+        Some("00000001")
+    );
+    assert_eq!(
+        parse_auth_header(&v6_second).get("nc").map(String::as_str),
+        Some("00000002")
+    );
+
+    // Originless relative URIs fail closed without sampling entropy.
+    let relative_uri: Uri = "/protected".parse().unwrap();
+    assert!(!auth.can_authorize_prepared(&Method::GET, &relative_uri, &api_challenge));
+    assert!(
+        auth.authorize_prepared(&Method::GET, &relative_uri, &api_challenge)
+            .is_none()
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        fn panic_if_called(_dest: &mut [u8]) -> Result<(), crate::error::AioductError> {
+            panic!("entropy must not be sampled when URI lacks a valid origin");
+        }
+        assert!(
+            auth.authorize_prepared_with_entropy(
+                &Method::GET,
+                &relative_uri,
+                &api_challenge,
+                panic_if_called,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn full_nonce_table_never_self_evicts_existing_low_count_nonce() {
+    let auth = DigestAuth::new("alice".into(), "secret".into());
+    let uri: Uri = "https://example.com/resource".parse().unwrap();
+
+    // Fill the table to its exact cap with distinct nc=1 entries.
+    for i in 0..MAX_TRACKED_NONCES {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_str(&format!(
+                r#"Digest realm="r", nonce="n-{i}", qop="auth", algorithm=SHA-256"#
+            ))
+            .unwrap(),
+        );
+        let value = auth.authorize(&Method::GET, &uri, &headers).unwrap();
+        assert_eq!(
+            parse_auth_header(&value).get("nc").map(String::as_str),
+            Some("00000001")
+        );
+    }
+    assert_eq!(auth.nonce_counts.lock().unwrap().len(), MAX_TRACKED_NONCES);
+
+    // Reusing every already-present nc=1 entry must advance it to nc=2 rather
+    // than self-evicting it and replaying nc=1, while keeping the table bounded.
+    for i in 0..MAX_TRACKED_NONCES {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_str(&format!(
+                r#"Digest realm="r", nonce="n-{i}", qop="auth", algorithm=SHA-256"#
+            ))
+            .unwrap(),
+        );
+        let value = auth.authorize(&Method::GET, &uri, &headers).unwrap();
+        assert_eq!(
+            parse_auth_header(&value).get("nc").map(String::as_str),
+            Some("00000002"),
+            "existing nonce n-{i} must not self-evict when table is full"
+        );
+    }
+    assert_eq!(auth.nonce_counts.lock().unwrap().len(), MAX_TRACKED_NONCES);
 }

@@ -11,6 +11,7 @@ use super::request_replay::ReplayableRequestHead;
 use crate::cache::AppliedCacheValidators;
 use crate::error::AioductError;
 use crate::pool::{PooledConnection, RecoveryPeers, RetryPeers};
+use crate::redirect::RedirectAuthContext;
 
 /// Whether the bytes in a request body can be reproduced for another dispatch.
 ///
@@ -82,6 +83,7 @@ pub(crate) struct FinalizedRequestSnapshot {
     fragment: Option<String>,
     digest_challenge: Option<crate::digest_auth::PreparedDigestChallenge>,
     applied_cookie_header: Option<HeaderValue>,
+    redirect_auth: RedirectAuthContext,
 }
 
 #[derive(Clone)]
@@ -198,7 +200,17 @@ impl FinalizedRequestSnapshot {
                 .extensions()
                 .get::<AppliedCookieHeader>()
                 .map(|applied| applied.0.clone()),
+            redirect_auth: RedirectAuthContext::default(),
         })
+    }
+
+    pub(crate) fn with_redirect_auth(mut self, redirect_auth: RedirectAuthContext) -> Self {
+        self.redirect_auth = redirect_auth;
+        self
+    }
+
+    pub(crate) fn redirect_auth(&self) -> RedirectAuthContext {
+        self.redirect_auth
     }
 
     pub(crate) fn effective_uri(&self) -> &Uri {
@@ -207,10 +219,6 @@ impl FinalizedRequestSnapshot {
 
     pub(crate) fn method(&self) -> &Method {
         self.head.method()
-    }
-
-    pub(crate) fn request_uri(&self) -> &Uri {
-        self.head.uri()
     }
 
     pub(crate) fn headers(&self) -> &HeaderMap {
@@ -319,7 +327,7 @@ impl FinalizedRequestSnapshot {
         };
         let Some(value) = digest.authorize_prepared_with_entropy(
             self.method(),
-            self.request_uri(),
+            self.effective_uri(),
             challenge,
             fill_random,
         )?

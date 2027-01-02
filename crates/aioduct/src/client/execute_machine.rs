@@ -41,6 +41,7 @@ use crate::message_signatures::{MessageSignatureHeaders, PreparedAutomaticMessag
 use crate::mode::{ExecutionMode, SendMode};
 use crate::observer::{ResponseDisposition, ResponseSource};
 use crate::pool::{ProtocolHint, RejectedAlias, RetryPeers};
+use crate::redirect::RedirectAuthContext;
 use crate::response::{Response, ResponseBody};
 
 /// Runtime-agnostic request body carrier owned by [`ExecuteMachine`].
@@ -273,6 +274,7 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     finalized_request: Option<&'a Mutex<FinalizedRequestState>>,
     retry_peers: Option<&'a mut RetryPeers>,
     site_for_cookies: Option<Box<str>>,
+    redirect_auth: RedirectAuthContext,
     current_uri: Uri,
     current_method: Method,
     current_body: Option<RequestBody<M>>,
@@ -383,6 +385,11 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 .into()
         });
 
+        let redirect_auth = replay_snapshot.as_ref().map_or_else(
+            RedirectAuthContext::default,
+            FinalizedRequestSnapshot::redirect_auth,
+        );
+
         let current_uri = replay_snapshot
             .as_ref()
             .map(|snapshot| snapshot.effective_uri().clone())
@@ -444,6 +451,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             finalized_request,
             retry_peers: retry_peers.filter(|_| core.client_side_load_balancing),
             site_for_cookies,
+            redirect_auth,
             current_uri,
             current_method,
             current_body: body,
@@ -611,6 +619,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     next_body,
                     next_fragment,
                 } = *state;
+                self.redirect_auth.record_hop(&self.current_uri, &next_uri);
                 self.force_addr =
                     self.core
                         .redirected_force_addr(&self.current_uri, &next_uri, self.force_addr);
@@ -737,6 +746,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         let applied_cookie_header = self.core.refresh_replay_headers(
             &self.current_uri,
             self.site_for_cookies.as_deref(),
+            self.redirect_auth,
             snapshot.applied_cookie_header(),
             &mut self.current_headers,
         );
@@ -862,6 +872,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             self.core.prepare_request_headers_tracking(
                 &self.current_uri,
                 self.site_for_cookies.as_deref(),
+                self.redirect_auth,
                 &mut self.current_headers,
             )
         } else {
@@ -1048,6 +1059,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     cache_state,
                     self.original_fragment.clone(),
                 )
+                .map(|snapshot| snapshot.with_redirect_auth(self.redirect_auth))
             })
         };
         let (snapshot_for_state, finalized_snapshot) = if self.core.digest_auth.is_some() {
@@ -1188,6 +1200,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         finalized_snapshot: Option<FinalizedRequestSnapshot>,
         selected_protocol_hint: ProtocolHint,
     ) -> ExecuteAction<M> {
+        if self.redirect_auth.crossed_origin() {
+            return self.handle_post_execute(resp, hop);
+        }
         let Some(ref digest) = self.core.digest_auth else {
             return self.handle_post_execute(resp, hop);
         };
@@ -1201,7 +1216,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         let Some(challenge) = digest.prepare(resp.headers()) else {
             return self.handle_post_execute(resp, hop);
         };
-        if !digest.can_authorize_prepared(snapshot.method(), snapshot.request_uri(), &challenge) {
+        if !digest.can_authorize_prepared(snapshot.method(), snapshot.effective_uri(), &challenge) {
             return self.handle_post_execute(resp, hop);
         }
         let permit = if let Some(finalized_request) = self.finalized_request {
@@ -1290,7 +1305,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         };
         let auth_value = match digest.authorize_prepared_with_entropy(
             retry.snapshot.method(),
-            retry.snapshot.request_uri(),
+            retry.snapshot.effective_uri(),
             &challenge,
             self.core.fill_random,
         ) {
@@ -1862,7 +1877,6 @@ pub(crate) mod fuzz_harness {
         hops: &[FuzzHopResponse],
     ) {
         let core = build_core(cfg, &initial_uri);
-        let initial_host = initial_uri.host().map(str::to_ascii_lowercase);
 
         let mut headers = HeaderMap::new();
         if cfg.include_auth_and_secret_headers {
@@ -1935,17 +1949,13 @@ pub(crate) mod fuzz_harness {
                     );
                     if cfg.https_only {
                         assert_ne!(
-                            prepared.request.uri().scheme_str(),
+                            machine.current_uri.scheme_str(),
                             Some("http"),
                             "https_only machine dispatched cleartext HTTP URI: {}",
-                            prepared.request.uri()
+                            machine.current_uri
                         );
                     }
-                    if dispatches > 1
-                        && let Some(ref orig_host) = initial_host
-                        && let Some(curr_host) = prepared.request.uri().host()
-                        && !curr_host.eq_ignore_ascii_case(orig_host)
-                    {
+                    if dispatches > 1 && machine.redirect_auth.crossed_origin() {
                         assert!(
                             !prepared.request.headers().contains_key(AUTHORIZATION),
                             "cross-origin redirect leaked Authorization"
