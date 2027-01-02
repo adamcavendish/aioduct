@@ -17,6 +17,7 @@ use crate::client::AttemptTimeouts;
 use crate::endpoint_discovery::membership::{Member, Membership};
 use crate::observer::{EndpointEventKind, EndpointRecorder, EndpointSubscription, TimingPrecision};
 use crate::pool::fuzz_mock::{MockDriver, make_h1_conn, make_h2_conn};
+use crate::pool::scheduler::{Failure, FailureSource};
 use crate::pool::{
     ConnectionPool, PoolKey, PooledConnection, ProtocolHint, RecoveryPeers, TcpAdmission, TcpReuse,
 };
@@ -581,6 +582,60 @@ fn a_redial_waiting_for_capacity_observes_a_shortened_cutoff() {
                 .unwrap();
             redial_expiry::<FakeLocalRuntime, _>(&pool).await;
         });
+    });
+}
+
+#[test]
+fn renewal_keeps_the_recovery_owner_and_ignores_failure_at_the_dns_cutoff() {
+    FakeRuntime::enter(|rt| {
+        let pool = ConnectionPool::<BoxBodySend>::for_runtime::<FakeRuntime>()
+            .with_tcp_wait(None, 1, 2, |_| {})
+            .unwrap();
+        // Spare capacity and H1 ensure only the recovery owner blocks a second dial.
+        let mut key = key();
+        key.protocol = ProtocolHint::Http1;
+        let a = member(1, 1);
+        let publisher = pool.member_publisher(&key.origin);
+        let publish = |until| publisher.publish([(&a, until)].into_iter()).run();
+        publish(Some(pool.now().plus(Duration::from_secs(1))));
+        let physical = pool.inner.lock().unwrap().physical.clone();
+        physical.failed(
+            &key,
+            FailureSource::Member((&a).into()),
+            None,
+            Failure::Identity,
+        );
+        rt.advance(Duration::from_millis(250));
+        let TcpAdmission::Dial(dials, active) = rt
+            .block_on(balanced::<FakeRuntime, _>(
+                &pool,
+                &key,
+                AddressFamily::Any,
+                true,
+            ))
+            .unwrap()
+        else {
+            panic!("expected a recovery dial")
+        };
+        let (candidate, dial_ticket, observation) =
+            rt.block_on(dials.start::<FakeRuntime>()).unwrap();
+        let mut follower = ticket(&physical, &key, &a);
+        assert!(poll(&mut follower).is_pending());
+
+        rt.advance(Duration::from_millis(750));
+        dials.tcp_setup_failed(
+            candidate.physical_id(),
+            &AioductError::Io(io::ErrorKind::ConnectionReset.into()),
+            pool.now(),
+        );
+        publish(None);
+        assert!(poll(&mut follower).is_pending());
+        drop((candidate, dial_ticket, dials, active));
+        rt.block_on(observation.run());
+        let Acquired::Dial(next) = take(&mut follower) else {
+            panic!("cancellation must hand off the due recovery")
+        };
+        assert_eq!(next.recovery, Some(next.id));
     });
 }
 

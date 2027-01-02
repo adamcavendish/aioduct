@@ -1057,8 +1057,11 @@ impl<T> State<T> {
         let id = self
             .reserve(key, member, DialProtocol::Negotiate, now, effects)
             .ok_or(AcquireRejection::Capacity)?;
-        if let Some(member) = recovery {
-            self.members.start_recovery(key, member, id);
+        if let Some(member) = recovery
+            && !self.members.start_recovery(key, member, id, now)
+        {
+            self.retire(id, effects);
+            return Err(AcquireRejection::Isolated);
         }
         if let Some(scope) = negotiation {
             self.negotiating.insert(scope, id);
@@ -1178,7 +1181,7 @@ impl<T> State<T> {
         self.withdraw_streams(id, effects);
         if unused_reservation {
             if let Some(member) = member {
-                self.members.cancel_recovery(&key, member, id);
+                self.members.finish_recovery(&key, member, id, None);
             }
             self.clear_negotiation(&key, member, id);
         }
@@ -3608,7 +3611,7 @@ pub(crate) mod fuzz_harness {
                                 let mut state = scheduler.lock_state();
                                 let _ = state.members.eligibility(&key, m, now);
                                 let _ = state.members.setup_window(&key, m, now, None);
-                                state.members.start_recovery(&key, m, owner_id);
+                                state.members.start_recovery(&key, m, owner_id, now);
                                 let _ = state.members.setup_window(&key, m, now, Some(owner_id));
                                 let _ = state.members.setup_window(&key, m, now, Some(other_id));
                             }
