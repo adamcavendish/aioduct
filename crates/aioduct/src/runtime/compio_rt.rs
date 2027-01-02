@@ -2,6 +2,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
@@ -25,7 +26,7 @@ pub struct CompioRuntime;
 
 #[derive(Clone)]
 /// Thread-local runtime session used by the blocking compio client.
-pub struct CompioBlockingSession(std::rc::Rc<(compio_runtime::Runtime, std::cell::RefCell<()>)>);
+pub struct CompioBlockingSession(Rc<(compio_runtime::Runtime, std::cell::RefCell<()>)>);
 
 // ── New trait impls (v0.2) ──────────────────────────────────────────────────
 
@@ -68,7 +69,7 @@ impl BlockingRuntime for CompioRuntime {
 
     fn new_session() -> Result<Self::Session, crate::error::AioductError> {
         let runtime = compio_runtime::Runtime::new().map_err(crate::error::AioductError::from)?;
-        Ok(CompioBlockingSession(std::rc::Rc::new((
+        Ok(CompioBlockingSession(Rc::new((
             runtime,
             std::cell::RefCell::new(()),
         ))))
@@ -92,6 +93,72 @@ impl BlockingRuntime for CompioRuntime {
 impl RuntimeLocal for CompioRuntime {
     fn spawn_local<F: Future<Output = ()> + 'static>(future: F) {
         compio_runtime::spawn(future).detach();
+    }
+}
+
+/// Thread-local token identifying the currently executing Compio runtime,
+/// allowing crate-internal subsystems (such as the DNS connection pool) to
+/// isolate `!Send` per-runtime resources and spawn local tasks without
+/// importing `compio_runtime` directly.
+///
+/// Holds only the runtime's [`std::task::Waker`] (never a cloned
+/// `compio_runtime::Runtime`), so dropping the owning runtime synchronously
+/// drops its spawned tasks and sentinels on that thread. Marked `!Send + !Sync`
+/// so a runtime scope token cannot escape its owning thread.
+#[cfg(feature = "dns")]
+#[derive(Clone)]
+pub(crate) struct CompioRuntimeScope {
+    waker: std::task::Waker,
+    _not_send_sync: std::marker::PhantomData<Rc<()>>,
+}
+
+#[cfg(feature = "dns")]
+impl CompioRuntimeScope {
+    /// Capture a scope token for the active Compio runtime on the current
+    /// thread, or return `None` when called outside a Compio runtime context.
+    pub(crate) fn try_current() -> Option<Self> {
+        compio_runtime::Runtime::try_with_current(|rt| Self {
+            waker: rt.waker(),
+            _not_send_sync: std::marker::PhantomData,
+        })
+        .ok()
+    }
+
+    /// Return `true` when `self` and `other` belong to the same Compio runtime
+    /// instance.
+    pub(crate) fn is_same_runtime(&self, other: &Self) -> bool {
+        self.waker.will_wake(&other.waker)
+    }
+
+    /// Spawn a `!Send` background task onto this Compio runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Compio runtime or while a different Compio
+    /// runtime is active on the current thread. (`CompioRuntimeScope` holds
+    /// only the runtime's [`std::task::Waker`] rather than a strong `Runtime`
+    /// handle so dropping the owning runtime tears down its sentinels
+    /// synchronously.)
+    pub(crate) fn spawn_local<F: Future<Output = ()> + 'static>(&self, future: F) {
+        let mut future = Some(future);
+        let matched = matches!(
+            compio_runtime::Runtime::try_with_current(|rt| {
+                if self.waker.will_wake(&rt.waker()) {
+                    if let Some(future) = future.take() {
+                        rt.spawn(future).detach();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }),
+            Ok(true)
+        );
+        drop(future);
+        assert!(
+            matched,
+            "CompioRuntimeScope::spawn_local must be called on its owning Compio runtime"
+        );
     }
 }
 
@@ -1030,5 +1097,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "dns")]
+    #[test]
+    fn compio_runtime_scope_tracks_identity_and_spawns_local_tasks() {
+        struct DropFlag(Rc<std::cell::Cell<bool>>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        assert!(CompioRuntimeScope::try_current().is_none());
+
+        let rt1 = compio_runtime::Runtime::new().unwrap();
+        let sentinel_dropped = Rc::new(std::cell::Cell::new(false));
+        let s1 = rt1.block_on(async {
+            let a = CompioRuntimeScope::try_current().expect("inside rt1");
+            let b = CompioRuntimeScope::try_current().expect("inside rt1");
+            assert!(a.is_same_runtime(&b));
+
+            let ran = Rc::new(std::cell::Cell::new(false));
+            let ran_task = Rc::clone(&ran);
+            let (tx, rx) = futures_channel::oneshot::channel();
+            a.spawn_local(async move {
+                ran_task.set(true);
+                let _ = tx.send(());
+            });
+            rx.await.unwrap();
+            assert!(ran.get());
+
+            // Pin weak-ownership guarantee: holding `CompioRuntimeScope` must
+            // not prevent `drop(rt1)` from synchronously dropping pending tasks.
+            let flag = DropFlag(Rc::clone(&sentinel_dropped));
+            a.spawn_local(async move {
+                let _flag = flag;
+                std::future::pending::<()>().await;
+            });
+            a
+        });
+
+        let rt2 = compio_runtime::Runtime::new().unwrap();
+        let s2 = rt2.block_on(async { CompioRuntimeScope::try_current().expect("inside rt2") });
+        assert!(!s1.is_same_runtime(&s2));
+
+        // Dropping `rt1` while `s1` is still alive must synchronously drop
+        // pending local tasks and must not allow a fresh runtime to alias `s1`.
+        assert!(!sentinel_dropped.get());
+        drop(rt1);
+        assert!(sentinel_dropped.get());
+
+        let rt3 = compio_runtime::Runtime::new().unwrap();
+        let s3 = rt3.block_on(async { CompioRuntimeScope::try_current().expect("inside rt3") });
+        assert!(!s1.is_same_runtime(&s3));
+    }
+
+    #[cfg(feature = "dns")]
+    #[test]
+    #[should_panic(expected = "owning Compio runtime")]
+    fn compio_runtime_scope_spawn_local_panics_outside_runtime() {
+        let rt = compio_runtime::Runtime::new().unwrap();
+        let scope = rt.block_on(async { CompioRuntimeScope::try_current().expect("inside rt") });
+        scope.spawn_local(async {});
+    }
+
+    #[cfg(feature = "dns")]
+    #[test]
+    #[should_panic(expected = "owning Compio runtime")]
+    fn compio_runtime_scope_spawn_local_panics_on_foreign_runtime() {
+        let rt1 = compio_runtime::Runtime::new().unwrap();
+        let s1 = rt1.block_on(async { CompioRuntimeScope::try_current().expect("inside rt1") });
+        let rt2 = compio_runtime::Runtime::new().unwrap();
+        rt2.block_on(async {
+            s1.spawn_local(async {});
+        });
     }
 }

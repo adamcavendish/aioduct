@@ -3941,8 +3941,8 @@ mod doq_pool_tests {
     use super::super::doq::{DoqMuxHandle, DoqSendOutcome, connect_doq, new_doq_mux};
     use super::super::sync::ShutdownSignal;
     use super::super::{
-        ConnReuse, DnsPoolConfig, DoqPoolTarget, DoqServerKey, QuicMuxSpawner, RetryDisposition,
-        RuntimeBucket, create_and_install_doq_mux, execute_pooled_doq,
+        ConnReuse, DnsPoolConfig, DoqServerKey, QuicMuxSpawner, RetryDisposition, RuntimeBucket,
+        TlsPoolTarget, create_and_install_doq_mux, execute_pooled_doq,
     };
     use super::MemoryDuplex;
     use crate::core::time::Timeline;
@@ -4091,7 +4091,7 @@ mod doq_pool_tests {
                 FakeRuntime::spawn_send(async move {
                     let res = execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                         &bucket,
-                        DoqPoolTarget {
+                        TlsPoolTarget {
                             server: addr,
                             tls_server_name: &sni,
                             tls_config: &tls,
@@ -4128,7 +4128,7 @@ mod doq_pool_tests {
                 let mut held_fut =
                     std::pin::pin!(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                         &bucket,
-                        DoqPoolTarget {
+                        TlsPoolTarget {
                             server: addr,
                             tls_server_name: &sni,
                             tls_config: &client_tls,
@@ -4155,7 +4155,7 @@ mod doq_pool_tests {
             let follow_up = rt
                 .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                     &bucket,
-                    DoqPoolTarget {
+                    TlsPoolTarget {
                         server: addr,
                         tls_server_name: &sni,
                         tls_config: &client_tls,
@@ -4206,7 +4206,7 @@ mod doq_pool_tests {
                 let reply = rt
                     .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                         &bucket,
-                        DoqPoolTarget {
+                        TlsPoolTarget {
                             server: addr,
                             tls_server_name: &sni,
                             tls_config: &client_tls,
@@ -4256,7 +4256,7 @@ mod doq_pool_tests {
             let r1 = rt
                 .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                     &bucket,
-                    DoqPoolTarget {
+                    TlsPoolTarget {
                         server: addr1,
                         tls_server_name: &sni,
                         tls_config: &client_tls,
@@ -4277,7 +4277,7 @@ mod doq_pool_tests {
             let r2 = rt
                 .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                     &bucket,
-                    DoqPoolTarget {
+                    TlsPoolTarget {
                         server: addr1,
                         tls_server_name: &sni,
                         tls_config: &client_tls,
@@ -4312,7 +4312,7 @@ mod doq_pool_tests {
             let r3 = rt
                 .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                     &bucket,
-                    DoqPoolTarget {
+                    TlsPoolTarget {
                         server: addr2,
                         tls_server_name: &sni,
                         tls_config: &client_tls,
@@ -4407,7 +4407,7 @@ mod doq_pool_tests {
             let err0 = rt
                 .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                     &bucket,
-                    DoqPoolTarget {
+                    TlsPoolTarget {
                         server: addr,
                         tls_server_name: &sni,
                         tls_config: &client_tls,
@@ -4441,7 +4441,7 @@ mod doq_pool_tests {
                 let err = rt
                     .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                         &bucket,
-                        DoqPoolTarget {
+                        TlsPoolTarget {
                             server: addr,
                             tls_server_name: &sni,
                             tls_config: &client_tls,
@@ -4469,7 +4469,7 @@ mod doq_pool_tests {
             let ok = rt
                 .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                     &bucket,
-                    DoqPoolTarget {
+                    TlsPoolTarget {
                         server: addr,
                         tls_server_name: &sni,
                         tls_config: &client_tls,
@@ -4544,7 +4544,7 @@ mod doq_pool_tests {
                 FakeRuntime::spawn_send(async move {
                     let res = execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                         &bucket,
-                        DoqPoolTarget {
+                        TlsPoolTarget {
                             server: addr,
                             tls_server_name: &sni,
                             tls_config: &tls,
@@ -4652,7 +4652,7 @@ mod doq_pool_tests {
             let early_reply = rt
                 .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                     &bucket,
-                    DoqPoolTarget {
+                    TlsPoolTarget {
                         server: addr,
                         tls_server_name: &sni,
                         tls_config: &client_tls,
@@ -4674,7 +4674,7 @@ mod doq_pool_tests {
             let next_reply = rt
                 .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
                     &bucket,
-                    DoqPoolTarget {
+                    TlsPoolTarget {
                         server: addr,
                         tls_server_name: &sni,
                         tls_config: &client_tls,

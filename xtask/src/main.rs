@@ -99,7 +99,7 @@ Commands:
   check-test-matrix         Verify multi-runtime contract test symmetry and discovery invariants
   check-docs-links          Verify local Markdown links in user, contributor, and agent documentation
   check-feature-docs        Verify public Cargo features match docs/src/feature_flags.md
-  check-sans-io-boundaries  Verify pure Sans-IO module isolation and root `#![forbid(unsafe_code)]`
+  check-sans-io-boundaries  Verify pure Sans-IO and runtime-isolated driver boundaries plus root `#![forbid(unsafe_code)]`
   fuzz                      Build, replay seeds, or run bounded nightly cargo-fuzz exploration
 
 Run `cargo xtask <COMMAND> --help` for command-specific options."

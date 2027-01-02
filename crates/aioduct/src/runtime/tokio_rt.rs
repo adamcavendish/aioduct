@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
+use tokio::runtime::Handle;
 
 use super::executor::Session;
 use super::system_resolver::{discover, finalize_resolved_addrs};
@@ -86,7 +87,7 @@ impl RuntimeCompletion for TokioRuntime {
     }
 
     fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::AioductError> {
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if Handle::try_current().is_ok() {
             return Err(crate::error::AioductError::BlockingInAsyncRuntime);
         }
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -115,7 +116,7 @@ impl BlockingRuntime for TokioRuntime {
         session: &Self::Session,
         future: F,
     ) -> Result<F::Output, crate::error::AioductError> {
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if Handle::try_current().is_ok() {
             return Err(crate::error::AioductError::BlockingInAsyncRuntime);
         }
         let _guard = session
@@ -132,6 +133,38 @@ impl BlockingRuntime for TokioRuntime {
 impl RuntimePoll for TokioRuntime {
     fn spawn_send<F: Future<Output = ()> + Send + 'static>(future: F) {
         tokio::spawn(future);
+    }
+}
+
+/// Opaque identity of a live Tokio runtime instance.
+#[cfg(feature = "dns")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TokioRuntimeId(tokio::runtime::Id);
+
+/// Handle to the currently executing Tokio runtime, allowing crate-internal
+/// subsystems (such as the DNS connection pool) to scope per-runtime resources
+/// and spawn tasks onto that exact runtime without importing `tokio::runtime`
+/// directly.
+#[cfg(feature = "dns")]
+#[derive(Clone)]
+pub(crate) struct TokioRuntimeScope(Handle);
+
+#[cfg(feature = "dns")]
+impl TokioRuntimeScope {
+    /// Capture a handle to the active Tokio runtime on the current thread, or
+    /// return `None` when called outside a Tokio runtime context.
+    pub(crate) fn try_current() -> Option<Self> {
+        Handle::try_current().ok().map(Self)
+    }
+
+    /// Return the unique runtime identifier for this Tokio runtime.
+    pub(crate) fn id(&self) -> TokioRuntimeId {
+        TokioRuntimeId(self.0.id())
+    }
+
+    /// Spawn a `Send` background task onto this Tokio runtime.
+    pub(crate) fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F) {
+        drop(self.0.spawn(future));
     }
 }
 
@@ -581,18 +614,61 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn runtime_poll_spawn_send() {
-        use crate::runtime::RuntimePoll;
-        use std::sync::Arc;
+    #[test]
+    fn runtime_poll_spawn_send() {
         use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::runtime::RuntimePoll;
+
+        #[cfg(feature = "dns")]
+        assert!(TokioRuntimeScope::try_current().is_none());
+
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let flag = Arc::new(AtomicBool::new(false));
-        let flag2 = flag.clone();
-        TokioRuntime::spawn_send(async move {
-            flag2.store(true, Ordering::SeqCst);
+        let flag2 = Arc::clone(&flag);
+        rt1.block_on(async {
+            TokioRuntime::spawn_send(async move {
+                flag2.store(true, Ordering::SeqCst);
+            });
+            tokio::task::yield_now().await;
+            assert!(flag.load(Ordering::SeqCst));
         });
-        tokio::task::yield_now().await;
-        assert!(flag.load(Ordering::SeqCst));
+
+        #[cfg(feature = "dns")]
+        {
+            let rt2 = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let (s1, id1) = rt1.block_on(async {
+                let s1 = TokioRuntimeScope::try_current().expect("inside rt1");
+                let s2 = TokioRuntimeScope::try_current().expect("inside rt1");
+                assert_eq!(s1.id(), s2.id());
+                (s1.clone(), s1.id())
+            });
+
+            // Spawn via `s1` while entered on `rt2` to verify `s1.spawn` targets
+            // its captured runtime (`rt1`) rather than the ambient `rt2` runtime.
+            let (tx, rx) = futures_channel::oneshot::channel();
+            let id2 = rt2.block_on(async {
+                let s2 = TokioRuntimeScope::try_current().expect("inside rt2");
+                s1.spawn(async move {
+                    let running_id = TokioRuntimeScope::try_current()
+                        .expect("task runs inside owning Tokio runtime")
+                        .id();
+                    let _ = tx.send(running_id);
+                });
+                s2.id()
+            });
+
+            assert_ne!(id1, id2);
+            let spawned_id = rt1.block_on(async { rx.await.unwrap() });
+            assert_eq!(spawned_id, id1);
+        }
     }
 
     #[tokio::test]
