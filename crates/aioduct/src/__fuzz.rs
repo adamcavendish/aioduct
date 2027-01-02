@@ -44,12 +44,12 @@ pub mod chunk_download {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod client_connection_lifecycle {
-    pub use crate::client::connection_lifecycle_fuzz_harness::{
-        FuzzDeadlineOp, FuzzDurationSpec, FuzzH1ConnMode, FuzzH1Frame, FuzzH1PollOp,
-        FuzzLifecycleErrorKind, FuzzLifecycleOp, FuzzReplayReason,
-        run_connection_deadline_sequence, run_h1_body_lifecycle_sequence,
-        run_h1_wire_lifecycle_scenario, run_lifecycle_helpers_sequence,
-    };
+    pub use crate::client::conn_fuzz_shim::*;
+    pub use crate::client::deadline_fuzz_shim::*;
+    pub use crate::client::h1_fuzz_shim::*;
+    pub use crate::client::helpers_fuzz_shim::*;
+    pub use crate::client::mock_io_fuzz_shim::*;
+    pub use crate::client::observe_fuzz_shim::*;
 }
 
 #[cfg(not(target_arch = "wasm32"))]

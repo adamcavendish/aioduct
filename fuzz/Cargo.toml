@@ -435,7 +435,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_client_connection_lifecycle"
-path = "fuzz_targets/fuzz_client_connection_lifecycle.rs"
+path = "fuzz_targets/fuzz_client_connection_lifecycle/main.rs"
 test = false
 doc = false
 bench = false

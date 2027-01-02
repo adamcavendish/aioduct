@@ -1685,6 +1685,15 @@ mod tests;
 #[cfg(test)]
 mod recovery_tests;
 
-#[cfg(feature = "__fuzz")]
-#[doc(hidden)]
-pub(crate) mod fuzz_harness;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod conn_fuzz_shim;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod deadline_fuzz_shim;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod h1_fuzz_shim;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod helpers_fuzz_shim;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod mock_io_fuzz_shim;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod observe_fuzz_shim;
