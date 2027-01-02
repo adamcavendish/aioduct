@@ -49,6 +49,7 @@ mod h3_zero_rtt;
 mod observation;
 #[cfg(feature = "tokio")]
 mod recovery;
+mod rolling_concurrency;
 
 // Acknowledge the publication on the next poll of the answer stream. Tests can
 // change the view at a specific point without sleeping through a refresh period.
