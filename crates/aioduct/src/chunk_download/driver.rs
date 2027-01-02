@@ -524,7 +524,7 @@ where
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
 mod tests_send {
     use std::mem::size_of_val;
     use std::ops::Deref;
@@ -536,15 +536,14 @@ mod tests_send {
 
     use crate::client::HttpEngineSend;
     use crate::observer::NoopObserver;
-    use crate::runtime::TokioRuntime;
-    use crate::runtime::tokio_rt::TcpConnector;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
     use super::super::{PartSizing, Probe, Validator};
     use super::*;
 
     #[test]
     fn builder_setters_update_config() {
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new();
         let dl = client
             .chunk_download("http://example.com/file")
             .probe(Probe::Get)
@@ -569,7 +568,7 @@ mod tests_send {
 
     #[test]
     fn debug_format_includes_url_and_options() {
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new();
         let dl = client
             .chunk_download("http://example.com/large.bin")
             .probe(Probe::Get);
@@ -641,7 +640,7 @@ mod tests_send {
             assert_send(client.forward(fwd_req).send());
         }
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new();
         let mut buf = Vec::new();
         assert_generic_send(client, &mut buf);
     }
@@ -649,12 +648,12 @@ mod tests_send {
     #[test]
     fn custom_provider_download_futures_are_send_and_leased_body_releases_on_end_and_drop() {
         struct LeaseGuard {
-            engine: HttpEngineSend<TokioRuntime, TcpConnector>,
+            engine: HttpEngineSend<DevPollRuntime, DevTcpConnector>,
             active: Arc<AtomicUsize>,
         }
 
         impl Deref for LeaseGuard {
-            type Target = HttpEngineSend<TokioRuntime, TcpConnector>;
+            type Target = HttpEngineSend<DevPollRuntime, DevTcpConnector>;
 
             fn deref(&self) -> &Self::Target {
                 &self.engine
@@ -668,11 +667,13 @@ mod tests_send {
         }
 
         struct CountingProvider {
-            engine: HttpEngineSend<TokioRuntime, TcpConnector>,
+            engine: HttpEngineSend<DevPollRuntime, DevTcpConnector>,
             active: Arc<AtomicUsize>,
         }
 
-        impl ChunkEngineProvider<TokioRuntime, TcpConnector, NoopObserver, SendMode> for CountingProvider {
+        impl ChunkEngineProvider<DevPollRuntime, DevTcpConnector, NoopObserver, SendMode>
+            for CountingProvider
+        {
             type Lease = LeaseGuard;
 
             fn checkout(&self) -> Result<Self::Lease, AioductError> {
@@ -688,13 +689,13 @@ mod tests_send {
 
         let active = Arc::new(AtomicUsize::new(0));
         let provider = CountingProvider {
-            engine: HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+            engine: HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new(),
             active: Arc::clone(&active),
         };
         let mut buf = Vec::new();
         assert_send(ChunkDownload::from_provider(provider, "http://example.com/file").download());
         let provider2 = CountingProvider {
-            engine: HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+            engine: HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new(),
             active: Arc::clone(&active),
         };
         assert_send(
@@ -703,7 +704,7 @@ mod tests_send {
         );
 
         // Verify LeasedBody retains its lease until EOF and also releases on early drop.
-        let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let engine = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new();
         active.fetch_add(1, Ordering::Relaxed);
         let lease = LeaseGuard {
             engine: engine.clone(),

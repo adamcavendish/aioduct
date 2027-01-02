@@ -1491,7 +1491,6 @@ mod tests {
     use crate::upgrade::{RawUpgraded, Upgraded};
 
     fn assert_send<T: Send>() {}
-    #[cfg(any(feature = "tower", feature = "tokio"))]
     fn assert_sync<T: Sync>() {}
     fn assert_unpin<T: Unpin>() {}
     fn assert_debug<T: std::fmt::Debug>() {}
@@ -1570,108 +1569,68 @@ mod tests {
         assert_unpin::<RawUpgraded<LocalMode>>();
     }
 
-    #[cfg(feature = "tokio")]
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn send_mode_engine_and_request_builder_are_send_and_infer_mode() {
-        fn build_inferred() -> crate::TokioClient {
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+
+        type DevClient = crate::HttpEngine<DevPollRuntime, DevTcpConnector>;
+
+        fn build_inferred() -> DevClient {
             crate::HttpEngine::builder()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap()
         }
 
-        fn new_inferred() -> crate::TokioClient {
+        fn new_inferred() -> DevClient {
             crate::HttpEngine::new()
         }
 
-        assert_send::<crate::TokioClient>();
-        assert_sync::<crate::TokioClient>();
-        assert_debug::<crate::TokioClient>();
-        assert_debug::<
-            crate::RequestBuilder<
-                'static,
-                crate::runtime::tokio_rt::TokioRuntime,
-                crate::runtime::tokio_rt::TcpConnector,
-            >,
-        >();
-        assert_debug::<
-            crate::OwnedRequestBuilder<
-                crate::runtime::tokio_rt::TokioRuntime,
-                crate::runtime::tokio_rt::TcpConnector,
-            >,
-        >();
-        assert_debug::<
-            crate::ChunkDownload<
-                crate::runtime::tokio_rt::TokioRuntime,
-                crate::runtime::tokio_rt::TcpConnector,
-            >,
-        >();
+        assert_send::<DevClient>();
+        assert_sync::<DevClient>();
+        assert_debug::<DevClient>();
+        assert_debug::<crate::RequestBuilder<'static, DevPollRuntime, DevTcpConnector>>();
+        assert_debug::<crate::OwnedRequestBuilder<DevPollRuntime, DevTcpConnector>>();
+        assert_debug::<crate::ChunkDownload<DevPollRuntime, DevTcpConnector>>();
         assert_debug::<
             crate::ForwardBuilder<
                 'static,
-                crate::runtime::tokio_rt::TokioRuntime,
-                crate::runtime::tokio_rt::TcpConnector,
+                DevPollRuntime,
+                DevTcpConnector,
                 http_body_util::Empty<bytes::Bytes>,
             >,
         >();
         #[cfg(feature = "tower")]
-        assert_debug::<
-            crate::ConnectorService<
-                crate::runtime::tokio_rt::TokioRuntime,
-                crate::runtime::tokio_rt::TcpConnector,
-            >,
-        >();
+        assert_debug::<crate::ConnectorService<DevPollRuntime, DevTcpConnector>>();
         #[cfg(feature = "blocking")]
         {
-            assert_debug::<crate::BlockingTokioClient>();
-            assert_debug::<
-                crate::blocking::BlockingRequestBuilder<
-                    crate::TokioClient,
-                    crate::runtime::tokio_rt::TokioRuntime,
-                >,
-            >();
+            assert_debug::<crate::blocking::BlockingClient<DevClient, DevPollRuntime>>();
+            assert_debug::<crate::blocking::BlockingRequestBuilder<DevClient, DevPollRuntime>>();
         }
-        assert_send::<
-            crate::RequestBuilder<
-                'static,
-                crate::runtime::tokio_rt::TokioRuntime,
-                crate::runtime::tokio_rt::TcpConnector,
-            >,
-        >();
-        assert_send::<
-            crate::OwnedRequestBuilder<
-                crate::runtime::tokio_rt::TokioRuntime,
-                crate::runtime::tokio_rt::TcpConnector,
-            >,
-        >();
-        assert_send::<
-            crate::ChunkDownload<
-                crate::runtime::tokio_rt::TokioRuntime,
-                crate::runtime::tokio_rt::TcpConnector,
-            >,
-        >();
+        #[cfg(feature = "tokio")]
+        {
+            assert_send::<crate::TokioClient>();
+            assert_sync::<crate::TokioClient>();
+            assert_debug::<crate::TokioClient>();
+            #[cfg(feature = "blocking")]
+            assert_debug::<crate::BlockingTokioClient>();
+        }
+        assert_send::<crate::RequestBuilder<'static, DevPollRuntime, DevTcpConnector>>();
+        assert_send::<crate::OwnedRequestBuilder<DevPollRuntime, DevTcpConnector>>();
+        assert_send::<crate::ChunkDownload<DevPollRuntime, DevTcpConnector>>();
         assert_send::<
             crate::ForwardBuilder<
                 'static,
-                crate::runtime::tokio_rt::TokioRuntime,
-                crate::runtime::tokio_rt::TcpConnector,
+                DevPollRuntime,
+                DevTcpConnector,
                 http_body_util::Empty<bytes::Bytes>,
             >,
         >();
         #[cfg(feature = "tower")]
         {
-            assert_send::<
-                crate::connector::ConnectorService<
-                    crate::runtime::tokio_rt::TokioRuntime,
-                    crate::runtime::tokio_rt::TcpConnector,
-                >,
-            >();
-            assert_sync::<
-                crate::connector::ConnectorService<
-                    crate::runtime::tokio_rt::TokioRuntime,
-                    crate::runtime::tokio_rt::TcpConnector,
-                >,
-            >();
+            assert_send::<crate::connector::ConnectorService<DevPollRuntime, DevTcpConnector>>();
+            assert_sync::<crate::connector::ConnectorService<DevPollRuntime, DevTcpConnector>>();
         }
 
         let client = build_inferred();

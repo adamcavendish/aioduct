@@ -73,7 +73,7 @@ use crate::{AddressFamily, AioductError};
 ///         selection: EndpointSelection::Initial,
 ///         timeout: Some(Duration::from_secs(2)),
 ///     })
-///     .drive::<TokioRuntime>();
+///     .drive::<DevPollRuntime>();
 /// # Ok(())
 /// # }
 /// ```
@@ -763,7 +763,7 @@ where
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
 mod tests {
     use std::io;
     use std::net::SocketAddr;
@@ -772,7 +772,8 @@ mod tests {
     use std::time::Duration;
 
     use super::FallbackResolver;
-    use crate::runtime::{Resolve, ResolvePlan, ResolveRequest, TokioRuntime};
+    use crate::runtime::test_runtime::DevPollRuntime;
+    use crate::runtime::{Resolve, ResolvePlan, ResolveRequest};
     use crate::{AddressFamily, AioductError};
 
     fn mock_resolver(addrs: Vec<SocketAddr>, should_err: bool) -> impl Resolve {
@@ -797,7 +798,7 @@ mod tests {
         let resolver = FallbackResolver::new(primary, fallback);
         let result = resolver
             .resolve(ResolveRequest::new("example.com", 8080))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![addr]);
@@ -812,7 +813,7 @@ mod tests {
         let resolver = FallbackResolver::new(primary, fallback);
         let result = resolver
             .resolve(ResolveRequest::new("example.com", 9090))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![addr]);
@@ -827,7 +828,7 @@ mod tests {
         let resolver = FallbackResolver::new(primary, fallback);
         let result = resolver
             .resolve(ResolveRequest::new("empty.com", 9090))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![addr]);
@@ -846,7 +847,7 @@ mod tests {
                 ResolveRequest::new("family.example", 443)
                     .with_address_family(AddressFamily::Ipv4Only),
             )
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![v4]);
@@ -860,7 +861,7 @@ mod tests {
         let resolver = FallbackResolver::new(primary, fallback);
         let err = resolver
             .resolve(ResolveRequest::new("fail.com", 80))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap_err();
         assert!(
@@ -879,7 +880,7 @@ mod tests {
         let outer = FallbackResolver::new(mock_resolver(vec![], true), inner);
         let result = outer
             .resolve(ResolveRequest::new("chained.com", 7070))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![addr]);
@@ -903,7 +904,7 @@ mod tests {
         let resolver = FallbackResolver::new(primary, fallback);
         let result = resolver
             .resolve(ResolveRequest::new("multi.com", 80))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![addr1, addr2, addr3]);
@@ -961,7 +962,7 @@ mod tests {
                 ResolveRequest::new("fallback-family.example", 443)
                     .with_address_family(AddressFamily::Ipv4Only),
             )
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(addrs, vec![canonical_mapped]);
@@ -977,7 +978,7 @@ mod tests {
                 ResolveRequest::new("nested-family.example", 443)
                     .with_address_family(AddressFamily::Ipv6Only),
             )
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(addrs, vec![v6]);

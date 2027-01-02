@@ -549,12 +549,11 @@ mod tests {
         assert_eq!(config.keep_alive_while_idle, Some(true));
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_client_all_methods() {
-        use crate::runtime::tokio_rt::TcpConnector;
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         assert!(client.get("http://127.0.0.1:1/").is_ok());
         assert!(client.head("http://127.0.0.1:1/").is_ok());
         assert!(client.post("http://127.0.0.1:1/").is_ok());
@@ -568,21 +567,19 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_client_invalid_url() {
-        use crate::runtime::tokio_rt::TcpConnector;
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         assert!(client.get("not a valid url\n").is_err());
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_client_invalid_url_all_methods() {
-        use crate::runtime::tokio_rt::TcpConnector;
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let bad_url = "not a valid url\n";
         assert!(client.head(bad_url).is_err());
         assert!(client.post(bad_url).is_err());
@@ -592,14 +589,13 @@ mod tests {
         assert!(client.request(Method::OPTIONS, bad_url).is_err());
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_error_for_status_ok() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
             .unwrap()
@@ -608,14 +604,13 @@ mod tests {
         assert!(resp.error_for_status().is_ok());
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_error_for_status_ref_ok() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
             .unwrap()
@@ -624,14 +619,13 @@ mod tests {
         assert!(resp.error_for_status_ref().is_ok());
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_debug() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
             .unwrap()
@@ -641,14 +635,13 @@ mod tests {
         assert!(dbg.contains("BlockingResponse"));
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_bytes_and_text() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
             .unwrap()
@@ -666,14 +659,13 @@ mod tests {
         assert!(!text.is_empty());
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_url_and_version() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
             .unwrap()
@@ -685,17 +677,16 @@ mod tests {
         assert!(resp.tls_info().is_none());
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_native_metadata_mutators() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         #[derive(Clone, Debug, PartialEq)]
         struct Marker(&'static str);
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let mut resp = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -714,14 +705,13 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_head_sends_and_returns_status() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .head(&format!("http://{}/test", addr))
             .unwrap()
@@ -730,14 +720,13 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_post_sends_body_and_returns_echo() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .post(&format!("http://{}/submit", addr))
             .unwrap()
@@ -756,14 +745,13 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_put_sends_and_echoes_method() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .put(&format!("http://{}/resource", addr))
             .unwrap()
@@ -782,14 +770,13 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_patch_sends_and_echoes_method() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .patch(&format!("http://{}/resource", addr))
             .unwrap()
@@ -808,14 +795,13 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_delete_sends_and_echoes_method() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .delete(&format!("http://{}/resource/42", addr))
             .unwrap()
@@ -833,14 +819,13 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_custom_method_sends_and_echoes() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .request(Method::OPTIONS, &format!("http://{}/options", addr))
             .unwrap()
@@ -854,10 +839,9 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_error_for_status_4xx() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(|_req| async {
             Ok(hyper::Response::builder()
@@ -865,8 +849,8 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::from("not found")))
                 .unwrap())
         });
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/missing", addr))
             .unwrap()
@@ -880,10 +864,9 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_error_for_status_5xx() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(|_req| async {
             Ok(hyper::Response::builder()
@@ -893,8 +876,8 @@ mod tests {
                 )))
                 .unwrap())
         });
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/fail", addr))
             .unwrap()
@@ -910,10 +893,9 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_error_for_status_ref_4xx() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(|_req| async {
             Ok(hyper::Response::builder()
@@ -921,8 +903,8 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::from("forbidden")))
                 .unwrap())
         });
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/secret", addr))
             .unwrap()
@@ -936,10 +918,9 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_content_length_present() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(|_req| async {
             Ok(hyper::Response::builder()
@@ -947,8 +928,8 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::from("1234567")))
                 .unwrap())
         });
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
             .unwrap()
@@ -957,10 +938,9 @@ mod tests {
         assert_eq!(resp.content_length(), Some(7));
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_content_length_enforces_rfc_framing_rules() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
         use http::header::{CONTENT_LENGTH, HeaderValue, TRANSFER_ENCODING};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(|_req| async {
@@ -968,8 +948,8 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::new()))
                 .unwrap())
         });
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let mut resp = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -997,9 +977,10 @@ mod tests {
         assert_eq!(resp.content_length(), None);
     }
 
-    #[cfg(feature = "tokio")]
     #[test]
     fn blocking_response_content_range_present() {
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+
         let addr = aioduct_test_server::h1::spawn_h1_server_with(|_req| async {
             Ok(hyper::Response::builder()
                 .status(206)
@@ -1008,11 +989,8 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::from("AAAA")))
                 .unwrap())
         });
-        let engine = crate::HttpEngine::<
-            crate::runtime::TokioRuntime,
-            crate::runtime::tokio_rt::TcpConnector,
-        >::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -1025,10 +1003,10 @@ mod tests {
         assert!(!range.is_unsatisfied());
     }
 
-    #[cfg(all(feature = "tokio", feature = "json"))]
+    #[cfg(feature = "json")]
     #[test]
     fn blocking_json_deserialization() {
-        use crate::runtime::tokio_rt::TcpConnector;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(|_req| async {
             let body = r#"{"name":"aioduct","version":1}"#;
@@ -1037,8 +1015,8 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::from(body)))
                 .unwrap())
         });
-        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
-        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let engine = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
+        let client = BlockingClient::<_, DevPollRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
             .unwrap()
@@ -1060,9 +1038,11 @@ mod tests {
         assert!(format!("{req:?}").contains("BlockingRequestBuilder"));
     }
 
-    #[cfg(all(feature = "tokio", feature = "json"))]
+    #[cfg(feature = "json")]
     #[test]
     fn blocking_response_json_works_for_generic_response_ext() {
+        use crate::runtime::test_runtime::DevPollRuntime;
+
         struct CustomResponse {
             status: StatusCode,
             headers: HeaderMap,
@@ -1107,29 +1087,27 @@ mod tests {
             ok: bool,
         }
 
-        let session = <crate::runtime::TokioRuntime as BlockingRuntime>::new_session().unwrap();
-        let ok_resp: BlockingResponse<CustomResponse, crate::runtime::TokioRuntime> =
-            BlockingResponse {
-                inner: CustomResponse {
-                    status: StatusCode::OK,
-                    headers: HeaderMap::new(),
-                    payload: Bytes::from_static(br#"{"ok":true}"#),
-                },
-                session: session.clone(),
-                _runtime: PhantomData,
-            };
+        let session = <DevPollRuntime as BlockingRuntime>::new_session().unwrap();
+        let ok_resp: BlockingResponse<CustomResponse, DevPollRuntime> = BlockingResponse {
+            inner: CustomResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                payload: Bytes::from_static(br#"{"ok":true}"#),
+            },
+            session: session.clone(),
+            _runtime: PhantomData,
+        };
         assert_eq!(ok_resp.json::<Payload>().unwrap(), Payload { ok: true });
 
-        let bad_resp: BlockingResponse<CustomResponse, crate::runtime::TokioRuntime> =
-            BlockingResponse {
-                inner: CustomResponse {
-                    status: StatusCode::OK,
-                    headers: HeaderMap::new(),
-                    payload: Bytes::from_static(b"not-json"),
-                },
-                session,
-                _runtime: PhantomData,
-            };
+        let bad_resp: BlockingResponse<CustomResponse, DevPollRuntime> = BlockingResponse {
+            inner: CustomResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                payload: Bytes::from_static(b"not-json"),
+            },
+            session,
+            _runtime: PhantomData,
+        };
         assert!(bad_resp.json::<Payload>().is_err());
     }
 

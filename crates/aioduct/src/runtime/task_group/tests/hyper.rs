@@ -1,10 +1,12 @@
 use super::*;
 #[cfg(feature = "compio")]
 use crate::client::HttpEngineLocal;
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::client::HttpEngineSend;
 use crate::pool::HttpConnection;
-use crate::runtime::tokio_rt::TokioIo;
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::runtime::{ConnectorSend, RuntimePoll};
+use aioduct_test_server::TokioIo;
 use std::io;
 
 struct DropIo {
@@ -93,6 +95,7 @@ async fn peer_with_no_stream_credit(io: tokio::io::DuplexStream, done: oneshot::
     let _ = done.send(());
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn explicit_h2_close<R, C>()
 where
     R: RuntimePoll,
@@ -146,6 +149,7 @@ where
     );
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn explicit_h1_close<R, C>()
 where
     R: RuntimePoll,
@@ -165,6 +169,7 @@ where
     assert!(!pooled.is_ready());
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_h1_close_disposes_io_with_a_retained_sender() {
     explicit_h1_close::<crate::runtime::TokioRuntime, crate::runtime::tokio_rt::TcpConnector>()
@@ -208,6 +213,7 @@ fn compio_h1_close_disposes_io_with_a_retained_sender() {
     });
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_h2_close_disposes_queued_bodies_and_io_with_live_sender_clones() {
     explicit_h2_close::<crate::runtime::TokioRuntime, crate::runtime::tokio_rt::TcpConnector>()
@@ -223,6 +229,7 @@ fn smol_h2_close_disposes_queued_bodies_and_io_with_live_sender_clones() {
     >());
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn cancelled_handshake<R, C>()
 where
     R: RuntimePoll,
@@ -252,6 +259,7 @@ where
     assert_eq!(io_disposed.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_cancelled_handshake_disposes_hypers_background_io() {
     cancelled_handshake::<crate::runtime::TokioRuntime, crate::runtime::tokio_rt::TcpConnector>()

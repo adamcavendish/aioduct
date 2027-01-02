@@ -240,9 +240,10 @@ async fn lifetime_zero_unset_and_duration_max_host_lifetime_semantics() {
     }
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn pre_request_guest_time_expires_host_lifetime_before_transport() {
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+
     // Host-wide lifetime starts at `build()`, so guest CPU time elapsed
     // before the first request consumes the budget and rejects before
     // reaching the transport.
@@ -252,7 +253,11 @@ async fn pre_request_guest_time_expires_host_lifetime_before_transport() {
             .lifetime(Duration::from_secs(5)),
     );
     let host = WasiHttpHost::builder()
-        .transport(crate::TokioClient::builder().build().expect("tokio client"))
+        .transport(
+            crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
+                .build()
+                .expect("client"),
+        )
         .policy(policy)
         .build()
         .expect("host should build");
@@ -405,12 +410,14 @@ async fn compio_transport_services_wasi_http_request() {
     );
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 #[tokio::test]
 async fn custom_ca_allows_self_signed_tls() {
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+
     let (addr, cert_der, _counter) = aioduct_test_server::tls::tls_h1_server(&[b"http/1.1"]).await;
     let cert = crate::Certificate::from_der(cert_der.to_vec());
-    let transport = crate::TokioClient::builder()
+    let transport = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .add_root_certificates(&[cert])
         .build()
         .expect("transport should build");
@@ -681,12 +688,12 @@ async fn post_receipt_deadline_expiry_rejects_empty_response_and_drops_worker() 
         .expect("drop signal should fire");
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn deferred_forward_enforces_absolute_deadline() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::runtime::{RuntimeCompletion, TokioRuntime};
+    use crate::runtime::RuntimeCompletion;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -722,8 +729,10 @@ async fn deferred_forward_enforces_absolute_deadline() {
     // 1. Pre-computed options (`timeout = 5s`, `deadline = t0 + 5s`) passed to
     //    `forward_wasi_http`, then deferred 4s before first poll: `cap_options_for_deadline`
     //    + `RaceDeadline` must expire at `t0 + 5s` (1s remaining), NOT `t0 + 9s`!
-    let client = crate::TokioClient::builder().build().expect("tokio client");
-    let t0 = TokioRuntime::now();
+    let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
+        .build()
+        .expect("client");
+    let t0 = DevPollRuntime::now();
     let deadline = client.clock().now().plus(Duration::from_secs(5));
     let options = HostForwardOptions {
         upstream,
@@ -742,7 +751,7 @@ async fn deferred_forward_enforces_absolute_deadline() {
         .expect("deferred forward_wasi_http should expire at absolute deadline");
     assert!(err.is_timeout(), "expected timeout error, got {err:?}");
     assert_eq!(
-        TokioRuntime::now(),
+        DevPollRuntime::now(),
         t0 + Duration::from_secs(5),
         "forward_wasi_http must expire at exact absolute deadline, not deadline + deferral"
     );
@@ -763,7 +772,7 @@ async fn deferred_forward_enforces_absolute_deadline() {
             expired_accepts_server.fetch_add(1, Ordering::SeqCst);
         }
     });
-    let t1 = TokioRuntime::now();
+    let t1 = DevPollRuntime::now();
     let deadline_expired = client.clock().now().plus(Duration::from_secs(5));
     let expired_options = HostForwardOptions {
         upstream: format!("http://{expired_addr}")
@@ -786,7 +795,7 @@ async fn deferred_forward_enforces_absolute_deadline() {
         .err()
         .expect("already-expired deferred forward_wasi_http must fail immediately");
     assert!(matches!(err, crate::AioductError::Timeout), "got {err:?}");
-    assert_eq!(TokioRuntime::now(), t1 + Duration::from_secs(5));
+    assert_eq!(DevPollRuntime::now(), t1 + Duration::from_secs(5));
     tokio::task::yield_now().await;
     assert_eq!(
         expired_accepts.load(Ordering::SeqCst),
@@ -795,9 +804,10 @@ async fn deferred_forward_enforces_absolute_deadline() {
     );
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn shorter_guest_first_byte_timeout_before_host_deadline_omits_deadline_rejection() {
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+
     // Real wall-clock test: loopback TCP connect completes in sub-millisecond
     // time, well before `connect_timeout` (5s) and host `deadline` (5s), so
     // the shorter guest `first_byte_timeout` (30 ms) deterministically fires
@@ -821,7 +831,11 @@ async fn shorter_guest_first_byte_timeout_before_host_deadline_omits_deadline_re
             .lifetime(Duration::from_secs(5)),
     );
     let host = WasiHttpHost::builder()
-        .transport(crate::TokioClient::builder().build().expect("tokio client"))
+        .transport(
+            crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
+                .build()
+                .expect("client"),
+        )
         .policy(policy)
         .build()
         .expect("host should build");
@@ -841,15 +855,18 @@ async fn shorter_guest_first_byte_timeout_before_host_deadline_omits_deadline_re
     );
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_full_duplex_upload_aborts_at_absolute_deadline_without_clean_eof() {
-    // Full-duplex trickling POST on Tokio hitting `options.deadline` after
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+
+    // Full-duplex trickling POST hitting `options.deadline` after
     // `200 OK` headers arrive aborts the upload via `RequestDeadlineBody`
     // even though chunks trickle faster than `write_timeout` (no `0\r\n\r\n`
     // truncation). Runs with real wall-clock timers because loopback TCP I/O
     // must deliver the 200 headers before the deadline expires.
-    let client = crate::TokioClient::builder().build().expect("tokio client");
+    let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
+        .build()
+        .expect("client");
     let duplex_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("duplex listener should bind");

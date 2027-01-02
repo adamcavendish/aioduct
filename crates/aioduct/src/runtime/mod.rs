@@ -2089,13 +2089,14 @@ mod plan_tests {
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
+    use super::test_runtime::DevPollRuntime;
     use super::*;
 
     #[tokio::test]
@@ -2110,7 +2111,7 @@ mod tests {
         let resolver = SingleResolver(addr);
         let result = resolver
             .resolve(ResolveRequest::new("example.com", 80))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![addr]);
@@ -2123,7 +2124,7 @@ mod tests {
         };
         let result = resolver
             .resolve(ResolveRequest::new("example.com", 443))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec!["127.0.0.1:443".parse::<SocketAddr>().unwrap()]);
@@ -2139,7 +2140,7 @@ mod tests {
                 ResolveRequest::new("slow.example", 443)
                     .with_timeout(Some(Duration::from_millis(15))),
             )
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap_err();
         assert!(matches!(err, AioductError::Timeout));
@@ -2150,12 +2151,13 @@ mod tests {
         let addr: SocketAddr = "10.0.0.1:80".parse().unwrap();
         let err = ResolvePlan::ready(Ok(vec![addr]))
             .with_timeout(Some(Duration::ZERO))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap_err();
         assert!(matches!(err, AioductError::Timeout));
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn resolve_plan_drive_works_on_tokio() {
         let addr: SocketAddr = "10.0.0.5:8080".parse().unwrap();
@@ -2177,7 +2179,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let flag = Arc::new(AtomicBool::new(false));
         let flag2 = flag.clone();
-        let exec = executor::poll_executor::<tokio_rt::TokioRuntime>();
+        let exec = executor::poll_executor::<DevPollRuntime>();
         hyper::rt::Executor::execute(&exec, async move {
             flag2.store(true, Ordering::SeqCst);
         });
@@ -2325,7 +2327,7 @@ mod tests {
         sr.add("example.com".into(), vec![addr]);
         let result = sr
             .resolve(ResolveRequest::new("example.com", 443))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![addr]);
@@ -2336,7 +2338,7 @@ mod tests {
         let sr = StaticResolver::new(None);
         let err = sr
             .resolve(ResolveRequest::new("unknown.com", 80))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap_err();
         assert!(
@@ -2352,7 +2354,7 @@ mod tests {
         let sr = StaticResolver::new(Some(fallback));
         let result = sr
             .resolve(ResolveRequest::new("fallback.com", 80))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![addr]);
@@ -2366,7 +2368,7 @@ mod tests {
         sr.add("example.com".into(), vec![addr1, addr2]);
         let result = sr
             .resolve(ResolveRequest::new("example.com", 443))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![addr1, addr2]);
@@ -2408,7 +2410,7 @@ mod tests {
         // No overrides, no fallback — everything should error
         let err = sr
             .resolve(ResolveRequest::new("any.host", 1))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap_err();
         assert!(
@@ -2433,7 +2435,7 @@ mod tests {
         let resolver = FailingResolver;
         let err = resolver
             .resolve(ResolveRequest::new("fail.host", 80))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap_err();
         assert!(
@@ -2451,7 +2453,7 @@ mod tests {
         };
         let err = resolver
             .resolve(ResolveRequest::new("timeout.host", 80))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap_err();
         assert!(matches!(err, AioductError::Io(ref io) if io.kind() == io::ErrorKind::TimedOut));
@@ -2469,7 +2471,7 @@ mod tests {
         // Should return the second value
         let result = sr
             .resolve(ResolveRequest::new("example.com", 80))
-            .drive::<TokioRuntime>()
+            .drive::<DevPollRuntime>()
             .await
             .unwrap();
         assert_eq!(result, vec![addr2]);

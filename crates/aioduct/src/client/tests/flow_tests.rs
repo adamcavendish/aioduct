@@ -1588,16 +1588,23 @@ fn apply_default_headers_with_preserves_multi_value_headers_when_non_empty() {
     assert_eq!(tags, vec!["custom"]);
 }
 
-#[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
+#[cfg(all(
+    feature = "http3",
+    feature = "rustls",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
 #[tokio::test]
 async fn http3_convenience_constructors_configure_endpoint() {
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+
     crate::tls::install_default_crypto_provider();
 
-    let h3_client = crate::TokioClient::with_http3().unwrap();
+    let h3_client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::with_http3().unwrap();
     assert_eq!(h3_client.inner.core.h3_mode, crate::Http3Mode::Strict);
     assert!(h3_client.inner.h3_endpoint.is_some());
 
-    let alt_svc_client = crate::TokioClient::with_alt_svc_h3().unwrap();
+    let alt_svc_client =
+        crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::with_alt_svc_h3().unwrap();
     assert_eq!(alt_svc_client.inner.core.h3_mode, crate::Http3Mode::AltSvc);
     assert!(alt_svc_client.inner.h3_endpoint.is_some());
 }
