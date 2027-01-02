@@ -3,9 +3,11 @@
 
 mod balance;
 mod isolation;
+mod machine;
 mod observation;
 
 use std::collections::HashMap;
+use std::mem;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
@@ -14,121 +16,62 @@ use http::Version;
 use http::uri::Scheme;
 
 use super::{
-    Acquire, AcquireRejection, CapacityKey, Effects, HttpUse, Phase, Scheduler, State, WaiterId,
+    Acquire, AcquireRejection, CapacityKey, Effects, HttpUse, MemberLoad, Phase, Scheduler, State,
+    WaiterId,
 };
 use crate::core::time::MonoTime;
-use crate::endpoint_discovery::membership::{Member, Membership};
-use crate::observer::{
-    EndpointEventKind, EndpointEvents, EndpointIdentity, EndpointSubscription, TransportKind,
-};
+#[cfg(any(test, feature = "__fuzz"))]
+use crate::endpoint_discovery::membership::Member;
+use crate::endpoint_discovery::membership::Membership;
+use crate::observer::{EndpointEventKind, EndpointEvents, EndpointSubscription, TransportKind};
 use crate::pool::{
-    ConnectionPool, PoolKey, PoolOrigin, PoolShared, PooledConnection, ProtocolHint, ProxyRoute,
-    RetiredIdle,
+    ConnectionPool, PoolKey, PoolOrigin, PoolShared, PooledConnection, ProxyRoute, RetiredIdle,
 };
 use crate::{AddressFamily, ClientSideLoadBalancingConfig};
 pub(super) use balance::Candidates;
-use balance::Slot;
-use isolation::IsolationMachine;
 pub(in crate::pool) use isolation::Recovery;
 pub(super) use isolation::{Eligibility, Failure, FailureSource};
-use observation::ObservedMember;
-
-/// DNS source families can change while the same transport stays eligible.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::pool) struct PoolMember {
-    pub(super) address: SocketAddr,
-    pub(super) generation: u64,
-}
-
-#[cfg(test)]
-impl PoolMember {
-    pub(in crate::pool) fn for_test(address: SocketAddr, generation: u64) -> Self {
-        Self {
-            address,
-            generation,
-        }
-    }
-}
-
-impl From<PoolMember> for EndpointIdentity {
-    fn from(member: PoolMember) -> Self {
-        Self {
-            address: member.address,
-            generation: member.generation,
-        }
-    }
-}
-
-impl From<PoolMember> for SocketAddr {
-    fn from(member: PoolMember) -> Self {
-        member.address
-    }
-}
-
-impl From<&Member> for PoolMember {
-    fn from(member: &Member) -> Self {
-        Self {
-            address: member.address,
-            generation: member.generation,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DialOutcome {
-    Cancelled,
-    Failed,
-}
+pub(super) use machine::DialOutcome;
+pub(in crate::pool) use machine::PoolMember;
+use machine::{
+    DialHistory, MembershipMachine, PublishOutcome, PublishedMember, SelectionFilter, WaiterRecheck,
+};
 
 /// One direct acquisition, including any FIFO tickets it needs after a
 /// handshake failure. The first failure or cancelled dial allocates the history.
 #[derive(Clone, Default)]
 pub(crate) struct TriedMembers(Option<Arc<DialHistory>>);
 
-#[derive(Clone, Default)]
-struct DialHistory {
-    outcomes: HashMap<PoolMember, DialOutcome>,
-    last_handoff: Option<MonoTime>,
-}
-
 impl TriedMembers {
+    fn as_history(&self) -> Option<&DialHistory> {
+        self.0.as_deref()
+    }
+
+    #[cfg(test)]
     pub(super) fn allows(&self, member: PoolMember) -> bool {
-        self.0
-            .as_ref()
-            .and_then(|history| history.outcomes.get(&member))
-            != Some(&DialOutcome::Failed)
+        self.0.as_ref().is_none_or(|history| history.allows(member))
     }
 
     pub(super) fn last_handoff(&self) -> Option<MonoTime> {
-        self.0.as_ref()?.last_handoff
+        self.0.as_ref()?.last_handoff()
     }
 
     pub(super) fn setup_failed(&mut self, member: PoolMember, handoff: MonoTime) {
-        let history = Arc::make_mut(self.0.get_or_insert_default());
-        history.outcomes.insert(member, DialOutcome::Failed);
-        history.last_handoff = Some(handoff);
+        Arc::make_mut(self.0.get_or_insert_default()).setup_failed(member, handoff);
     }
 
     // If the second dial is interrupted by a stale cutoff, renewing the
     // same generation must not grant a third invocation.
     pub(super) fn consume_redial(&mut self, member: PoolMember) {
-        if self
-            .0
-            .as_ref()
-            .is_some_and(|history| history.outcomes.get(&member) == Some(&DialOutcome::Cancelled))
-        {
-            self.record(member, DialOutcome::Failed);
+        if let Some(history) = &mut self.0 {
+            Arc::make_mut(history).consume_redial(member);
         }
     }
 
     // Only a cancelled loser gets a second dial. Any second outcome
     // exhausts that generation for this acquisition.
     pub(super) fn record(&mut self, member: PoolMember, outcome: DialOutcome) {
-        Arc::make_mut(self.0.get_or_insert_default())
-            .outcomes
-            .entry(member)
-            .and_modify(|attempt| *attempt = DialOutcome::Failed)
-            .or_insert(outcome);
+        Arc::make_mut(self.0.get_or_insert_default()).record(member, outcome);
     }
 }
 
@@ -197,6 +140,10 @@ impl RecoveryPeers {
         }
     }
 
+    fn as_slice(&self) -> &[(PoolMember, TransportKind)] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) fn recovering_quic(&self) -> bool {
         self.0.as_ref().is_some_and(|peers| {
@@ -207,9 +154,7 @@ impl RecoveryPeers {
     }
 
     pub(super) fn contains(&self, key: &PoolKey, member: PoolMember) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|peers| peers.contains(&(member, key.transport())))
+        self.as_slice().contains(&(member, key.transport()))
     }
 }
 
@@ -221,8 +166,12 @@ pub(in crate::pool) struct Balance {
 }
 
 impl Balance {
-    pub(super) fn allows(&self, member: PoolMember) -> bool {
-        member.compatible(self.family) && self.tried.allows(member)
+    fn as_filter(&self) -> SelectionFilter<'_> {
+        SelectionFilter {
+            family: self.family,
+            tried: self.tried.as_history(),
+            recovery_peers: self.recovery_peers.as_slice(),
+        }
     }
 }
 
@@ -236,117 +185,26 @@ impl PoolKey {
     }
 }
 
-struct Permit {
-    position: usize,
-    until: Option<MonoTime>,
-    // Only tickets already waiting when this generation negotiated H1
-    // can follow that result, even if they were targeting another member.
-    h1_followers: Option<(ProtocolHint, WaiterId)>,
-    slot: Slot,
-    health: IsolationMachine,
-}
-
-impl Permit {
-    fn valid(&self, now: MonoTime) -> bool {
-        self.until.is_none_or(|end| now < end)
-    }
-
-    fn shortens(&self, previous: &Self) -> bool {
-        self.until
-            .is_some_and(|end| previous.until.is_none_or(|old| end < old))
-    }
-}
-
 #[derive(Default)]
 pub(super) struct PoolMembership {
-    by_origin: HashMap<PoolOrigin, View>,
+    by_origin: HashMap<PoolOrigin, OriginView>,
+    // Lazily sampled on the first non-empty managed origin publication so
+    // building a client never eagerly consumes entropy.
+    rank_seed: Option<u64>,
     // Subscription is fixed at build time. Skip the extra origin lookup
     // entirely on the unobserved claim path.
     pub(super) observing: bool,
 }
 
-struct View {
-    observation: Option<Observation>,
-    permits: HashMap<PoolMember, Permit>,
-    after: Option<u64>,
-}
-
-// Only subscribed views retain the publication order and the event sink.
-struct Observation {
-    events: Arc<EndpointEvents>,
-    members: Vec<ObservedMember>,
-}
-
-impl Observation {
-    fn renew<T>(
-        &mut self,
-        previous: Option<&View>,
-        current: &HashMap<PoolMember, Permit>,
-        now: MonoTime,
-        effects: &mut Effects<T>,
-    ) {
-        // The maps are lookup indexes only. Number removals in the previous
-        // publication order, then additions and recoveries in the new order.
-        let prior =
-            previous.and_then(|view| Some((&view.permits, &view.observation.as_ref()?.members)));
-        if let Some((_, members)) = prior {
-            for old in members {
-                if !current.contains_key(&old.member) {
-                    effects.push_endpoint(
-                        self.events
-                            .record(EndpointEventKind::MemberRemoved(old.member.into())),
-                    );
-                }
-            }
-        }
-        for next in &mut self.members {
-            let old = prior.and_then(|(permits, members)| {
-                let position = permits.get(&next.member)?.position;
-                Some(&members[position])
-            });
-            if let Some(change) = next.renew(old, now) {
-                effects.push_endpoint(self.events.record(change));
-            }
-        }
-    }
+struct OriginView {
+    machine: MembershipMachine<MemberLoad>,
+    events: Option<Arc<EndpointEvents>>,
 }
 
 impl PoolMembership {
-    // An assignment, a dial reservation and an eligibility check can all be
-    // revoked. Only a claimed sender or the winner of setup reaches here.
-    pub(in crate::pool::scheduler) fn claimed<T>(
-        &mut self,
-        key: &PoolKey,
-        member: PoolMember,
-        claimed_at: MonoTime,
-        effects: &mut Effects<T>,
-    ) {
-        if self.observing
-            && let Some(view) = self.by_origin.get_mut(&key.origin)
-            && let Some(observation) = &mut view.observation
-            && let Some(permit) = view.permits.get(&member)
-            && let Some(change) = observation.members[permit.position].claim(claimed_at)
-        {
-            effects.push_endpoint(observation.events.record(change));
-        }
-    }
-
-    pub(super) fn observe_health<T>(
-        &self,
-        key: &PoolKey,
-        effects: &mut Effects<T>,
-        change: impl FnOnce(TransportKind) -> EndpointEventKind,
-    ) {
-        if self.observing
-            && let Some(observation) = self.view(key).and_then(|view| view.observation.as_ref())
-        {
-            effects.push_endpoint(observation.events.record(change(key.transport())));
-        }
-    }
-
-    fn view(&self, key: &PoolKey) -> Option<&View> {
+    fn is_managed(key: &PoolKey) -> bool {
         if key.proxy_route != ProxyRoute::DIRECT || key.forced_addr.is_some() {
-            return None;
+            return false;
         }
         // Only an HTTPS service on the original host and port can use this
         // view. An alternate service needs its own discovery authority.
@@ -358,19 +216,60 @@ impl PoolMembership {
                     .port
                     .is_some_and(|port| key.matches_h3_service(None, port))
             {
-                return None;
+                return false;
             }
             #[cfg(not(all(feature = "http3", feature = "rustls")))]
-            return None;
+            return false;
         }
-        self.by_origin.get(&key.origin)
+        true
+    }
+
+    fn view(&self, key: &PoolKey) -> Option<&OriginView> {
+        Self::is_managed(key)
+            .then(|| self.by_origin.get(&key.origin))
+            .flatten()
+    }
+
+    fn view_mut(&mut self, key: &PoolKey) -> Option<&mut OriginView> {
+        Self::is_managed(key)
+            .then(|| self.by_origin.get_mut(&key.origin))
+            .flatten()
+    }
+
+    // An assignment, a dial reservation and an eligibility check can all be
+    // revoked. Only a claimed sender or the winner of setup reaches here.
+    pub(in crate::pool::scheduler) fn claimed<T>(
+        &mut self,
+        key: &PoolKey,
+        member: PoolMember,
+        claimed_at: MonoTime,
+        effects: &mut Effects<T>,
+    ) {
+        if self.observing
+            && let Some(view) = self.by_origin.get_mut(&key.origin)
+            && let Some(change) = view.machine.claimed(member, claimed_at)
+            && let Some(events) = &view.events
+        {
+            effects.push_endpoint(events.record(change));
+        }
+    }
+
+    pub(super) fn observe_health<T>(
+        &self,
+        key: &PoolKey,
+        effects: &mut Effects<T>,
+        change: impl FnOnce(TransportKind) -> EndpointEventKind,
+    ) {
+        if self.observing
+            && let Some(events) = self.view(key).and_then(|view| view.events.as_ref())
+        {
+            effects.push_endpoint(events.record(change(key.transport())));
+        }
     }
 
     pub(super) fn record_h1(&mut self, key: &PoolKey, member: PoolMember, next_id: WaiterId) {
-        if let Some(view) = self.by_origin.get_mut(&key.origin)
-            && let Some(permit) = view.permits.get_mut(&member)
-        {
-            permit.h1_followers = Some((key.protocol, next_id));
+        if let Some(view) = self.by_origin.get_mut(&key.origin) {
+            view.machine.record_h1(member, key.protocol, next_id);
         }
     }
 
@@ -380,11 +279,9 @@ impl PoolMembership {
         member: PoolMember,
         ticket: WaiterId,
     ) -> Option<SocketAddr> {
-        if key.h3_endpoint.is_some() {
-            return None;
-        }
-        let (protocol, end) = self.view(key)?.permits.get(&member)?.h1_followers?;
-        (protocol == key.protocol && ticket < end).then_some(member.address)
+        self.view(key)?
+            .machine
+            .h1_peer(key.transport(), member, key.protocol, ticket)
     }
 
     // Membership controls retention. Staleness only suspends new claims:
@@ -392,7 +289,7 @@ impl PoolMembership {
     pub(super) fn current_member(&self, key: &PoolKey, member: Option<PoolMember>) -> bool {
         member.is_none_or(|member| {
             self.view(key)
-                .is_some_and(|view| view.permits.contains_key(&member))
+                .is_some_and(|view| view.machine.contains(member))
         })
     }
 
@@ -402,23 +299,10 @@ impl PoolMembership {
         member: PoolMember,
         now: MonoTime,
     ) -> Result<Option<MonoTime>, AcquireRejection> {
-        self.setup_window(key, member, now, None)
-    }
-
-    fn permit(
-        &self,
-        key: &PoolKey,
-        member: PoolMember,
-        now: MonoTime,
-    ) -> Result<&Permit, AcquireRejection> {
-        let permit = self
-            .view(key)
-            .and_then(|view| view.permits.get(&member))
-            .ok_or(AcquireRejection::Withdrawn)?;
-        if !permit.valid(now) {
-            return Err(AcquireRejection::Stale);
-        }
-        Ok(permit)
+        self.view(key)
+            .ok_or(AcquireRejection::Withdrawn)?
+            .machine
+            .claim_window(key.transport(), member, now)
     }
 
     // Recovering members admit a waiting ticket but no competing setup or
@@ -429,36 +313,21 @@ impl PoolMembership {
         member: PoolMember,
         now: MonoTime,
     ) -> Result<Option<MonoTime>, AcquireRejection> {
-        let permit = self.permit(key, member, now)?;
-        if permit.eligibility(key, now) == Eligibility::Cooling {
-            return Err(AcquireRejection::Isolated);
-        }
-        Ok(permit.until)
+        self.view(key)
+            .ok_or(AcquireRejection::Withdrawn)?
+            .machine
+            .admission_window(key.transport(), member, now)
     }
 
     // A withdrawn QUIC dial must free its own slot for a due recovery,
     // even though a due member cannot join a race as a backup.
     pub(in crate::pool::scheduler) fn can_redial(&self, key: &PoolKey, now: MonoTime) -> bool {
-        self.view(key).is_some_and(|view| {
-            view.permits.values().any(|permit| {
-                permit.valid(now)
-                    && matches!(
-                        permit.eligibility(key, now),
-                        Eligibility::Ready | Eligibility::Due(_)
-                    )
-            })
-        })
+        self.view(key)
+            .is_some_and(|view| view.machine.can_redial(key.transport(), now))
     }
 
     pub(super) fn first_eligible(&self, key: &PoolKey, now: MonoTime) -> Option<PoolMember> {
-        self.view(key)?
-            .permits
-            .iter()
-            .filter(|(_, permit)| {
-                permit.valid(now) && permit.eligibility(key, now) == Eligibility::Ready
-            })
-            .min_by_key(|(_, permit)| permit.position)
-            .map(|(member, _)| *member)
+        self.view(key)?.machine.first_eligible(key.transport(), now)
     }
 }
 
@@ -505,7 +374,12 @@ impl<T> Acquire<T> {
             && window.is_err()
             && let Some(view) = state.members.view(&self.key)
         {
-            return Err(view.unavailable(&self.key, balance, now));
+            return Err(view.machine.unavailable(
+                self.key.transport(),
+                balance.family,
+                balance.tried.as_history(),
+                now,
+            ));
         }
         window
     }
@@ -524,30 +398,23 @@ impl<T> State<T> {
         let Some(member) = waiter.member else {
             return true;
         };
-        let valid = match &waiter.assignment {
-            Some(assignment) => {
-                self.members
-                    .setup_window(&waiter.key, member, now, Some(assignment.id()))
-            }
-            None => self.members.admission_window(&waiter.key, member, now),
+        let outcome = self
+            .members
+            .view(&waiter.key)
+            .map_or(WaiterRecheck::Drop, |view| {
+                view.machine.recheck_waiter(
+                    waiter.key.transport(),
+                    member,
+                    waiter.assignment.as_ref().map(super::Assignment::id),
+                    waiter.balance.as_ref().map(Balance::as_filter),
+                    now,
+                )
+            });
+        let replacement = match outcome {
+            WaiterRecheck::Keep => return true,
+            WaiterRecheck::Retarget(next) => Some(next),
+            WaiterRecheck::Drop => None,
         };
-        if valid.is_ok() {
-            return true;
-        }
-        let replacement = self.members.view(&waiter.key).and_then(|view| {
-            view.permits
-                .iter()
-                .filter(|(member, permit)| {
-                    waiter
-                        .balance
-                        .as_ref()
-                        .is_none_or(|balance| balance.allows(**member))
-                        && permit.valid(now)
-                        && permit.eligibility(&waiter.key, now) != Eligibility::Cooling
-                })
-                .min_by_key(|(_, permit)| permit.position)
-                .map(|(member, _)| *member)
-        });
         let waiter = self
             .waiters
             .get_mut(&id)
@@ -613,14 +480,31 @@ impl<B> MemberPublisher<B> {
         table: &Membership,
         config: &ClientSideLoadBalancingConfig,
     ) -> Publication<B> {
-        let observation = self.events().map(|events| Observation {
-            events: events.clone(),
-            members: table
-                .freshness(config)
-                .map(|(member, due)| ObservedMember::new(member.into(), due))
-                .collect(),
-        });
-        self.publish_inner(table.admissions(config), observation)
+        if self.pool.strong_count() == 0 {
+            return Publication::empty();
+        }
+        if let Some(events) = self.events() {
+            let members = table.admissions(config).zip(table.freshness(config)).map(
+                |((member, until), (fresh_member, due))| {
+                    debug_assert_eq!(PoolMember::from(member), PoolMember::from(fresh_member));
+                    PublishedMember {
+                        member: PoolMember::from(member),
+                        until,
+                        fresh_until: Some(due),
+                    }
+                },
+            );
+            self.publish_inner(members, Some(events))
+        } else {
+            let members = table
+                .admissions(config)
+                .map(|(member, until)| PublishedMember {
+                    member: PoolMember::from(member),
+                    until,
+                    fresh_until: None,
+                });
+            self.publish_inner(members, None)
+        }
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
@@ -628,33 +512,28 @@ impl<B> MemberPublisher<B> {
         &self,
         members: impl Iterator<Item = (&'a Member, Option<MonoTime>)>,
     ) -> Publication<B> {
-        self.publish_inner(members, None)
+        if self.pool.strong_count() == 0 {
+            return Publication::empty();
+        }
+        let published = members.map(|(member, until)| PublishedMember {
+            member: PoolMember::from(member),
+            until,
+            fresh_until: None,
+        });
+        self.publish_inner(published, None)
     }
 
     /// Serialize publication with checkout and claim. Run the returned effects
     /// after releasing the discovery lock, including any final pool drop.
-    fn publish_inner<'a>(
+    fn publish_inner(
         &self,
-        members: impl Iterator<Item = (&'a Member, Option<MonoTime>)>,
-        mut observation: Option<Observation>,
+        members: impl IntoIterator<Item = PublishedMember>,
+        events: Option<&Arc<EndpointEvents>>,
     ) -> Publication<B> {
         if self.pool.strong_count() == 0 {
             return Publication::empty();
         }
-        let mut current = HashMap::with_capacity(members.size_hint().0);
-        for (member, until) in members {
-            let position = current.len();
-            current.insert(
-                PoolMember::from(member),
-                Permit {
-                    position,
-                    until,
-                    h1_followers: None,
-                    slot: Slot::default(),
-                    health: IsolationMachine::default(),
-                },
-            );
-        }
+        let published: Vec<PublishedMember> = members.into_iter().collect();
         let origin = &self.origin;
         let pool = self.pool.upgrade();
         let mut effects = Effects::default();
@@ -664,78 +543,79 @@ impl<B> MemberPublisher<B> {
             let inner = &mut *inner;
             let scheduler = &inner.physical;
             let mut state = scheduler.lock_state();
-            let previous = state.members.by_origin.get(origin);
-            if let Some(observation) = &mut observation {
-                observation.renew(previous, &current, state.now(), &mut effects);
-            }
-            let unchanged = previous.is_some_and(|view| {
-                view.permits.len() == current.len()
-                    && current.iter().all(|(id, new)| {
-                        view.permits.get(id).is_some_and(|old| {
-                            old.until == new.until && old.position == new.position
-                        })
-                    })
-            });
-            if unchanged {
-                // A renewal can restore freshness even when max_stale is
-                // unlimited and no admission window changes.
-                if let Some(observation) = observation
-                    && let Some(view) = state.members.by_origin.get_mut(origin)
-                {
-                    view.observation = Some(observation);
+            let now = state.now();
+            let observed = events.is_some();
+            let outcome = if let Some(view) = state.members.by_origin.get_mut(origin) {
+                let mut outcome = view.machine.publish(published, observed, now);
+                if let Some(events) = events {
+                    for change in mem::take(&mut outcome.events) {
+                        effects.push_endpoint(events.record(change));
+                    }
+                    view.events = Some(events.clone());
                 }
-            } else if previous.is_some() || !current.is_empty() {
-                // Renewing an unchanged set must not scan the transport
-                // registry, touch active streams or disturb idle ordering.
-                let mut withdrawn = false;
-                let mut shortened = false;
-                for (id, old) in previous.into_iter().flat_map(|view| &view.permits) {
-                    let Some(new) = current.get(id) else {
-                        withdrawn = true;
-                        break;
-                    };
-                    shortened |= new.shortens(old);
+                if outcome.empty {
+                    state.members.by_origin.remove(origin);
                 }
-                let previous = if current.is_empty() {
-                    state.members.by_origin.remove(origin)
-                } else {
-                    let mut view = View::renew(current, previous, state.members.by_origin.hasher());
-                    state.members.observing |= observation.is_some();
-                    view.observation = observation;
-                    state.members.by_origin.insert(origin.clone(), view)
-                };
-                // Later candidates wait outside the FIFO. Re-arm their
-                // timers on shorter cutoffs even if capacity did not change.
-                if (withdrawn || shortened) && !state.dial_capacity.is_empty() {
-                    let capacity = CapacityKey {
-                        origin: origin.clone(),
-                        route: ProxyRoute::DIRECT,
-                        forced_addr: None,
-                        endpoint: None,
-                        tcp_target: None,
-                    };
-                    effects.extend_notify(state.dial_capacity.remove(&capacity));
-                    #[cfg(all(feature = "http3", feature = "rustls"))]
-                    if !state.dial_capacity.is_empty()
-                        && origin.scheme == Scheme::HTTPS
-                        && let Some(port) = origin.port
-                    {
-                        let capacity = CapacityKey {
-                            endpoint: Some((origin.host.as_cow().into_owned(), port)),
-                            ..capacity
-                        };
-                        effects.extend_notify(state.dial_capacity.remove(&capacity));
+                Some(outcome)
+            } else if published.is_empty() {
+                None
+            } else {
+                let rank_seed = *state
+                    .members
+                    .rank_seed
+                    .get_or_insert_with(crate::entropy::non_crypto_jitter_u64);
+                let mut machine = MembershipMachine::new(rank_seed);
+                let mut outcome = machine.publish(published, observed, now);
+                if let Some(events) = events {
+                    for change in mem::take(&mut outcome.events) {
+                        effects.push_endpoint(events.record(change));
                     }
                 }
-                if withdrawn {
-                    state.drain_members(origin, None, scheduler, &mut retired, &mut effects);
+                if !outcome.empty {
+                    state.members.by_origin.insert(
+                        origin.clone(),
+                        OriginView {
+                            machine,
+                            events: events.cloned(),
+                        },
+                    );
                 }
-                // A ticket may still be parked across an empty view.
-                state.refresh_tickets(
-                    origin,
-                    previous.as_ref().map(|view| &view.permits),
-                    &mut effects,
-                );
+                Some(outcome)
+            };
+            if let Some(outcome) = outcome {
+                if observed && !outcome.empty {
+                    state.members.observing = true;
+                }
+                if outcome.changed {
+                    // Later candidates wait outside the FIFO. Re-arm their
+                    // timers on shorter cutoffs even if capacity did not change.
+                    if (outcome.withdrawn || outcome.shortened) && !state.dial_capacity.is_empty() {
+                        let capacity = CapacityKey {
+                            origin: origin.clone(),
+                            route: ProxyRoute::DIRECT,
+                            forced_addr: None,
+                            endpoint: None,
+                            tcp_target: None,
+                        };
+                        effects.extend_notify(state.dial_capacity.remove(&capacity));
+                        #[cfg(all(feature = "http3", feature = "rustls"))]
+                        if !state.dial_capacity.is_empty()
+                            && origin.scheme == Scheme::HTTPS
+                            && let Some(port) = origin.port
+                        {
+                            let capacity = CapacityKey {
+                                endpoint: Some((origin.host.as_cow().into_owned(), port)),
+                                ..capacity
+                            };
+                            effects.extend_notify(state.dial_capacity.remove(&capacity));
+                        }
+                    }
+                    if outcome.withdrawn {
+                        state.drain_members(origin, None, scheduler, &mut retired, &mut effects);
+                    }
+                    // A ticket may still be parked across an empty view.
+                    state.refresh_tickets(origin, &outcome, now, &mut effects);
+                }
             }
         }
         Publication {
@@ -783,11 +663,11 @@ impl<B> State<PooledConnection<B>> {
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
-        let current = self.members.by_origin.get(origin).map(|view| &view.permits);
+        let current = self.members.by_origin.get(origin);
         let removed = |member: Option<PoolMember>, endpoint: Option<&(String, u16)>| {
             member.is_some_and(|id| match isolated {
                 Some((target, key)) => id == target && endpoint == key.h3_endpoint.as_ref(),
-                None => !current.is_some_and(|set| set.contains_key(&id)),
+                None => !current.is_some_and(|view| view.machine.contains(id)),
             })
         };
         self.negotiating.retain(|(key, member), _| {
@@ -841,21 +721,10 @@ impl<B> State<PooledConnection<B>> {
     fn refresh_tickets(
         &mut self,
         origin: &PoolOrigin,
-        previous: Option<&HashMap<PoolMember, Permit>>,
+        outcome: &PublishOutcome,
+        now: MonoTime,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
-        let now = self.now();
-        let view = self.members.by_origin.get(origin).map(|view| &view.permits);
-        // A newly usable member can serve a balanced ticket even if its
-        // previous destination is still eligible and busy.
-        let added = view.is_some_and(|set| {
-            set.iter().any(|(id, permit)| {
-                permit.valid(now)
-                    && !previous
-                        .and_then(|old| old.get(id))
-                        .is_some_and(|old| old.valid(now))
-            })
-        });
         for waiter in self.waiters.values_mut() {
             let Some(member) = waiter.member else {
                 continue;
@@ -866,12 +735,11 @@ impl<B> State<PooledConnection<B>> {
             // A live extension leaves the earlier timer armed. It will
             // recheck the renewed permission without waking the whole FIFO.
             // A stale destination may now have an eligible replacement.
-            if !(added && waiter.balance.is_some() && waiter.assignment.is_none())
-                && let Some(current) = view.and_then(|set| set.get(&member))
-                && let Some(old) = previous.and_then(|set| set.get(&member))
-                && old.valid(now)
-                && !current.shortens(old)
-            {
+            if !outcome.should_wake_waiter(
+                member,
+                waiter.balance.is_some(),
+                waiter.assignment.is_some(),
+            ) {
                 continue;
             }
             if let Some(waker) = waiter.waker.take() {

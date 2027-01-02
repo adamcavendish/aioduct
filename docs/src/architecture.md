@@ -121,13 +121,19 @@ delivering observer events or waking callers.
 
 ### Connection Pool
 
-Each managed endpoint generation has an `IsolationMachine` that tracks
+Each managed origin has a synchronous `MembershipMachine` that reconciles
+published endpoint views, preserves surviving generation state across renewals,
+tracks `ObservedMember` transitions and `IsolationMachine` health for TCP and
+QUIC, and ranks candidates for least-outstanding-request selection, backup
+dial ordering, and waiter rechecks from explicit `MonoTime` samples and a
+per-pool rank seed. Within each generation, `IsolationMachine` tracks
 [passive isolation](connection_pool.md#passive-endpoint-isolation) separately
-for TCP and QUIC. It uses explicit `MonoTime` samples and a reservation ID
-to decide when one recovery dial may start and whether its result still
-belongs to the current owner. The scheduler applies these decisions under
-the admission lock, then wakes callers, delivers observer events and disposes
-of retired connections after releasing the lock.
+for TCP and QUIC using explicit `MonoTime` samples and a reservation ID to
+decide when one recovery dial may start and whether its result still belongs
+to the current owner. The scheduler supplies transport availability snapshots
+and atomic request load readings under the admission lock, applies the returned
+decisions, then wakes callers, delivers observer events, and disposes of
+retired connections after releasing the lock.
 
 The pool key contains `(scheme, authority, protocol hint, proxy route, forced
 transport endpoint, effective HTTP/3 endpoint, effective TCP service-binding

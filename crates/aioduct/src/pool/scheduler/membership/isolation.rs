@@ -4,16 +4,16 @@
 
 mod machine;
 
-use super::{Permit, PoolMember, PoolMembership};
+use super::PoolMembership;
+use super::machine::PoolMember;
 use crate::core::time::MonoTime;
 use crate::observer::{EndpointEventKind, EndpointIsolationReason};
 use crate::pool::scheduler::{
     AcquireRejection, CapacityKey, Effects, PhysicalId, Scheduler, State,
 };
 use crate::pool::{PoolKey, PooledConnection};
-pub(super) use machine::IsolationMachine;
 pub(in crate::pool::scheduler) use machine::{Eligibility, Failure};
-use machine::{FailureOutcome, RecoveryOutcome};
+pub(super) use machine::{FailureOutcome, IsolationMachine, RecoveryOutcome};
 
 impl From<Failure> for EndpointIsolationReason {
     fn from(cause: Failure) -> Self {
@@ -25,30 +25,16 @@ impl From<Failure> for EndpointIsolationReason {
     }
 }
 
-impl Permit {
-    pub(super) fn eligibility(&self, key: &PoolKey, now: MonoTime) -> Eligibility {
-        self.health.eligibility(key.transport(), now)
-    }
-}
-
 impl PoolMembership {
-    fn health_mut(&mut self, key: &PoolKey, member: PoolMember) -> Option<&mut IsolationMachine> {
-        self.by_origin
-            .get_mut(&key.origin)?
-            .permits
-            .get_mut(&member)
-            .map(|permit| &mut permit.health)
-    }
-
     pub(in crate::pool::scheduler) fn eligibility(
         &self,
         key: &PoolKey,
         member: PoolMember,
         now: MonoTime,
     ) -> Eligibility {
-        self.view(key)
-            .and_then(|view| view.permits.get(&member))
-            .map_or(Eligibility::Cooling, |permit| permit.eligibility(key, now))
+        self.view(key).map_or(Eligibility::Cooling, |view| {
+            view.machine.eligibility(key.transport(), member, now)
+        })
     }
 
     pub(in crate::pool::scheduler) fn setup_window(
@@ -58,12 +44,10 @@ impl PoolMembership {
         now: MonoTime,
         owner: Option<PhysicalId>,
     ) -> Result<Option<MonoTime>, AcquireRejection> {
-        let permit = self.permit(key, member, now)?;
-        if permit.eligibility(key, now).allows_setup(owner) {
-            Ok(permit.until)
-        } else {
-            Err(AcquireRejection::Isolated)
-        }
+        self.view(key)
+            .ok_or(AcquireRejection::Withdrawn)?
+            .machine
+            .setup_window(key.transport(), member, now, owner)
     }
 
     pub(in crate::pool::scheduler) fn start_recovery(
@@ -73,8 +57,10 @@ impl PoolMembership {
         id: PhysicalId,
         now: MonoTime,
     ) -> bool {
-        self.health_mut(key, member)
-            .is_some_and(|health| health.start_recovery(key.transport(), id, now))
+        self.by_origin.get_mut(&key.origin).is_some_and(|view| {
+            view.machine
+                .start_recovery(key.transport(), member, id, now)
+        })
     }
 
     pub(in crate::pool::scheduler) fn finish_recovery(
@@ -84,16 +70,32 @@ impl PoolMembership {
         id: PhysicalId,
         winner: Option<PoolMember>,
     ) -> RecoveryOutcome {
-        let Some(health) = self.health_mut(key, member) else {
-            return RecoveryOutcome::Ignored;
-        };
-        health.finish_recovery(key.transport(), id, winner == Some(member))
+        self.by_origin
+            .get_mut(&key.origin)
+            .map_or(RecoveryOutcome::Ignored, |view| {
+                view.machine
+                    .finish_recovery(key.transport(), member, id, winner)
+            })
     }
 
     pub(in crate::pool::scheduler) fn connected(&mut self, key: &PoolKey, member: PoolMember) {
-        if let Some(health) = self.health_mut(key, member) {
-            health.connected(key.transport());
+        if let Some(view) = self.by_origin.get_mut(&key.origin) {
+            view.machine.connected(key.transport(), member);
         }
+    }
+
+    fn failed(
+        &mut self,
+        key: &PoolKey,
+        member: PoolMember,
+        cause: Failure,
+        owner: Option<PhysicalId>,
+        now: MonoTime,
+    ) -> FailureOutcome {
+        self.view_mut(key).map_or(FailureOutcome::NoAction, |view| {
+            view.machine
+                .failed(key.transport(), member, cause, owner, now)
+        })
     }
 }
 
@@ -169,11 +171,8 @@ impl<B> Scheduler<PooledConnection<B>> {
                 ))]
                 FailureSource::Member(member) => Some(member),
             };
-            if let Some(member) = member
-                && state.members.permit(key, member, now).is_ok()
-                && let Some(health) = state.members.health_mut(key, member)
-            {
-                match health.failed(key.transport(), cause, owner, now) {
+            if let Some(member) = member {
+                match state.members.failed(key, member, cause, owner, now) {
                     FailureOutcome::NoAction => return,
                     FailureOutcome::Extended => {}
                     FailureOutcome::Isolated(reason) => {
