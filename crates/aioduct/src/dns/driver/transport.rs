@@ -952,6 +952,16 @@ impl DnsTransport for SmolTransport {
 pub(super) struct CompioTransport;
 
 #[cfg(feature = "compio")]
+fn ensure_compio_runtime_active(op: &'static str) -> io::Result<()> {
+    compio_runtime::Runtime::try_with_current(|_| ()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("CompioTransport::{op} requires an active Compio runtime"),
+        )
+    })
+}
+
+#[cfg(feature = "compio")]
 impl DnsTransport for CompioTransport {
     type UdpSocket = compio_net::UdpSocket;
     type Sleep = crate::runtime::compio_rt::CompioSleep;
@@ -972,6 +982,7 @@ impl DnsTransport for CompioTransport {
     }
 
     async fn udp_connect(server: SocketAddr) -> io::Result<Self::UdpSocket> {
+        ensure_compio_runtime_active("udp_connect")?;
         let sock = compio_net::UdpSocket::bind(udp_ephemeral_bind_addr(server)).await?;
         sock.connect(server).await?;
         Ok(sock)
@@ -1018,6 +1029,7 @@ impl DnsTransport for CompioTransport {
     }
 
     async fn mdns_bind(family: IpFamily) -> io::Result<Self::UdpSocket> {
+        ensure_compio_runtime_active("mdns_bind")?;
         let std_sock = bind_mdns_std_socket(family, SocketBlockingMode::Blocking)?;
         compio_net::UdpSocket::from_std(std_sock)
     }
@@ -1056,6 +1068,7 @@ impl DnsTransport for CompioTransport {
     }
 
     async fn tcp_exchange(server: SocketAddr, query: FramedDnsQuery) -> Result<Vec<u8>, DnsError> {
+        ensure_compio_runtime_active("tcp_exchange").map_err(map_connect_error)?;
         let mut stream = compio_net::TcpStream::connect(server)
             .await
             .map_err(map_connect_error)?;
@@ -1084,6 +1097,7 @@ impl DnsTransport for CompioTransport {
     }
 
     async fn tcp_connect(server: SocketAddr) -> io::Result<Self::TcpStream> {
+        ensure_compio_runtime_active("tcp_connect")?;
         let stream = compio_net::TcpStream::connect(server).await?;
         let _ = stream.set_nodelay(true);
         let poll_fd = stream.into_poll_fd()?;
@@ -3147,5 +3161,51 @@ mod tests {
         compio_runtime::Runtime::new()
             .unwrap()
             .block_on(verify_mdns::<CompioTransport>());
+    }
+
+    #[cfg(feature = "compio")]
+    #[test]
+    fn compio_transport_entry_points_return_unsupported_outside_compio_runtime() {
+        FakeRuntime::enter(|rt| {
+            rt.block_on(async {
+                let target: SocketAddr = "127.0.0.1:53".parse().unwrap();
+                assert_eq!(
+                    CompioTransport::mdns_bind(IpFamily::V4)
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert_eq!(
+                    CompioTransport::udp_connect(target)
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert_eq!(
+                    CompioTransport::tcp_connect(target)
+                        .await
+                        .err()
+                        .expect("tcp_connect outside Compio runtime must fail")
+                        .kind(),
+                    io::ErrorKind::Unsupported
+                );
+                let query = FramedDnsQuery::encode(&[0u8; 12]).unwrap();
+                let err = CompioTransport::tcp_exchange(target, query)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        DnsError::Connect {
+                            kind: io::ErrorKind::Unsupported,
+                            ..
+                        }
+                    ),
+                    "expected Connect(Unsupported) outside Compio runtime, got {err:?}"
+                );
+            });
+        });
     }
 }

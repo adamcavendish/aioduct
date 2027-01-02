@@ -633,13 +633,6 @@ impl FamilyTask {
                 ))
             }
             Rcode::NxDomain => {
-                // RFC 2308 §2.1 + RFC 2181 §5.4.1: an authoritative trusted
-                // NXDOMAIN proves `current_owner` does not exist; evict any
-                // lower-rank Additional entries for `(current_owner, scope)`.
-                if meta.trust_negative_responses {
-                    ctx.cache
-                        .invalidate_additional_for_owner(&self.current_owner, &response_scope);
-                }
                 //= references/rfc/rfc2308.txt#section-2.1
                 //# Where no CNAME records appear, the NXDOMAIN response refers to the
                 //# name in the label of the RR in the question section.
@@ -739,6 +732,14 @@ impl FamilyTask {
                 RecordType::Cname,
                 commit.scope.clone(),
             ));
+            match kind {
+                NegativeKind::NxDomain => {
+                    cache.invalidate_for_nxdomain(&self.current_owner, commit.scope);
+                }
+                NegativeKind::NoData => {
+                    cache.invalidate_nxdomain_for_owner(&self.current_owner, commit.scope);
+                }
+            }
             // RFC 4035 §5.4 / RFC 2308 §3: a locally `Secure` terminal
             // NSEC/NSEC3 denial cryptographically proves non-existence even
             // without an SOA, though it must remain uncached (`valid_until: None`).

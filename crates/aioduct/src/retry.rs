@@ -718,6 +718,10 @@ mod tests {
                     kind: DnsHttpKind::GoAway { reason: Some(0) },
                     message: "goaway".to_owned(),
                 },
+                DnsError::Http {
+                    kind: DnsHttpKind::TimedOut,
+                    message: "HTTP/2 keep-alive ping timed out".to_owned(),
+                },
                 DnsError::Quic {
                     kind: DnsQuicKind::TimedOut,
                     message: "quic idle timeout".to_owned(),

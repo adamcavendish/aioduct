@@ -748,6 +748,13 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
         ErrorCode::DnsTimeout
     ));
     assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(crate::dns::DnsError::Http {
+            kind: crate::dns::DnsHttpKind::TimedOut,
+            message: "http/2 keep-alive ping timed out".into(),
+        })),
+        ErrorCode::DnsTimeout
+    ));
+    assert!(matches!(
         map_aioduct_error(crate::AioductError::Dns(
             crate::dns::DnsError::InvalidServerTarget {
                 server: "0.0.0.0:53".parse().expect("addr should parse"),

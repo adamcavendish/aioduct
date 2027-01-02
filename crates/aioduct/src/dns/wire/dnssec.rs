@@ -1037,11 +1037,23 @@ pub fn encode_canonical_rdata(
             // RFC 3597 §7 & RFC 9460 §2.2: TargetName preserves case.
             encode_svcb_rdata(svcb, out)
         }
-        Rdata::MalformedSvcb { rtype } => Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
-            rtype: rtype.to_u16(),
-            expected: DnsRdataLengthExpectation::SvcbHeader,
-            actual: 0,
-        })),
+        Rdata::MalformedSvcb { rtype, data } => {
+            if !matches!(rtype, RecordType::Svcb | RecordType::Https) {
+                return Err(DnsError::Wire(DnsWireKind::UnsupportedCanonicalRdata {
+                    rtype: rtype.to_u16(),
+                }));
+            }
+            // RFC 3597 §7 & RFC 9460 §2.2: SVCB (64) and HTTPS (65) are
+            // post-RFC 3597 RR types with uncompressed, case-preserved RDATA,
+            // so their DNSSEC canonical form is their exact wire RDATA bytes
+            // even when semantic SVCB validation failed under resilient
+            // decoding. Preserving raw wire bytes lets validly signed malformed
+            // SVCB/HTTPS RRsets authenticate as `Secure` and fall back to
+            // `A`/`AAAA` per RFC 9460 §2.2 instead of failing closed as `Bogus`.
+            ensure_rdata_len(data.len())?;
+            out.extend_from_slice(data);
+            Ok(())
+        }
         Rdata::Unknown { rtype, data } => {
             if is_known_typed_rtype(class, *rtype) {
                 return Err(DnsError::Wire(DnsWireKind::OpaqueKnownRdata {

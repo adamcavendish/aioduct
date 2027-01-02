@@ -3146,9 +3146,44 @@ fn svcb_https_compression_class_alias_compatibility_and_encode_validation() {
         let wire = encode_message(&raw_msg, WireMode::Unicast).unwrap();
         assert!(decode_message(&wire, WireMode::Unicast).is_err());
         let resilient = decode_message_resilient(&wire, WireMode::Unicast).unwrap();
-        assert_eq!(resilient.answers[0].rdata, Rdata::MalformedSvcb { rtype });
+        assert_eq!(
+            resilient.answers[0].rdata,
+            Rdata::MalformedSvcb {
+                rtype,
+                data: vec![0x00, 0x01],
+            }
+        );
         assert_eq!(resilient.answers[0].rtype(), rtype);
-        raw_msg.answers[0].rdata = Rdata::MalformedSvcb { rtype };
+        assert!(resilient.answers[0].rdata.requires_in_class());
+        let mut canon = Vec::new();
+        encode_canonical_rdata(DnsClass::In, &resilient.answers[0].rdata, &mut canon).unwrap();
+        assert_eq!(canon, [0x00, 0x01]);
+        // RFC 9460 §2.1 / RFC 3597 §7: MalformedSvcb is IN-class only and must
+        // reject non-IN class or non-SVCB/HTTPS rtype during canonicalization.
+        assert_eq!(
+            encode_canonical_rdata(DnsClass::Ch, &resilient.answers[0].rdata, &mut Vec::new()),
+            Err(DnsError::Wire(DnsWireKind::InvalidClassForRdata {
+                class: DnsClass::Ch.to_u16(),
+                rtype: rtype.to_u16(),
+            }))
+        );
+        assert_eq!(
+            encode_canonical_rdata(
+                DnsClass::In,
+                &Rdata::MalformedSvcb {
+                    rtype: RecordType::Cname,
+                    data: vec![0x00, 0x01],
+                },
+                &mut Vec::new(),
+            ),
+            Err(DnsError::Wire(DnsWireKind::UnsupportedCanonicalRdata {
+                rtype: RecordType::Cname.to_u16(),
+            }))
+        );
+        raw_msg.answers[0].rdata = Rdata::MalformedSvcb {
+            rtype,
+            data: vec![0x00, 0x01],
+        };
         assert!(encode_message(&raw_msg, WireMode::Unicast).is_err());
     }
 }
@@ -5272,4 +5307,89 @@ fn name_hierarchy_prepend_and_dname_synthesis_helpers() {
         Name::root()
     );
     assert_eq!(mixed.longest_common_ancestor(&Name::root()), Name::root());
+}
+
+#[test]
+fn decode_truncated_header_and_question_validates_tc_and_bounds() {
+    let qname = Name::from_ascii("ExAmPlE.CoM.").unwrap();
+    let full = Message {
+        header: Header {
+            id: 0x7101,
+            qr: true,
+            opcode: Opcode::Query,
+            aa: false,
+            tc: true,
+            rd: true,
+            ra: true,
+            z: false,
+            ad: false,
+            cd: false,
+            rcode: Rcode::NoError,
+            qdcount: 1,
+            ancount: 2,
+            nscount: 0,
+            arcount: 0,
+        },
+        questions: vec![Question::new(qname.clone(), RecordType::A, DnsClass::In)],
+        answers: vec![
+            Record::new(
+                qname.clone(),
+                DnsClass::In,
+                60,
+                Rdata::A(Ipv4Addr::new(192, 0, 2, 1)),
+            ),
+            Record::new(
+                qname.clone(),
+                DnsClass::In,
+                60,
+                Rdata::A(Ipv4Addr::new(192, 0, 2, 2)),
+            ),
+        ],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    };
+    let wire = encode_message(&full, WireMode::Unicast).unwrap();
+    // Cut mid-second Answer RR.
+    let truncated = &wire[..wire.len() - 5];
+    assert!(decode_message_resilient(truncated, WireMode::Unicast).is_err());
+
+    let recovered = decode_truncated_header_and_question(truncated, WireMode::Unicast)
+        .expect("mid-RR TC=1 packet with intact Question must recover");
+    assert_eq!(recovered.header.id, 0x7101);
+    assert!(recovered.header.tc);
+    assert_eq!(recovered.questions.len(), 1);
+    assert!(recovered.questions[0].qname.eq_exact_case(&qname));
+    assert!(recovered.answers.is_empty());
+
+    // Reject TC=0, QR=0, non-Query opcode, QDCOUNT != 1, truncated Question, and >MAX_DNS_MESSAGE_LEN.
+    let mut no_tc = truncated.to_vec();
+    no_tc[2] &= !0x02;
+    assert!(decode_truncated_header_and_question(&no_tc, WireMode::Unicast).is_none());
+
+    let mut query_qr0 = truncated.to_vec();
+    query_qr0[2] &= !0x80;
+    assert!(decode_truncated_header_and_question(&query_qr0, WireMode::Unicast).is_none());
+
+    let mut non_query = truncated.to_vec();
+    non_query[2] |= 0x08; // opcode = 1
+    assert!(decode_truncated_header_and_question(&non_query, WireMode::Unicast).is_none());
+
+    let mut qdcount_zero = truncated.to_vec();
+    qdcount_zero[4..6].copy_from_slice(&0u16.to_be_bytes());
+    assert!(decode_truncated_header_and_question(&qdcount_zero, WireMode::Unicast).is_none());
+
+    let mut qdcount_two = truncated.to_vec();
+    qdcount_two[4..6].copy_from_slice(&2u16.to_be_bytes());
+    assert!(decode_truncated_header_and_question(&qdcount_two, WireMode::Unicast).is_none());
+
+    // Cut inside the Question section itself -> must reject.
+    assert!(
+        decode_truncated_header_and_question(&wire[..HEADER_LEN + 4], WireMode::Unicast).is_none()
+    );
+
+    // Oversized message -> must reject.
+    let mut oversized = truncated.to_vec();
+    oversized.resize(MAX_DNS_MESSAGE_LEN + 1, 0);
+    assert!(decode_truncated_header_and_question(&oversized, WireMode::Unicast).is_none());
 }

@@ -214,6 +214,7 @@ pub(crate) struct FramedDnsMachine {
     last_activity: MonoTime,
     idle_timeout: Duration,
     max_in_flight: usize,
+    retired: bool,
     closed: bool,
     terminal_error: Option<DnsError>,
     events: VecDeque<FramedDnsEvent>,
@@ -238,6 +239,7 @@ impl FramedDnsMachine {
             last_activity: created_at,
             idle_timeout,
             max_in_flight: max_in_flight.max(1),
+            retired: false,
             closed: false,
             terminal_error: None,
             events: VecDeque::new(),
@@ -250,10 +252,22 @@ impl FramedDnsMachine {
         self.closed
     }
 
-    /// Returns `true` while the connection is open and has no orphaned
-    /// (canceled/timed-out) queries still in flight on the wire.
+    /// Returns `true` while the connection is open, not retiring, and has no
+    /// orphaned (canceled/timed-out) queries still in flight on the wire.
     fn is_usable(&self) -> bool {
-        !self.closed && self.orphaned_in_flight == 0
+        !self.closed && !self.retired && self.orphaned_in_flight == 0
+    }
+
+    fn close_if_retired_and_idle(&mut self) {
+        if !self.closed
+            && self.retired
+            && self.deferred.is_empty()
+            && self.in_flight.is_empty()
+            && self.write_pos == self.write_buf.len()
+            && !self.needs_flush
+        {
+            self.close(FramedCloseReason::Graceful);
+        }
     }
 
     /// Upper bound on queued unwritten bytes before backpressure pauses further
@@ -524,6 +538,7 @@ impl FramedDnsMachine {
     pub(crate) fn on_flushed(&mut self) {
         if !self.closed && self.write_pos == self.write_buf.len() {
             self.needs_flush = false;
+            self.close_if_retired_and_idle();
         }
     }
 
@@ -636,6 +651,28 @@ impl FramedDnsMachine {
         self.close(FramedCloseReason::Graceful);
     }
 
+    /// Mark this connection as retiring (for example after LRU eviction,
+    /// replacement, or system DNS topology generation rotation).
+    ///
+    /// Rejects any unsent deferred queries immediately as retryable, refuses
+    /// new queries, lets already-in-flight queries finish cleanly, and closes
+    /// gracefully as soon as all in-flight queries drain and outbound writes
+    /// flush.
+    pub(crate) fn on_retire(&mut self) {
+        if self.closed || self.retired {
+            return;
+        }
+        self.retired = true;
+        for pending in self.deferred.drain(..) {
+            self.events.push_back(FramedDnsEvent::Failed {
+                id: pending.id,
+                error: DnsError::UnexpectedEof,
+                retry: RetryDisposition::Retryable,
+            });
+        }
+        self.close_if_retired_and_idle();
+    }
+
     /// Transition the connection into its terminal closed state, emitting
     /// [`FramedDnsEvent::Failed`] for every deferred and live in-flight query
     /// followed by [`FramedDnsEvent::Closed`]. Idempotent once closed.
@@ -702,6 +739,8 @@ impl FramedDnsMachine {
                 // decoding them so chunk boundaries never change close reason.
                 if self.read_filled > 0 {
                     self.close(FramedCloseReason::Graceful);
+                } else {
+                    self.close_if_retired_and_idle();
                 }
                 return;
             }
@@ -888,6 +927,7 @@ pub(crate) mod fuzz_harness {
             check_timeout: bool,
         },
         SaturateClock,
+        Retire,
         Shutdown,
     }
 
@@ -907,6 +947,7 @@ pub(crate) mod fuzz_harness {
         admitted_txids: VecDeque<u16>,
         closed_events: usize,
         sole_mismatch_deliveries: usize,
+        retired: bool,
     }
 
     impl FuzzOracleState {
@@ -922,6 +963,37 @@ pub(crate) mod fuzz_harness {
                 .values()
                 .filter(|meta| meta.admitted && meta.canceled)
                 .count()
+        }
+
+        fn record_enqueue(
+            &mut self,
+            machine: &mut FramedDnsMachine,
+            query: FramedDnsQuery,
+            txid: u16,
+            reuse: ConnReuse,
+        ) -> Result<(), String> {
+            match machine.enqueue(query, reuse) {
+                Some(id) => {
+                    if !machine.is_usable() {
+                        return Err("enqueue succeeded while machine reported unusable".to_owned());
+                    }
+                    self.tracked.insert(
+                        id,
+                        TrackedQuery {
+                            txid,
+                            reuse,
+                            admitted: false,
+                            canceled: false,
+                        },
+                    );
+                    self.order.push(id);
+                }
+                None if machine.is_usable() => {
+                    return Err("enqueue returned None on usable machine".to_owned());
+                }
+                None => {}
+            }
+            Ok(())
         }
 
         fn admit_one(
@@ -1185,30 +1257,7 @@ pub(crate) mod fuzz_harness {
                     } else {
                         ConnReuse::Fresh
                     };
-                    match machine.enqueue(query, reuse) {
-                        Some(id) => {
-                            if !machine.is_usable() {
-                                return Err(
-                                    "enqueue succeeded while machine reported unusable".to_owned()
-                                );
-                            }
-                            oracle.tracked.insert(
-                                id,
-                                TrackedQuery {
-                                    txid: *txid,
-                                    reuse,
-                                    admitted: false,
-                                    canceled: false,
-                                },
-                            );
-                            oracle.order.push(id);
-                        }
-                        None => {
-                            if machine.is_usable() {
-                                return Err("enqueue returned None on usable machine".to_owned());
-                            }
-                        }
-                    }
+                    oracle.record_enqueue(&mut machine, query, *txid, reuse)?;
                 }
                 FuzzFramedMachineOp::EnqueueRaw { raw, reuse } => {
                     let reuse = if *reuse {
@@ -1222,33 +1271,7 @@ pub(crate) mod fuzz_harness {
                             if query.as_bytes() != raw.as_slice() {
                                 return Err("from_wire_frame mutated wire bytes".to_owned());
                             }
-                            match machine.enqueue(query, reuse) {
-                                Some(id) => {
-                                    if !machine.is_usable() {
-                                        return Err(
-                                            "enqueue succeeded while machine reported unusable"
-                                                .to_owned(),
-                                        );
-                                    }
-                                    oracle.tracked.insert(
-                                        id,
-                                        TrackedQuery {
-                                            txid,
-                                            reuse,
-                                            admitted: false,
-                                            canceled: false,
-                                        },
-                                    );
-                                    oracle.order.push(id);
-                                }
-                                None => {
-                                    if machine.is_usable() {
-                                        return Err(
-                                            "enqueue returned None on usable machine".to_owned()
-                                        );
-                                    }
-                                }
-                            }
+                            oracle.record_enqueue(&mut machine, query, txid, reuse)?;
                         }
                         Err(err) => {
                             let ok_err = if raw.len() < TCP_LENGTH_PREFIX_LEN + 2 {
@@ -1357,6 +1380,17 @@ pub(crate) mod fuzz_harness {
                     now = MonoTime::MAX;
                     let _ = machine.on_timeout(now);
                 }
+                FuzzFramedMachineOp::Retire => {
+                    oracle.retired = true;
+                    machine.on_retire();
+                    if oracle.wire_in_flight_txids.is_empty()
+                        && machine.pending_write().is_empty()
+                        && !machine.needs_flush()
+                        && !machine.is_closed()
+                    {
+                        return Err("idle retired machine must close immediately".to_owned());
+                    }
+                }
                 FuzzFramedMachineOp::Shutdown => machine.on_shutdown(),
             }
 
@@ -1390,7 +1424,7 @@ pub(crate) mod fuzz_harness {
                     machine.orphaned_in_flight()
                 ));
             }
-            let expected_usable = !machine.is_closed() && expected_orphaned == 0;
+            let expected_usable = !machine.is_closed() && !oracle.retired && expected_orphaned == 0;
             if machine.is_usable() != expected_usable {
                 return Err(format!(
                     "is_usable {} != shadow {expected_usable}",
@@ -2443,5 +2477,57 @@ mod tests {
         );
         assert!(validate_dot_port("127.0.0.1:853".parse().unwrap()).is_ok());
         assert!(validate_dot_port("[::1]:8853".parse().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn on_retire_drains_in_flight_fails_deferred_and_closes_immediately_when_idle() {
+        let t0 = MonoTime::ZERO;
+
+        // 1. Retiring an idle machine closes immediately without waiting for idle_timeout.
+        let mut idle = FramedDnsMachine::new(t0, Duration::from_secs(30), 4);
+        idle.on_retire();
+        assert!(idle.is_closed());
+        assert_eq!(drain_all_events(&mut idle), vec![FramedDnsEvent::Closed]);
+
+        // 2. Retiring with 1 in-flight query and 1 deferred query fails deferred
+        //    immediately as Retryable, refuses new queries, lets the in-flight
+        //    query finish cleanly, and closes as soon as the final reply arrives.
+        let mut busy = FramedDnsMachine::new(t0, Duration::from_secs(30), 1);
+        let q1 = busy
+            .enqueue(make_query_frame(0x5151, 1), ConnReuse::Reused)
+            .unwrap();
+        let q2 = busy
+            .enqueue(make_query_frame(0x5252, 2), ConnReuse::Fresh)
+            .unwrap();
+        assert_eq!(busy.admit_ready(t0), 1);
+        let written = busy.pending_write().len();
+        busy.on_bytes_written(written);
+        busy.on_flushed();
+
+        busy.on_retire();
+        assert!(!busy.is_closed());
+        assert!(!busy.is_usable());
+        assert_eq!(
+            busy.enqueue(make_query_frame(0x5353, 3), ConnReuse::Reused),
+            None
+        );
+        assert_eq!(
+            drain_all_events(&mut busy),
+            vec![FramedDnsEvent::Failed {
+                id: q2,
+                error: DnsError::UnexpectedEof,
+                retry: RetryDisposition::Retryable,
+            }]
+        );
+
+        let t1 = t0.saturating_add(Duration::from_millis(10));
+        feed_chunks(&mut busy, &make_reply_frame(0x5151, 1), 64, t1);
+        let evs = drain_all_events(&mut busy);
+        assert_eq!(evs.len(), 2);
+        assert!(
+            matches!(&evs[0], FramedDnsEvent::Reply { id, packet } if *id == q1 && packet[11] == 1)
+        );
+        assert_eq!(evs[1], FramedDnsEvent::Closed);
+        assert!(busy.is_closed());
     }
 }

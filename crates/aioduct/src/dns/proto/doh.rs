@@ -91,7 +91,7 @@ pub(crate) fn classify_doh_retry(error: &DnsError, reuse: ConnReuse) -> RetryDis
             reuse == ConnReuse::Reused && is_retryable_reused_io_kind(*kind)
         }
         DnsError::Http {
-            kind: DnsHttpKind::Canceled | DnsHttpKind::Transport,
+            kind: DnsHttpKind::Canceled | DnsHttpKind::TimedOut | DnsHttpKind::Transport,
             ..
         } => reuse == ConnReuse::Reused,
         _ => false,
@@ -747,6 +747,18 @@ mod tests {
                 "reused DoH must not retry {non_retryable_kind:?}"
             );
         }
+        let http_timeout = DnsError::Http {
+            kind: DnsHttpKind::TimedOut,
+            message: "keep-alive ping timed out".to_owned(),
+        };
+        assert_eq!(
+            classify_doh_retry(&http_timeout, ConnReuse::Reused),
+            RetryDisposition::Retryable
+        );
+        assert_eq!(
+            classify_doh_retry(&http_timeout, ConnReuse::Fresh),
+            RetryDisposition::Terminal
+        );
         assert_eq!(
             classify_doh_retry(
                 &DnsError::Tls {

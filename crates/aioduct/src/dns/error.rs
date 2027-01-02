@@ -949,6 +949,9 @@ pub enum DnsHttpKind {
     },
     /// HTTP exchange was canceled or body upload was aborted before completion.
     Canceled,
+    /// HTTP connection or exchange timed out (for example HTTP/2 keep-alive
+    /// PING or preface timeout).
+    TimedOut,
     /// Transient HTTP transport failure without an underlying `std::io::Error`.
     Transport,
     /// Malformed HTTP response or other non-retryable HTTP protocol error.
@@ -974,6 +977,7 @@ impl fmt::Display for DnsHttpKind {
             }
             Self::StreamReset { reason: None } => f.write_str("HTTP stream reset"),
             Self::Canceled => f.write_str("request canceled"),
+            Self::TimedOut => f.write_str("HTTP timeout"),
             Self::Transport => f.write_str("HTTP transport error"),
             Self::Protocol => f.write_str("HTTP protocol error"),
         }
@@ -1286,6 +1290,10 @@ impl DnsError {
                 }
                 | Self::Io {
                     kind: ErrorKind::TimedOut,
+                    ..
+                }
+                | Self::Http {
+                    kind: DnsHttpKind::TimedOut,
                     ..
                 }
                 | Self::Quic {
@@ -1833,6 +1841,7 @@ mod tests {
             },
             DnsHttpKind::StreamReset { reason: None },
             DnsHttpKind::Canceled,
+            DnsHttpKind::TimedOut,
             DnsHttpKind::Transport,
             DnsHttpKind::Protocol,
         ]);
@@ -2080,6 +2089,23 @@ mod tests {
         assert_eq!(quic_timeout.quic_kind(), Some(DnsQuicKind::TimedOut));
         assert!(quic_timeout.is_fatal_service_binding_error(false));
         assert!(quic_timeout.is_fatal_service_binding_error(true));
+
+        let http_timeout_direct = DnsError::Http {
+            kind: DnsHttpKind::TimedOut,
+            message: "HTTP/2 keep-alive ping timed out".to_owned(),
+        };
+        let http_timeout = DnsError::AllServersFailed {
+            last_server: alt_addr,
+            last_failure: Box::new(http_timeout_direct.clone()),
+        };
+        assert!(http_timeout_direct.is_timeout());
+        assert_eq!(http_timeout_direct.http_kind(), Some(DnsHttpKind::TimedOut));
+        assert!(http_timeout.is_timeout());
+        assert_eq!(http_timeout.http_kind(), Some(DnsHttpKind::TimedOut));
+        assert_eq!(http_timeout.clone(), http_timeout);
+        assert_ne!(http_timeout, quic_timeout);
+        assert!(http_timeout.is_fatal_service_binding_error(false));
+        assert!(http_timeout.is_fatal_service_binding_error(true));
 
         let quic_reset = DnsError::Quic {
             kind: DnsQuicKind::StreamReset { code: 0x1 },

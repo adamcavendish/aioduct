@@ -69,7 +69,11 @@ impl EndpointDiscoveryErrorKind {
     ))]
     pub(crate) fn classify_dns(error: &DnsError) -> Self {
         match error.leaf_failure() {
-            DnsError::TimedOut => Self::Timeout,
+            DnsError::TimedOut
+            | DnsError::Http {
+                kind: DnsHttpKind::TimedOut,
+                ..
+            } => Self::Timeout,
             DnsError::ServerRcode { rcode } if *rcode == Rcode::ServFail.raw_u16() => {
                 Self::ServFail
             }

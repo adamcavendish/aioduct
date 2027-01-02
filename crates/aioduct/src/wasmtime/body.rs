@@ -19,7 +19,7 @@ use crate::core::time::MonoTime;
     feature = "__fuzz",
     all(test, not(target_arch = "wasm32"))
 ))]
-use crate::dns::{DnsError, DnsQuicKind};
+use crate::dns::{DnsError, DnsHttpKind, DnsQuicKind};
 use crate::runtime::time::SleepUntilMono;
 
 /// Per-request side-channel slot carrying the exact `wasmtime_wasi_http::Error`
@@ -452,6 +452,10 @@ fn dns_error_code(error: &DnsError) -> ErrorCode {
         }
         | DnsError::Io {
             kind: std::io::ErrorKind::TimedOut,
+            ..
+        }
+        | DnsError::Http {
+            kind: DnsHttpKind::TimedOut,
             ..
         } => ErrorCode::DnsTimeout,
         DnsError::Quic { kind, .. } => match kind {

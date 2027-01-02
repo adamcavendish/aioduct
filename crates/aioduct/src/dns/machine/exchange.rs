@@ -30,10 +30,11 @@ use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DOQ_QUERY_PADDING_BLOCK_SIZE, DnsClass, MAX_DNS_MESSAGE_LEN,
     Message, Name, Opcode, OptRecord, QueryOptions, Rcode, Rdata, RecordType, WireMode,
-    build_query, decode_message_resilient, encode_message, encode_message_with_block_padding,
-    validate_response_matches_query,
+    build_query, decode_message_resilient, decode_truncated_header_and_question, encode_message,
+    encode_message_with_block_padding, validate_response_matches_query,
+    wire_has_edns_tcp_keepalive,
 };
-use crate::dns::{DnsError, DnsQuicKind, DnsResponseMismatchKind};
+use crate::dns::{DnsError, DnsQuicKind, DnsResponseMismatchKind, DnsSection, DnsWireKind};
 
 /// Randomness source for DNS transaction IDs and DNS 0x20 QNAME case bits.
 ///
@@ -571,7 +572,7 @@ impl ExchangeMachine {
                 now,
             } => {
                 if self.is_deadline_expired(now.execution) {
-                    return Some(self.finish_deadline_expired());
+                    return Some(self.finish_deadline_expired(None));
                 }
                 let server_idx = attempt.server_idx;
                 let expected_addr = self.servers[server_idx].addr;
@@ -659,7 +660,7 @@ impl ExchangeMachine {
         rng: &mut (impl DnsRng + ?Sized),
     ) -> Option<ExchangeAction> {
         if self.is_deadline_expired(now.execution) {
-            return Some(self.finish_deadline_expired());
+            return Some(self.finish_deadline_expired(None));
         }
 
         let MachineState::InFlight(attempt) = &self.state else {
@@ -731,16 +732,41 @@ impl ExchangeMachine {
         let mut response = match decode_message_resilient(packet, decode_mode) {
             Ok(msg) => msg,
             Err(wire_err) => {
-                if attempt.transport.is_datagram() {
-                    return None;
+                // RFC 1035 §4.2.1 / RFC 7766 §4 / RFC 9250: some servers and
+                // forwarders cut a `TC=1` response mid-section or mid-RR while
+                // leaving the 12-byte header and Question intact. Recover the
+                // header + Question so full RFC 5452 / 0x20 validation runs
+                // before triggering UDP->TCP fallback or classifying a
+                // truncated stream response (`TruncatedTcpResponse`).
+                let is_truncation_wire_err = matches!(
+                    &wire_err,
+                    DnsError::Wire(
+                        DnsWireKind::TruncatedSection {
+                            section: DnsSection::Answer
+                                | DnsSection::Authority
+                                | DnsSection::Additional,
+                        } | DnsWireKind::UnexpectedEof
+                            | DnsWireKind::RecordLimitExceeded { .. }
+                    )
+                );
+                if !is_mdns
+                    && is_truncation_wire_err
+                    && let Some(truncated_msg) =
+                        decode_truncated_header_and_question(packet, decode_mode)
+                {
+                    truncated_msg
+                } else {
+                    if attempt.transport.is_datagram() {
+                        return None;
+                    }
+                    tracker.record_failure(&self.servers[server_idx], now.store);
+                    let failure = match wire_err {
+                        DnsError::Wire(kind) => DnsError::MalformedResponse(kind),
+                        other => other,
+                    };
+                    self.record_attempt_failure(server_idx, failure);
+                    return Some(self.dispatch_next_server(tracker, rng, now));
                 }
-                tracker.record_failure(&self.servers[server_idx], now.store);
-                let failure = match wire_err {
-                    DnsError::Wire(kind) => DnsError::MalformedResponse(kind),
-                    other => other,
-                };
-                self.record_attempt_failure(server_idx, failure);
-                return Some(self.dispatch_next_server(tracker, rng, now));
             }
         };
 
@@ -765,7 +791,7 @@ impl ExchangeMachine {
         }
 
         if matches!(attempt.transport, QueryTransport::DoQ { .. })
-            && response.has_edns_tcp_keepalive()
+            && (response.has_edns_tcp_keepalive() || wire_has_edns_tcp_keepalive(packet))
         {
             //= references/rfc/rfc9250.txt#section-5.5.2
             //# Clients and servers MUST NOT send
@@ -1005,8 +1031,13 @@ impl ExchangeMachine {
         rng: &mut (impl DnsRng + ?Sized),
         now: LookupTime,
     ) -> ExchangeAction {
+        // Any prior attempt has already settled (succeeded with untrusted
+        // negative or recorded its failure) before reaching dispatch; clear
+        // `InFlight` so deadline expiry only treats genuinely remaining or
+        // in-progress servers as unanswered.
+        self.state = MachineState::Idle;
         if self.is_deadline_expired(now.execution) {
-            return self.finish_deadline_expired();
+            return self.finish_deadline_expired(None);
         }
 
         //= references/rfc/rfc1035.txt#section-4.2.1
@@ -1024,39 +1055,8 @@ impl ExchangeMachine {
             self.cursor = 0;
         }
 
-        // Preserve a saved untrusted negative:
-        // - Under `dnssec_validating`, return `fallback` to `ValidatedExchange`
-        //   carrying any `suppressed_protected_failure` so cryptographically
-        //   `Secure` negatives succeed while `Insecure` fallbacks fail closed
-        //   with the sibling protected server's fatal error (RFC 9460 §3.1).
-        // - Without `dnssec_validating`, suppress plaintext fallback whenever
-        //   a protected server failed fatally.
-        if self.config.dnssec_validating {
-            if let Some(mut fallback) = self.fallback_negative.take() {
-                // Encrypted fallbacks already authenticated their transport;
-                // only a sibling encrypted server's fatal failure may suppress
-                // an `Insecure` negative (matching `Disabled + trust_ad`),
-                // preventing an on-path plaintext UDP `SERVFAIL` spoof from
-                // overriding TLS-authenticated DoT/DoH negatives.
-                fallback.suppressed_protected_failure = if fallback.server.is_encrypted() {
-                    self.fatal_encrypted_failure.take()
-                } else {
-                    self.fatal_encrypted_failure
-                        .take()
-                        .or_else(|| self.fatal_protected_failure.take())
-                }
-                .map(Box::new);
-                return self.finish_ok(fallback);
-            }
-        } else {
-            let fallback_blocked_by_fatal = self.fatal_protected_failure.is_some()
-                && self
-                    .fallback_negative
-                    .as_ref()
-                    .is_some_and(|fb| !fb.server.is_encrypted());
-            if !fallback_blocked_by_fatal && let Some(fallback) = self.fallback_negative.take() {
-                return self.finish_ok(fallback);
-            }
+        if let Some(fallback) = self.take_fallback_response(None) {
+            return self.finish_ok(fallback);
         }
 
         self.finish_exhausted()
@@ -1108,7 +1108,7 @@ impl ExchangeMachine {
         now: MonoTime,
     ) -> ExchangeAction {
         if self.is_deadline_expired(now) {
-            return self.finish_deadline_expired();
+            return self.finish_deadline_expired(Some(plan.server_idx));
         }
 
         let is_mdns = plan.transport == QueryTransport::Mdns;
@@ -1300,23 +1300,116 @@ impl ExchangeMachine {
         is_all_mdns_servers(&self.servers)
     }
 
-    fn has_unanswered_protected_server(&self) -> bool {
-        if self.is_all_mdns() {
+    fn is_server_unanswered_at_deadline(
+        &self,
+        idx: usize,
+        pending_server_idx: Option<usize>,
+    ) -> bool {
+        if self.untrusted_negative_servers[idx] {
             return false;
         }
-        self.servers.iter().enumerate().any(|(idx, server)| {
-            !self.untrusted_negative_servers[idx]
-                && (self.config.options.trust_ad
-                    || self.config.dnssec_validating
-                    || server.is_encrypted())
+        if pending_server_idx == Some(idx) {
+            return true;
+        }
+        if matches!(&self.state, MachineState::InFlight(attempt) if attempt.server_idx == idx) {
+            return true;
+        }
+        if self.round.saturating_add(1) < self.max_rounds {
+            return true;
+        }
+        self.round < self.max_rounds
+            && self
+                .server_order
+                .get(self.cursor..)
+                .is_some_and(|remaining| remaining.contains(&idx))
+    }
+
+    fn first_unanswered_matching_server(
+        &self,
+        pending_server_idx: Option<usize>,
+        mut matches_server: impl FnMut(&NameServer) -> bool,
+    ) -> Option<SocketAddr> {
+        if self.is_all_mdns() {
+            return None;
+        }
+        self.servers.iter().enumerate().find_map(|(idx, server)| {
+            (self.is_server_unanswered_at_deadline(idx, pending_server_idx)
+                && matches_server(server))
+            .then_some(server.addr)
         })
     }
 
-    fn finish_deadline_expired(&mut self) -> ExchangeAction {
-        if self.fatal_protected_failure.is_none()
-            && !self.has_unanswered_protected_server()
-            && let Some(fallback) = self.fallback_negative.take()
-        {
+    fn first_unanswered_encrypted_server(
+        &self,
+        pending_server_idx: Option<usize>,
+    ) -> Option<SocketAddr> {
+        self.first_unanswered_matching_server(pending_server_idx, NameServer::is_encrypted)
+    }
+
+    fn first_unanswered_protected_server(
+        &self,
+        pending_server_idx: Option<usize>,
+    ) -> Option<SocketAddr> {
+        let trust_ad = self.config.options.trust_ad;
+        let dnssec_validating = self.config.dnssec_validating;
+        self.first_unanswered_matching_server(pending_server_idx, move |server| {
+            server.protocol != NameServerProtocol::Mdns
+                && (trust_ad || dnssec_validating || server.is_encrypted())
+        })
+    }
+
+    /// Resolve any saved untrusted negative fallback symmetrically across both
+    /// server exhaustion (`round == max_rounds`, `state == Idle`,
+    /// `pending_server_idx == None`) and deadline expiry:
+    /// - Under `dnssec_validating`, return the fallback to `ValidatedExchange`
+    ///   carrying any blocking protected failure or unanswered protected server
+    ///   timeout so cryptographically `Secure` negatives succeed while
+    ///   `Insecure` fallbacks fail closed (RFC 9460 §3.1). Encrypted fallbacks
+    ///   are only blocked by sibling encrypted servers, never by plaintext UDP.
+    /// - Without `dnssec_validating`, suppress an encrypted fallback when a
+    ///   sibling encrypted server failed fatally or remains unanswered, and
+    ///   suppress a plaintext fallback when any protected server failed fatally
+    ///   or remains unanswered.
+    fn take_fallback_response(
+        &mut self,
+        pending_server_idx: Option<usize>,
+    ) -> Option<ExchangeResponse> {
+        let mut fallback = self.fallback_negative.take()?;
+        if self.config.dnssec_validating {
+            fallback.suppressed_protected_failure = if fallback.server.is_encrypted() {
+                self.fatal_encrypted_failure.take().or_else(|| {
+                    self.first_unanswered_encrypted_server(pending_server_idx)
+                        .map(|addr| (addr, DnsError::TimedOut))
+                })
+            } else {
+                self.fatal_encrypted_failure
+                    .take()
+                    .or_else(|| self.fatal_protected_failure.take())
+                    .or_else(|| {
+                        self.first_unanswered_protected_server(pending_server_idx)
+                            .map(|addr| (addr, DnsError::TimedOut))
+                    })
+            }
+            .map(Box::new);
+            return Some(fallback);
+        }
+
+        let blocked = if fallback.server.is_encrypted() {
+            self.fatal_encrypted_failure.is_some()
+                || self
+                    .first_unanswered_encrypted_server(pending_server_idx)
+                    .is_some()
+        } else {
+            self.fatal_protected_failure.is_some()
+                || self
+                    .first_unanswered_protected_server(pending_server_idx)
+                    .is_some()
+        };
+        (!blocked).then_some(fallback)
+    }
+
+    fn finish_deadline_expired(&mut self, pending_server_idx: Option<usize>) -> ExchangeAction {
+        if let Some(fallback) = self.take_fallback_response(pending_server_idx) {
             return self.finish_ok(fallback);
         }
         self.finish_err(DnsError::TimedOut)
@@ -1518,8 +1611,12 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
+    use crate::dns::config::parse_tls_server_name;
     use crate::dns::servers::DEFAULT_EDNS0_DISABLE_DURATION;
-    use crate::dns::wire::{Opcode, Rdata, Record, SoaRecord, decode_message};
+    use crate::dns::wire::{
+        EDNS_OPT_PADDING, EDNS_OPT_TCP_KEEPALIVE, EdnsOption, Opcode, Rdata, Record, SoaRecord,
+        decode_message,
+    };
 
     fn ns_udp(addr: &str) -> NameServer {
         NameServer::udp(addr.parse().unwrap()).unwrap()
@@ -6497,5 +6594,562 @@ mod tests {
         )
         .unwrap();
         assert_eq!(failover_ok.server, s2);
+    }
+
+    #[test]
+    fn mid_rr_truncated_tc_response_falls_back_to_tcp_and_classifies_stream_transports() {
+        let t0 = MonoTime::ZERO;
+        let s1 = ns_udp("192.0.2.53:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(7101);
+
+        // 1. UDP mid-RR truncated `TC=1` response (ANCOUNT=2, cut mid-Answer RR):
+        //    - Spoofed ID or 0x20 mismatch is silently ignored (no TCP downgrade);
+        //    - `TC=0` mid-RR truncation is silently ignored on UDP;
+        //    - Valid RFC 5452 match triggers immediate TCP fallback with fresh TXID.
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            ExchangeConfig::default(),
+            None,
+        );
+        let (_, tr1, pkt1, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
+        assert_eq!(tr1, QueryTransport::Udp);
+
+        let full_tc = build_matching_response(
+            &pkt1,
+            Rcode::NoError,
+            true,
+            vec![
+                a_record(&example_name(), Ipv4Addr::new(192, 0, 2, 1), 60),
+                a_record(&example_name(), Ipv4Addr::new(192, 0, 2, 2), 60),
+            ],
+            Vec::new(),
+            None,
+        );
+        // Cut right in the middle of the second Answer RR.
+        let mid_rr_tc = full_tc[..full_tc.len() - 5].to_vec();
+        assert!(decode_message_resilient(&mid_rr_tc, WireMode::Unicast).is_err());
+
+        // Spoofed TXID must be silently ignored on UDP.
+        let mut bad_id_tc = mid_rr_tc.clone();
+        bad_id_tc[0] ^= 0xFF;
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &bad_id_tc,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // `TC=1` with 0x20 QNAME case mismatch must be silently ignored on UDP.
+        let mut bad_case_tc = mid_rr_tc.clone();
+        // Flip ASCII case of the first label letter (`'e'` / `'E'` at offset 13).
+        bad_case_tc[13] ^= 0x20;
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &bad_case_tc,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(6))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // `TC=0` mid-RR truncated response must NOT trigger TCP fallback.
+        let mut no_tc_trunc = mid_rr_tc.clone();
+        no_tc_trunc[2] &= !0x02;
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &no_tc_trunc,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(7))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // Valid RFC 5452 mid-RR `TC=1` triggers TCP retry with a fresh TXID.
+        let (tcp_srv, tcp_tr, tcp_pkt, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &mid_rr_tc,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(tcp_srv, s1);
+        assert_eq!(tcp_tr, QueryTransport::Tcp);
+        assert_ne!(&tcp_pkt[..2], &pkt1[..2]);
+
+        let tcp_ok = build_matching_response(
+            &tcp_pkt,
+            Rcode::NoError,
+            false,
+            vec![a_record(&example_name(), Ipv4Addr::new(192, 0, 2, 1), 60)],
+            Vec::new(),
+            None,
+        );
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Tcp,
+                        packet: &tcp_ok,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(resp.used_tcp);
+
+        // 2. Mid-RR `TC=1` over DoQ classifies as `TruncatedTcpResponse` (not
+        //    `MalformedResponse`), while a DoQ `TC=1` packet carrying forbidden
+        //    `edns-tcp-keepalive` (even if truncated mid-OPT) still fails as
+        //    `DnsQuicKind::Protocol`.
+        let doq_srv =
+            NameServer::doq_for_test("192.0.2.85:853".parse().unwrap(), "dns.example").unwrap();
+        let mut doq_cfg = ExchangeConfig::default();
+        doq_cfg.options.attempts = 1;
+        let mut doq_m = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![doq_srv.clone()],
+            doq_cfg.clone(),
+            None,
+        );
+        let (_, _, doq_pkt, _) =
+            expect_send(doq_m.start(&mut tracker, &mut rng, LookupTime::same(t0)));
+        let doq_full_tc = build_matching_response(
+            &doq_pkt,
+            Rcode::NoError,
+            true,
+            vec![a_record(&example_name(), Ipv4Addr::new(192, 0, 2, 9), 60)],
+            Vec::new(),
+            None,
+        );
+        let doq_mid_rr_tc = doq_full_tc[..doq_full_tc.len() - 4].to_vec();
+        let doq_err = expect_complete(
+            doq_m
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: doq_srv.addr,
+                        transport: QueryTransportKind::DoQ,
+                        packet: &doq_mid_rr_tc,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                doq_err,
+                DnsError::AllServersFailed { ref last_failure, .. }
+                    if matches!(**last_failure, DnsError::TruncatedTcpResponse)
+            ),
+            "mid-RR TC=1 over DoQ must classify as TruncatedTcpResponse, got {doq_err:?}"
+        );
+
+        // Forbidden `edns-tcp-keepalive` inside a mid-OPT truncated DoQ `TC=1`
+        // response MUST still classify as `DnsQuicKind::Protocol` (RFC 9250 §5.5.2).
+        let mut doq_keepalive_m = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![doq_srv.clone()],
+            doq_cfg,
+            None,
+        );
+        let (_, _, doq_ka_pkt, _) =
+            expect_send(doq_keepalive_m.start(&mut tracker, &mut rng, LookupTime::same(t0)));
+        let mut ka_opt = OptRecord::new(1232);
+        ka_opt.options.push(EdnsOption {
+            code: EDNS_OPT_TCP_KEEPALIVE,
+            data: vec![0x00, 0x0a],
+        });
+        ka_opt.options.push(EdnsOption {
+            code: EDNS_OPT_PADDING,
+            data: vec![0u8; 8],
+        });
+        let doq_ka_full = build_matching_response(
+            &doq_ka_pkt,
+            Rcode::NoError,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Some(ka_opt),
+        );
+        // Truncate inside the trailing EDNS padding option so OPT rdlength
+        // overruns the packet while `edns-tcp-keepalive` is already present.
+        let doq_ka_mid_opt = doq_ka_full[..doq_ka_full.len() - 4].to_vec();
+        assert!(decode_message_resilient(&doq_ka_mid_opt, WireMode::Unicast).is_err());
+        let doq_ka_err = expect_complete(
+            doq_keepalive_m
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: doq_srv.addr,
+                        transport: QueryTransportKind::DoQ,
+                        packet: &doq_ka_mid_opt,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                doq_ka_err,
+                DnsError::AllServersFailed { ref last_failure, .. }
+                    if last_failure.quic_kind() == Some(DnsQuicKind::Protocol)
+            ),
+            "mid-OPT truncated DoQ TC=1 with edns-tcp-keepalive must fail as DnsQuicKind::Protocol, got {doq_ka_err:?}"
+        );
+    }
+
+    #[test]
+    fn deadline_expiry_preserves_encrypted_and_dnssec_fallback_symmetry() {
+        let t0 = MonoTime::ZERO;
+        let overall = t0.plus(Duration::from_secs(2));
+        let make_dot = |addr: &str, sni: &str, trust_neg: bool| {
+            NameServer::new(
+                addr.parse().unwrap(),
+                NameServerProtocol::DoT {
+                    tls_server_name: Arc::new(parse_tls_server_name(sni).unwrap()),
+                },
+            )
+            .with_trust_negative_responses(trust_neg)
+        };
+        let dot1 = make_dot("192.0.2.10:853", "dns1.example", false);
+        let dot2 = make_dot("192.0.2.11:853", "dns2.example", true);
+        let udp2 = ns_udp("192.0.2.20:53").with_trust_negative_responses(true);
+        let udp1 = ns_udp("192.0.2.21:53").with_trust_negative_responses(false);
+        let mut rng = SeededDnsRng::new(7102);
+
+        // 1. `[DoT_1(untrusted_neg), UDP_2(timed out at deadline)]` with DNSSEC:
+        //    DoT_1's encrypted fallback MUST NOT be discarded or suppressed by
+        //    an unanswered plaintext UDP sibling.
+        let mut tracker = ServerTracker::new();
+        let cfg = ExchangeConfig {
+            dnssec_validating: true,
+            ..Default::default()
+        };
+        let mut m1 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![dot1.clone(), udp2.clone()],
+            cfg.clone(),
+            Some(overall),
+        );
+        let (_, _, pkt1, _) = expect_send(m1.start(&mut tracker, &mut rng, LookupTime::same(t0)));
+        let nx_dot1 = build_matching_response(
+            &pkt1,
+            Rcode::NxDomain,
+            false,
+            Vec::new(),
+            vec![soa_record("example.com.")],
+            None,
+        );
+        let (next_srv, _, _, _) = expect_send(
+            m1.handle_event(
+                ExchangeEvent::Response {
+                    from: dot1.addr,
+                    transport: QueryTransportKind::DoT,
+                    packet: &nx_dot1,
+                    now: LookupTime::same(t0.plus(Duration::from_millis(10))),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        );
+        assert_eq!(next_srv, udp2);
+        let resp1 = expect_complete(
+            m1.handle_event(
+                ExchangeEvent::Timeout {
+                    now: LookupTime::same(overall),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp1.server, dot1);
+        assert!(resp1.suppressed_protected_failure.is_none());
+
+        // 2. `[DoT_1(untrusted_neg), DoT_2(timed out at deadline)]` with DNSSEC:
+        //    returns DoT_1 with `suppressed_protected_failure = Some((DoT_2, TimedOut))`
+        //    so `ValidatedExchange` accepts if Secure and fails closed if Insecure.
+        let mut m2 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![dot1.clone(), dot2.clone()],
+            cfg.clone(),
+            Some(overall),
+        );
+        let (_, _, pkt2, _) = expect_send(m2.start(&mut tracker, &mut rng, LookupTime::same(t0)));
+        let nx_dot1_b = build_matching_response(
+            &pkt2,
+            Rcode::NxDomain,
+            false,
+            Vec::new(),
+            vec![soa_record("example.com.")],
+            None,
+        );
+        let _ = expect_send(
+            m2.handle_event(
+                ExchangeEvent::Response {
+                    from: dot1.addr,
+                    transport: QueryTransportKind::DoT,
+                    packet: &nx_dot1_b,
+                    now: LookupTime::same(t0.plus(Duration::from_millis(10))),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        );
+        let resp2 = expect_complete(
+            m2.handle_event(
+                ExchangeEvent::Timeout {
+                    now: LookupTime::same(overall),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp2.server, dot1);
+        assert_eq!(
+            resp2.suppressed_protected_failure.as_deref(),
+            Some(&(dot2.addr, DnsError::TimedOut))
+        );
+
+        // 3. `[UDP_1(untrusted_neg), DoT_2(timed out)]` without DNSSEC still fails
+        //    closed with `DnsError::TimedOut`.
+        let plain_cfg = ExchangeConfig {
+            dnssec_validating: false,
+            ..Default::default()
+        };
+        let mut m3 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![udp1.clone(), dot2.clone()],
+            plain_cfg,
+            Some(overall),
+        );
+        let (_, _, pkt3, _) = expect_send(m3.start(&mut tracker, &mut rng, LookupTime::same(t0)));
+        let nx_udp1 = build_matching_response(
+            &pkt3,
+            Rcode::NxDomain,
+            false,
+            Vec::new(),
+            vec![soa_record("example.com.")],
+            None,
+        );
+        let _ = expect_send(
+            m3.handle_event(
+                ExchangeEvent::Response {
+                    from: udp1.addr,
+                    transport: QueryTransportKind::Udp,
+                    packet: &nx_udp1,
+                    now: LookupTime::same(t0.plus(Duration::from_millis(10))),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        );
+        let err3 = expect_complete(
+            m3.handle_event(
+                ExchangeEvent::Timeout {
+                    now: LookupTime::same(overall),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err3, DnsError::TimedOut);
+
+        // 4. Already-finished non-fatal `DoT_2` (`NOTIMP`, 0 rounds left) +
+        //    in-flight `UDP_3` hitting deadline MUST NOT fabricate `TimedOut`
+        //    suppression for `DoT_2` on either DNSSEC or non-DNSSEC paths.
+        for dnssec_validating in [true, false] {
+            let mut single_tracker = ServerTracker::new();
+            let mut single_cfg = ExchangeConfig::default();
+            single_cfg.options.attempts = 1;
+            single_cfg.options.edns0 = false;
+            single_cfg.dnssec_validating = dnssec_validating;
+            let mut m4 = ExchangeMachine::new(
+                example_name(),
+                RecordType::A,
+                DnsClass::In,
+                vec![dot1.clone(), dot2.clone(), udp2.clone()],
+                single_cfg,
+                Some(overall),
+            );
+            let (_, _, p1, _) =
+                expect_send(m4.start(&mut single_tracker, &mut rng, LookupTime::same(t0)));
+            let nx1 = build_matching_response(
+                &p1,
+                Rcode::NxDomain,
+                false,
+                Vec::new(),
+                vec![soa_record("example.com.")],
+                None,
+            );
+            let (s_next, _, p2, _) = expect_send(
+                m4.handle_event(
+                    ExchangeEvent::Response {
+                        from: dot1.addr,
+                        transport: QueryTransportKind::DoT,
+                        packet: &nx1,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
+                    },
+                    &mut single_tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+            );
+            assert_eq!(s_next, dot2);
+            // `DoT_2` returns non-fatal `REFUSED` (never retried with attempts=1).
+            let refused2 =
+                build_matching_response(&p2, Rcode::Refused, false, Vec::new(), Vec::new(), None);
+            let (s_third, _, _, _) = expect_send(
+                m4.handle_event(
+                    ExchangeEvent::Response {
+                        from: dot2.addr,
+                        transport: QueryTransportKind::DoT,
+                        packet: &refused2,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
+                    },
+                    &mut single_tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+            );
+            assert_eq!(s_third, udp2);
+            let resp4 = expect_complete(
+                m4.handle_event(
+                    ExchangeEvent::Timeout {
+                        now: LookupTime::same(overall),
+                    },
+                    &mut single_tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(resp4.server, dot1);
+            assert!(
+                resp4.suppressed_protected_failure.is_none(),
+                "already-finished non-fatal DoT_2 must not fabricate TimedOut suppression (dnssec={dnssec_validating})"
+            );
+        }
+
+        // 5. Exhaustion vs deadline symmetry without DNSSEC:
+        //    `[DoT_1(untrusted_neg), DoT_2(ServFail)]` fails closed on
+        //    exhaustion just as it does on deadline expiry.
+        let mut sym_tracker = ServerTracker::new();
+        let mut sym_cfg = ExchangeConfig::default();
+        sym_cfg.options.attempts = 1;
+        sym_cfg.dnssec_validating = false;
+        let mut m5 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![dot1.clone(), dot2.clone()],
+            sym_cfg,
+            Some(overall),
+        );
+        let (_, _, p1, _) = expect_send(m5.start(&mut sym_tracker, &mut rng, LookupTime::same(t0)));
+        let nx1 = build_matching_response(
+            &p1,
+            Rcode::NxDomain,
+            false,
+            Vec::new(),
+            vec![soa_record("example.com.")],
+            None,
+        );
+        let (_, _, p2, _) = expect_send(
+            m5.handle_event(
+                ExchangeEvent::Response {
+                    from: dot1.addr,
+                    transport: QueryTransportKind::DoT,
+                    packet: &nx1,
+                    now: LookupTime::same(t0.plus(Duration::from_millis(10))),
+                },
+                &mut sym_tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        );
+        let servfail2 =
+            build_matching_response(&p2, Rcode::ServFail, false, Vec::new(), Vec::new(), None);
+        let err5 = expect_complete(
+            m5.handle_event(
+                ExchangeEvent::Response {
+                    from: dot2.addr,
+                    transport: QueryTransportKind::DoT,
+                    packet: &servfail2,
+                    now: LookupTime::same(t0.plus(Duration::from_millis(20))),
+                },
+                &mut sym_tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err5,
+                DnsError::AllServersFailed { last_server, ref last_failure }
+                    if last_server == dot2.addr
+                        && matches!(**last_failure, DnsError::ServerRcode { rcode } if rcode == Rcode::ServFail.raw_u16())
+            ),
+            "non-DNSSEC sibling fatal encrypted failure must block encrypted untrusted negative fallback, got {err5:?}"
+        );
     }
 }

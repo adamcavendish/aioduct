@@ -386,23 +386,26 @@ impl FramedMuxSpawner<MemoryDuplex, MemoryDuplex, FakeDnsTransport> for FakeSend
         &mut self,
         stream: MemoryDuplex,
         bucket: &Self::Bucket,
-        key: &FramedServerKey,
-        idle_timeout: Duration,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> super::framed::FramedMuxHandle {
+        spec: super::FramedInstallSpec<'_>,
+    ) -> (super::framed::FramedMuxHandle, super::PoolInstall) {
         let evict_bucket = Arc::clone(bucket);
-        let evict_key = key.clone();
+        let evict_key = spec.key.clone();
         let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
             stream,
-            idle_timeout,
-            config.max_in_flight_per_conn,
-            shutdown,
+            spec.idle_timeout,
+            spec.config.max_in_flight_per_conn,
+            spec.shutdown,
             move |conn_id| super::evict_framed_id(&evict_bucket, &evict_key, conn_id),
         );
-        super::install_framed_handle(bucket, key, handle.clone(), config);
+        let install = super::install_framed_handle(
+            bucket,
+            spec.key,
+            handle.clone(),
+            spec.expected_generation,
+            spec.config,
+        );
         FakeRuntime::spawn_send(driver.run());
-        handle
+        (handle, install)
     }
 }
 
@@ -415,23 +418,26 @@ impl FramedMuxSpawner<MemoryDuplex, MemoryDuplex, FakeDnsTransport> for FakeLoca
         &mut self,
         stream: MemoryDuplex,
         bucket: &Self::Bucket,
-        key: &FramedServerKey,
-        idle_timeout: Duration,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> super::framed::FramedMuxHandle {
+        spec: super::FramedInstallSpec<'_>,
+    ) -> (super::framed::FramedMuxHandle, super::PoolInstall) {
         let evict_bucket = Rc::clone(bucket);
-        let evict_key = key.clone();
+        let evict_key = spec.key.clone();
         let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
             stream,
-            idle_timeout,
-            config.max_in_flight_per_conn,
-            shutdown,
+            spec.idle_timeout,
+            spec.config.max_in_flight_per_conn,
+            spec.shutdown,
             move |conn_id| super::evict_framed_id(&evict_bucket, &evict_key, conn_id),
         );
-        super::install_framed_handle(bucket, key, handle.clone(), config);
+        let install = super::install_framed_handle(
+            bucket,
+            spec.key,
+            handle.clone(),
+            spec.expected_generation,
+            spec.config,
+        );
         FakeLocalRuntime::spawn_local(driver.run());
-        handle
+        (handle, install)
     }
 }
 
@@ -2383,7 +2389,10 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
             |_| {},
         );
         drop(stale_d);
-        super::install_framed_handle(&retry_bucket, &retry_key, stale_h, small_cfg);
+        assert_eq!(
+            super::install_framed_handle(&retry_bucket, &retry_key, stale_h, 0, small_cfg),
+            super::PoolInstall::Installed
+        );
         for extra_port in [6203u16, 6204u16] {
             let (ec, _es) = MemoryDuplex::pair();
             let (eh, _ed) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
@@ -2393,7 +2402,16 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
                 Arc::clone(&shutdown),
                 |_| {},
             );
-            super::install_framed_handle(&retry_bucket, &server_key(extra_port), eh, small_cfg);
+            assert_eq!(
+                super::install_framed_handle(
+                    &retry_bucket,
+                    &server_key(extra_port),
+                    eh,
+                    0,
+                    small_cfg
+                ),
+                super::PoolInstall::Installed
+            );
             let _ = super::acquire_framed_from_bucket(
                 &retry_bucket,
                 &server_key(extra_port + 10),
@@ -2516,7 +2534,16 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
                 Arc::clone(&sh),
                 move |id| super::evict_framed_id(&evict_b, &evict_k, id),
             );
-            super::install_framed_handle(&fb_bucket, &fb_key, sh_live, DnsPoolConfig::default());
+            assert_eq!(
+                super::install_framed_handle(
+                    &fb_bucket,
+                    &fb_key,
+                    sh_live,
+                    0,
+                    DnsPoolConfig::default()
+                ),
+                super::PoolInstall::Installed
+            );
             FakeRuntime::spawn_send(sd_live.run());
 
             let pkt_a = make_query_packet(0x6310, 10);
@@ -2855,7 +2882,7 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
         assert!(!h1_a.is_expired(FakeRuntime::now(), cfg.encrypted_idle_timeout));
         drop(h1_a);
 
-        let decision = super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
+        let (decision, bucket_gen) = super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
             &bucket,
             &k1,
             cfg,
@@ -2864,13 +2891,23 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
                 idle_h1: IdleH1Policy::AllowIdle,
             },
         );
+        assert_eq!(bucket_gen, 0);
         let DohAcquireDecision::LeadDial(slot) = decision else {
             panic!("expected LeadDial on empty bucket");
         };
         super::clear_doh_dial(&bucket, &k1, slot.id());
 
-        super::install_h2_handle::<_, FakeDnsTransport, _>(&bucket, &k1, handle.clone(), cfg);
-        let decision2 = super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
+        assert_eq!(
+            super::install_h2_handle::<_, FakeDnsTransport, _>(
+                &bucket,
+                &k1,
+                handle.clone(),
+                0,
+                cfg
+            ),
+            super::PoolInstall::Installed
+        );
+        let (decision2, _) = super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
             &bucket,
             &k1,
             cfg,
@@ -3438,7 +3475,16 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
             ..Default::default()
         };
         let key = DohServerKey::from_endpoint("127.0.0.1:443".parse().unwrap(), &endpoint);
-        super::install_h2_handle::<_, FakeDnsTransport, _>(&bucket, &key, h_cap.clone(), cfg);
+        assert_eq!(
+            super::install_h2_handle::<_, FakeDnsTransport, _>(
+                &bucket,
+                &key,
+                h_cap.clone(),
+                0,
+                cfg
+            ),
+            super::PoolInstall::Installed
+        );
 
         let default_policy = DohAcquirePolicy {
             dial_wait: DialWaitPolicy::WaitForInFlightDial,
@@ -3449,7 +3495,9 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
             &key,
             cfg,
             default_policy,
-        ) {
+        )
+        .0
+        {
             DohAcquireDecision::UseH2 {
                 permit: active_guard,
                 ..
@@ -3461,7 +3509,9 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
             &key,
             cfg,
             default_policy,
-        ) {
+        )
+        .0
+        {
             DohAcquireDecision::UseH2 {
                 permit: active_guard,
                 ..
@@ -3475,7 +3525,9 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
             &key,
             cfg,
             default_policy,
-        ) {
+        )
+        .0
+        {
             DohAcquireDecision::LeadDial(slot) => {
                 super::clear_doh_dial(&bucket, &key, slot.id());
             }
@@ -3496,7 +3548,9 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
             &key,
             cfg,
             default_policy,
-        ) {
+        )
+        .0
+        {
             DohAcquireDecision::UseH2 {
                 permit: active_guard,
                 ..
@@ -3569,12 +3623,13 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
                 matches!(
                     err,
                     DnsError::Http {
-                        kind: crate::dns::DnsHttpKind::Transport,
+                        kind: crate::dns::DnsHttpKind::TimedOut,
                         ref message,
                     } if message.contains("keep-alive")
                 ),
-                "virtual-clock DoH keep-alive PING timeout must surface keep-alive transport error, got {err:?}"
+                "virtual-clock DoH keep-alive PING timeout must surface keep-alive timeout error, got {err:?}"
             );
+            assert!(err.is_timeout());
             assert_eq!(conn_action, H2ConnAction::Evict);
             let _ = ka_stop_tx.send(());
             sh4.trigger();
@@ -3906,6 +3961,199 @@ fn framed_mux_and_doh_h2_timers_segment_and_survive_host_instant_max() {
     }
 }
 
+#[test]
+fn framed_mux_retire_on_eviction_and_generation_sync_prevents_stale_install() {
+    FakeRuntime::enter(|rt| {
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+        let cfg = DnsPoolConfig {
+            tcp_idle_timeout: Duration::from_secs(30),
+            max_server_buckets: 1,
+            ..Default::default()
+        };
+
+        // 1. LRU eviction via `install_framed_handle` immediately retires the
+        //    evicted FramedMuxDriver without waiting for its 30s idle timeout.
+        let k1 = server_key(6401);
+        let k2 = server_key(6402);
+        let (c1, _s1) = MemoryDuplex::pair();
+        let (c2, _s2) = MemoryDuplex::pair();
+        let evicted1 = Arc::new(AtomicBool::new(false));
+        let evicted1_cb = Arc::clone(&evicted1);
+        let (h1, d1) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            c1,
+            cfg.tcp_idle_timeout,
+            4,
+            Arc::clone(&shutdown),
+            move |_| evicted1_cb.store(true, Ordering::SeqCst),
+        );
+        assert_eq!(
+            super::install_framed_handle(&bucket, &k1, h1.clone(), 0, cfg),
+            super::PoolInstall::Installed
+        );
+        FakeRuntime::spawn_send(d1.run());
+        rt.run_until_stalled();
+        assert!(!evicted1.load(Ordering::SeqCst));
+        assert!(h1.is_usable());
+
+        let (h2, d2) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            c2,
+            cfg.tcp_idle_timeout,
+            4,
+            Arc::clone(&shutdown),
+            |_| {},
+        );
+        assert_eq!(
+            super::install_framed_handle(&bucket, &k2, h2.clone(), 0, cfg),
+            super::PoolInstall::Installed
+        );
+        FakeRuntime::spawn_send(d2.run());
+        rt.run_until_stalled();
+        assert!(
+            !h1.is_usable(),
+            "LRU-evicted framed handle must be retired immediately"
+        );
+        assert!(
+            evicted1.load(Ordering::SeqCst),
+            "LRU-evicted FramedMuxDriver must exit immediately without waiting for idle_timeout"
+        );
+
+        // 2. Topology generation rotation (`retire_for_generation`) immediately
+        //    retires pooled handles and rejects stale-generation installs.
+        let retired = bucket.lock().retire_for_generation(1);
+        assert!(retired.is_some());
+        retired.unwrap().retire_and_drop();
+        rt.run_until_stalled();
+        assert!(!h2.is_usable());
+        assert_eq!(rt.pending_tasks(), 0);
+
+        // Stale dial targeting generation 0 must not install into generation 1.
+        let (c3, _s3) = MemoryDuplex::pair();
+        let (h3, d3) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            c3,
+            cfg.tcp_idle_timeout,
+            4,
+            Arc::clone(&shutdown),
+            |_| {},
+        );
+        assert_eq!(
+            super::install_framed_handle(&bucket, &k2, h3.clone(), 0, cfg),
+            super::PoolInstall::Detached,
+            "stale-generation handle must be rejected from newer generation bucket"
+        );
+        drop(d3);
+
+        // 3. Bucket accessors (`async_io_bucket`, and `smol_bucket` when
+        //    enabled) must retire lagging buckets even if `pool.generation`
+        //    was already bumped ahead of bucket retirement by a racing thread.
+        let pool = super::DnsConnPool::new();
+        let inline_bucket = pool.async_io_bucket::<()>();
+        assert_eq!(inline_bucket.lock().generation, 0);
+        // Simulate a concurrent thread having bumped the atomic generation
+        // before draining the bucket.
+        pool.generation.store(2, Ordering::Release);
+        let synced_inline = pool.async_io_bucket::<()>();
+        assert_eq!(
+            synced_inline.lock().generation,
+            2,
+            "async_io_bucket must synchronize a lagging bucket to pool.generation"
+        );
+        #[cfg(feature = "smol")]
+        {
+            assert_eq!(pool.smol_bucket.lock().generation, 0);
+            let synced_smol = pool.smol_bucket();
+            assert_eq!(
+                synced_smol.bucket.lock().generation,
+                2,
+                "smol_bucket must synchronize a lagging bucket to pool.generation"
+            );
+            // Mid-retry generation bump is also observed via `SendBucketHandle::sync_for_checkout`.
+            let (c_smol, _s_smol) = MemoryDuplex::pair();
+            let (h_smol, d_smol) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                c_smol,
+                cfg.tcp_idle_timeout,
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            assert_eq!(
+                super::install_framed_handle(&synced_smol, &k1, h_smol.clone(), 2, cfg),
+                super::PoolInstall::Installed
+            );
+            pool.generation.store(4, Ordering::Release);
+            let (c_stale, _s_stale) = MemoryDuplex::pair();
+            let (h_stale, d_stale) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                c_stale,
+                cfg.tcp_idle_timeout,
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            assert_eq!(
+                super::install_framed_handle(&synced_smol, &k1, h_stale, 2, cfg),
+                super::PoolInstall::Detached
+            );
+            assert_eq!(synced_smol.bucket.lock().generation, 4);
+            assert!(!h_smol.is_usable());
+            drop(d_smol);
+            drop(d_stale);
+        }
+        #[cfg(feature = "compio")]
+        {
+            // Verify CompioBucketHandle syncs on every checkout/install so a
+            // cross-thread `sync_generation` update during an in-flight retry
+            // or dial immediately retires stale entries and detaches stale
+            // generation-0 installs.
+            let compio_pool = super::DnsConnPool::new();
+            let compio_rt = compio_runtime::Runtime::new().unwrap();
+            compio_rt.block_on(async {
+                let (_scope, handle) = super::compio_bucket(&compio_pool)
+                    .expect("compio_bucket must succeed inside an active Compio runtime");
+                assert_eq!(handle.bucket.borrow().generation, 0);
+                // Install a generation-0 handle into the Compio bucket.
+                let (c_old, _s_old) = MemoryDuplex::pair();
+                let (h_old, d_old) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                    c_old,
+                    cfg.tcp_idle_timeout,
+                    4,
+                    Arc::clone(&shutdown),
+                    |_| {},
+                );
+                assert_eq!(
+                    super::install_framed_handle(&handle, &k1, h_old.clone(), 0, cfg),
+                    super::PoolInstall::Installed
+                );
+                // Simulate another thread bumping `pool.generation` (0 -> 3)
+                // without being able to touch this thread's `COMPIO_POOLS`.
+                compio_pool.generation.store(3, Ordering::Release);
+                // A stale dial finishing for generation 0 must trigger
+                // `sync_for_checkout()`, retire `h_old`, advance bucket to 3,
+                // and return `PoolInstall::Detached`.
+                let (c_stale, _s_stale) = MemoryDuplex::pair();
+                let (h_stale, d_stale) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                    c_stale,
+                    cfg.tcp_idle_timeout,
+                    4,
+                    Arc::clone(&shutdown),
+                    |_| {},
+                );
+                assert_eq!(
+                    super::install_framed_handle(&handle, &k1, h_stale, 0, cfg),
+                    super::PoolInstall::Detached
+                );
+                assert_eq!(handle.bucket.borrow().generation, 3);
+                assert!(
+                    !h_old.is_usable(),
+                    "cross-thread generation bump must retire existing Compio bucket handle on sync"
+                );
+                drop(d_old);
+                drop(d_stale);
+            });
+        }
+        shutdown.trigger();
+    });
+}
+
 #[cfg(all(
     feature = "doq",
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
@@ -3925,8 +4173,9 @@ mod doq_pool_tests {
     use super::super::doq::{DoqMuxHandle, DoqSendOutcome, connect_doq, new_doq_mux};
     use super::super::sync::ShutdownSignal;
     use super::super::{
-        ConnReuse, DnsPoolConfig, DoqServerKey, QuicMuxSpawner, RetryDisposition, RuntimeBucket,
-        TlsPoolTarget, create_and_install_doq_mux, execute_pooled_doq,
+        ConnReuse, DnsPoolConfig, DoqServerKey, PoolInstall, PoolInstallSpec, QuicMuxSpawner,
+        RetryDisposition, RuntimeBucket, TlsPoolTarget, create_and_install_doq_mux,
+        execute_pooled_doq,
     };
     use super::MemoryDuplex;
     use crate::dns::config::{NameServer, NameServerProtocol, ValidatedTlsServerName};
@@ -3951,14 +4200,11 @@ mod doq_pool_tests {
             &mut self,
             established: EstablishedDnsQuic<VirtualUdpTransport>,
             bucket: &Self::Bucket,
-            key: &DoqServerKey,
-            config: DnsPoolConfig,
-            shutdown: Arc<ShutdownSignal>,
-        ) -> DoqMuxHandle {
-            let (handle, driver) =
-                create_and_install_doq_mux(established, bucket, key, config, shutdown);
+            spec: PoolInstallSpec<'_, DoqServerKey>,
+        ) -> (DoqMuxHandle, PoolInstall) {
+            let (handle, driver, install) = create_and_install_doq_mux(established, bucket, spec);
             FakeRuntime::spawn_send(driver.run());
-            handle
+            (handle, install)
         }
     }
 
@@ -3971,14 +4217,11 @@ mod doq_pool_tests {
             &mut self,
             established: EstablishedDnsQuic<VirtualUdpTransport>,
             bucket: &Self::Bucket,
-            key: &DoqServerKey,
-            config: DnsPoolConfig,
-            shutdown: Arc<ShutdownSignal>,
-        ) -> DoqMuxHandle {
-            let (handle, driver) =
-                create_and_install_doq_mux(established, bucket, key, config, shutdown);
+            spec: PoolInstallSpec<'_, DoqServerKey>,
+        ) -> (DoqMuxHandle, PoolInstall) {
+            let (handle, driver, install) = create_and_install_doq_mux(established, bucket, spec);
             FakeLocalRuntime::spawn_local(driver.run());
-            handle
+            (handle, install)
         }
     }
 
@@ -5156,6 +5399,186 @@ mod doq_pool_tests {
             assert!(stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR));
         });
     }
+
+    #[test]
+    fn doq_consecutive_resets_retire_gracefully_without_killing_sibling_and_protocol_violation_fails_fresh_terminal()
+     {
+        FakeRuntime::enter(|rt| {
+            // 1. 8th consecutive RESET_STREAM retires the DoQ connection cleanly
+            //    without killing a healthy concurrent `ConnReuse::Fresh` sibling.
+            let fabric = VirtualUdpFabric::new();
+            let _guard = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let stats = Arc::new(VirtualServerStats::default());
+
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric.clone(),
+                server_cfg,
+                Arc::clone(&stats),
+                |payload| match doq_packet_tag(payload) {
+                    Some(0x71) => VirtualDoqAction::ResetStream(DnsQuicKind::DOQ_UNSPECIFIED_ERROR),
+                    Some(0x72) => VirtualDoqAction::HoldUntilReleased,
+                    _ => VirtualDoqAction::Echo,
+                },
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+            let est = rt
+                .block_on(connect_doq::<VirtualUdpTransport>(
+                    addr,
+                    &sni,
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            let (handle, driver) = new_doq_mux(
+                est,
+                Duration::from_secs(30),
+                16,
+                Arc::clone(&shutdown),
+                move |_| evicted_cb.store(true, Ordering::SeqCst),
+            );
+            FakeRuntime::spawn_send(driver.run());
+            rt.run_until_stalled();
+
+            // Start one healthy concurrent `ConnReuse::Fresh` sibling stream first.
+            let sibling_res = Arc::new(Mutex::new(None));
+            let sibling_bg = Arc::clone(&sibling_res);
+            let h_sib = handle.clone();
+            FakeRuntime::spawn_send(async move {
+                *sibling_bg.lock() = Some(
+                    h_sib
+                        .send_query(framed_doq_query(0x72), ConnReuse::Fresh)
+                        .await,
+                );
+            });
+            rt.run_until_stalled();
+            assert!(sibling_res.lock().is_none());
+
+            // Trigger 8 consecutive RESET_STREAMs on sibling queries.
+            for _ in 0..8 {
+                match rt.block_on(handle.send_query(framed_doq_query(0x71), ConnReuse::Reused)) {
+                    DoqSendOutcome::Failed { error, .. } => {
+                        assert_eq!(
+                            error.quic_kind(),
+                            Some(DnsQuicKind::StreamReset {
+                                code: DnsQuicKind::DOQ_UNSPECIFIED_ERROR,
+                            })
+                        );
+                    }
+                    DoqSendOutcome::Reply(_) => panic!("expected stream reset"),
+                }
+            }
+            assert!(
+                !handle.is_usable(FakeRuntime::now()),
+                "8th consecutive reset must mark DoQ handle retiring immediately"
+            );
+            assert!(
+                sibling_res.lock().is_none(),
+                "retiring after 8 resets must NOT kill healthy concurrent sibling stream"
+            );
+
+            // Release the sibling stream -> finishes cleanly and driver then closes with DOQ_NO_ERROR.
+            stats.release_held_doq();
+            fabric.wake_server();
+            rt.run_until_stalled();
+            match sibling_res
+                .lock()
+                .take()
+                .expect("sibling stream must complete cleanly")
+            {
+                DoqSendOutcome::Reply(pkt) => assert_eq!(pkt, make_doq_packet(0x72)),
+                DoqSendOutcome::Failed { error, .. } => {
+                    panic!("healthy sibling must not fail on reset retirement: {error:?}")
+                }
+            }
+            assert!(evicted.load(Ordering::SeqCst));
+            assert!(stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR));
+
+            // 2. Protocol violation (malformed zero-length DoQ frame per RFC 9250 §4.3.3)
+            //    while a `ConnReuse::Fresh` query is deferred must flush
+            //    `CONNECTION_CLOSE(DOQ_PROTOCOL_ERROR)` AND fail the unsent
+            //    `Fresh` query as `RetryDisposition::Terminal` (not re-dialing).
+            let fabric2 = VirtualUdpFabric::new();
+            let _guard2 = install_virtual_fabric(fabric2.clone());
+            let (client_tls2, server_cfg2) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let stats2 = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric2,
+                server_cfg2,
+                Arc::clone(&stats2),
+                |payload| match doq_packet_tag(payload) {
+                    Some(0x73) => VirtualDoqAction::SendMalformedFrame,
+                    _ => VirtualDoqAction::Echo,
+                },
+            ));
+            let shutdown2 = Arc::new(ShutdownSignal::new());
+            let est2 = rt
+                .block_on(connect_doq::<VirtualUdpTransport>(
+                    addr,
+                    &sni,
+                    &client_tls2,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            let (handle2, driver2) = new_doq_mux(
+                est2,
+                Duration::from_secs(30),
+                1,
+                Arc::clone(&shutdown2),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(driver2.run());
+            rt.run_until_stalled();
+
+            // Submit stream 0 (server sends malformed DoQ frame -> protocol violation) + queued Fresh stream 1.
+            let q0_res = Arc::new(Mutex::new(None));
+            let q0_bg = Arc::clone(&q0_res);
+            let h0 = handle2.clone();
+            FakeRuntime::spawn_send(async move {
+                *q0_bg.lock() = Some(
+                    h0.send_query(framed_doq_query(0x73), ConnReuse::Fresh)
+                        .await,
+                );
+            });
+            let q1_res = Arc::new(Mutex::new(None));
+            let q1_bg = Arc::clone(&q1_res);
+            let h1 = handle2.clone();
+            FakeRuntime::spawn_send(async move {
+                *q1_bg.lock() = Some(
+                    h1.send_query(framed_doq_query(0x74), ConnReuse::Fresh)
+                        .await,
+                );
+            });
+            rt.run_until_stalled();
+
+            match q1_res
+                .lock()
+                .take()
+                .expect("deferred Fresh query must complete on ProtocolViolation")
+            {
+                DoqSendOutcome::Failed { error, retry } => {
+                    assert_eq!(error.quic_kind(), Some(DnsQuicKind::Protocol));
+                    assert_eq!(
+                        retry,
+                        RetryDisposition::Terminal,
+                        "unsent Fresh query must fail Terminal on fatal DoQ protocol violation"
+                    );
+                }
+                DoqSendOutcome::Reply(_) => panic!("expected protocol violation failure"),
+            }
+            assert!(
+                stats2.has_close_code(DnsQuicKind::DOQ_PROTOCOL_ERROR),
+                "ProtocolViolation must flush CONNECTION_CLOSE(DOQ_PROTOCOL_ERROR) before waking callers"
+            );
+        });
+    }
 }
 
 #[cfg(all(
@@ -5177,8 +5600,9 @@ mod doh3_pool_tests {
     use super::super::doh3::{Doh3MuxHandle, Doh3SendOutcome, connect_doh3, new_doh3_mux};
     use super::super::sync::ShutdownSignal;
     use super::super::{
-        ConnReuse, DnsPoolConfig, Doh3PoolTarget, Doh3ServerKey, QuicMuxSpawner, RetryDisposition,
-        RuntimeBucket, create_and_install_doh3_mux, execute_pooled_doh3,
+        ConnReuse, DnsPoolConfig, Doh3PoolTarget, Doh3ServerKey, PoolInstall, PoolInstallSpec,
+        QuicMuxSpawner, RetryDisposition, RuntimeBucket, create_and_install_doh3_mux,
+        execute_pooled_doh3,
     };
     use super::MemoryDuplex;
     use crate::dns::config::{ValidatedDohEndpoint, parse_doh_endpoint_url};
@@ -5207,14 +5631,11 @@ mod doh3_pool_tests {
             &mut self,
             established: EstablishedDnsQuic<VirtualUdpTransport>,
             bucket: &Self::Bucket,
-            key: &Doh3ServerKey,
-            config: DnsPoolConfig,
-            shutdown: Arc<ShutdownSignal>,
-        ) -> Doh3MuxHandle {
-            let (handle, driver) =
-                create_and_install_doh3_mux(established, bucket, key, config, shutdown);
+            spec: PoolInstallSpec<'_, Doh3ServerKey>,
+        ) -> (Doh3MuxHandle, PoolInstall) {
+            let (handle, driver, install) = create_and_install_doh3_mux(established, bucket, spec);
             FakeRuntime::spawn_send(driver.run());
-            handle
+            (handle, install)
         }
     }
 
@@ -5227,14 +5648,11 @@ mod doh3_pool_tests {
             &mut self,
             established: EstablishedDnsQuic<VirtualUdpTransport>,
             bucket: &Self::Bucket,
-            key: &Doh3ServerKey,
-            config: DnsPoolConfig,
-            shutdown: Arc<ShutdownSignal>,
-        ) -> Doh3MuxHandle {
-            let (handle, driver) =
-                create_and_install_doh3_mux(established, bucket, key, config, shutdown);
+            spec: PoolInstallSpec<'_, Doh3ServerKey>,
+        ) -> (Doh3MuxHandle, PoolInstall) {
+            let (handle, driver, install) = create_and_install_doh3_mux(established, bucket, spec);
             FakeLocalRuntime::spawn_local(driver.run());
-            handle
+            (handle, install)
         }
     }
 

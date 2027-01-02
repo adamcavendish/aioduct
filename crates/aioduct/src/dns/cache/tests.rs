@@ -3428,3 +3428,501 @@ fn zone_trust_cache_enforces_scope_isolation_ttl_decrement_eviction_and_generati
         })
     );
 }
+
+#[test]
+fn trusted_nxdomain_evicts_sibling_positives_answer_cname_exclusivity_and_subsecond_ttl() {
+    let t0 = MonoTime::ZERO;
+    let owner = name("gone.example.com.");
+    let soa = soa_record("example.com.", DnsClass::In, 300, 60);
+
+    // 1. RFC 2308 §2.1: trusted Answer-rank NXDOMAIN evicts stale Answer-rank
+    //    positive entries across sibling types at `(owner, scope)` while
+    //    leaving sibling negative entries untouched and ignoring untrusted NXDOMAIN.
+    let mut cache = DnsCache::new(DnsCacheConfig::default().with_max_entries(64));
+    cache.insert_positive(
+        CacheKey::global(owner.clone(), RecordType::A),
+        positive_input(
+            vec![a_record(
+                "gone.example.com.",
+                300,
+                Ipv4Addr::new(192, 0, 2, 10),
+            )],
+            None,
+            meta("1.1.1.1:53", true, false),
+        ),
+        t0,
+    );
+    cache.insert_positive(
+        CacheKey::global(owner.clone(), RecordType::Https),
+        positive_input(
+            vec![Record::new(
+                owner.clone(),
+                DnsClass::In,
+                300,
+                Rdata::Https(SvcbRecord {
+                    priority: 1,
+                    target_name: Name::root(),
+                    params: Vec::new(),
+                }),
+            )],
+            None,
+            meta("1.1.1.1:53", true, false),
+        ),
+        t0,
+    );
+    // Untrusted NXDOMAIN must NOT evict Answer-rank sibling positives.
+    let _ = cache.insert_negative(
+        CacheKey::global(owner.clone(), RecordType::Aaaa),
+        NegativeEntryInput {
+            kind: NegativeKind::NxDomain,
+            soa_record: Some(&soa),
+            target_name: &owner,
+            chain_min_ttl: None,
+            meta: meta("10.0.0.1:53", false, false),
+        },
+        t0,
+    );
+    assert!(
+        cache
+            .lookup(&CacheKey::global(owner.clone(), RecordType::A), t0)
+            .is_some(),
+        "untrusted NXDOMAIN must not evict sibling Answer-rank A"
+    );
+
+    // Trusted NXDOMAIN on AAAA MUST evict Answer-rank A and HTTPS at `(owner, Global)`.
+    assert!(matches!(
+        cache.insert_negative(
+            CacheKey::global(owner.clone(), RecordType::Aaaa),
+            NegativeEntryInput {
+                kind: NegativeKind::NxDomain,
+                soa_record: Some(&soa),
+                target_name: &owner,
+                chain_min_ttl: None,
+                meta: meta("1.1.1.1:53", true, false),
+            },
+            t0,
+        ),
+        CacheInsertOutcome::Cached { .. }
+    ));
+    assert!(
+        cache
+            .lookup(&CacheKey::global(owner.clone(), RecordType::A), t0)
+            .is_none(),
+        "trusted NXDOMAIN must evict stale Answer-rank A at same (owner, scope)"
+    );
+    assert!(
+        cache
+            .lookup(&CacheKey::global(owner.clone(), RecordType::Https), t0)
+            .is_none(),
+        "trusted NXDOMAIN must evict stale Answer-rank HTTPS at same (owner, scope)"
+    );
+
+    // 2. RFC 1034 §3.6.2: Answer-rank `insert_positive` self-enforces CNAME vs
+    //    non-CNAME mutual exclusivity directly inside `DnsCache`.
+    let alias_owner = name("alias.example.com.");
+    cache.insert_positive(
+        CacheKey::global(alias_owner.clone(), RecordType::Cname),
+        positive_input(
+            vec![cname_record(
+                "alias.example.com.",
+                300,
+                "target.example.com.",
+            )],
+            None,
+            meta("1.1.1.1:53", true, false),
+        ),
+        t0,
+    );
+    cache.insert_positive(
+        CacheKey::global(alias_owner.clone(), RecordType::A),
+        positive_input(
+            vec![a_record(
+                "alias.example.com.",
+                300,
+                Ipv4Addr::new(192, 0, 2, 20),
+            )],
+            None,
+            meta("1.1.1.1:53", true, false),
+        ),
+        t0,
+    );
+    assert!(
+        cache
+            .lookup(
+                &CacheKey::global(alias_owner.clone(), RecordType::Cname),
+                t0
+            )
+            .is_none(),
+        "Answer-rank A insert must evict conflicting Answer-rank CNAME"
+    );
+
+    // Re-inserting Answer-rank CNAME evicts conflicting Answer-rank A.
+    cache.insert_positive(
+        CacheKey::global(alias_owner.clone(), RecordType::Cname),
+        positive_input(
+            vec![cname_record(
+                "alias.example.com.",
+                300,
+                "target2.example.com.",
+            )],
+            None,
+            meta("1.1.1.1:53", true, false),
+        ),
+        t0,
+    );
+    assert!(
+        cache
+            .lookup(&CacheKey::global(alias_owner.clone(), RecordType::A), t0)
+            .is_none(),
+        "Answer-rank CNAME insert must evict conflicting Answer-rank A"
+    );
+
+    // Non-cacheable TTL=0 Answer-rank A still evicts stale Answer-rank CNAME.
+    assert_eq!(
+        cache.insert_positive(
+            CacheKey::global(alias_owner.clone(), RecordType::A),
+            positive_input(
+                vec![a_record(
+                    "alias.example.com.",
+                    0,
+                    Ipv4Addr::new(192, 0, 2, 21)
+                )],
+                None,
+                meta("1.1.1.1:53", true, false),
+            ),
+            t0,
+        ),
+        CacheInsertOutcome::NotCachedZeroTtl
+    );
+    assert!(
+        cache
+            .lookup(
+                &CacheKey::global(alias_owner.clone(), RecordType::Cname),
+                t0
+            )
+            .is_none(),
+        "TTL=0 Answer-rank A must still evict conflicting Answer-rank CNAME"
+    );
+
+    // 3. Sub-second positive TTL caps keep exact sub-second `valid_until` while
+    //    clamping stored `Record::raw_ttl` to at least 1s (never 0).
+    let mut subsec_cache = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(16)
+            .with_max_positive_ttl(Duration::from_millis(500))
+            .with_min_positive_ttl(Duration::from_millis(250)),
+    );
+    let subsec_key = CacheKey::global(name("subsec.example.com."), RecordType::A);
+    assert_eq!(
+        subsec_cache.insert_positive(
+            subsec_key.clone(),
+            positive_input(
+                vec![a_record(
+                    "subsec.example.com.",
+                    60,
+                    Ipv4Addr::new(192, 0, 2, 30),
+                )],
+                None,
+                meta("1.1.1.1:53", true, false),
+            ),
+            t0,
+        ),
+        CacheInsertOutcome::Cached {
+            valid_until: t0.plus(Duration::from_millis(500)),
+        }
+    );
+    match subsec_cache.lookup(&subsec_key, t0.plus(Duration::from_millis(200))) {
+        Some(CacheEntry::Positive(pos)) => {
+            assert_eq!(pos.records[0].ttl(), 1);
+        }
+        other => panic!("expected fresh sub-second positive hit, got {other:?}"),
+    }
+    assert!(
+        subsec_cache
+            .lookup(&subsec_key, t0.plus(Duration::from_millis(500)))
+            .is_none(),
+        "sub-second cache entry must still expire at exact 500ms boundary"
+    );
+
+    // 4. Non-standard RR types (e.g. TXT) participate in trusted NXDOMAIN and
+    //    CNAME exclusivity; trusted NODATA evicts Answer-rank CNAME; Answer-rank
+    //    positive inserts evict cross-type NXDOMAIN while preserving sibling NODATA.
+    let txt_owner = name("txt-coherence.example.com.");
+    let txt_rtype = RecordType::from_u16(16); // TXT
+    let txt_record = Record::new(
+        txt_owner.clone(),
+        DnsClass::In,
+        300,
+        Rdata::Unknown {
+            rtype: txt_rtype,
+            data: vec![3, b'f', b'o', b'o'],
+        },
+    );
+    cache.insert_positive(
+        CacheKey::global(txt_owner.clone(), txt_rtype),
+        positive_input(
+            vec![txt_record.clone()],
+            None,
+            meta("1.1.1.1:53", true, false),
+        ),
+        t0,
+    );
+    // Trusted NXDOMAIN on A evicts cached TXT at `(txt_owner, Global)`.
+    let _ = cache.insert_negative(
+        CacheKey::global(txt_owner.clone(), RecordType::A),
+        NegativeEntryInput {
+            kind: NegativeKind::NxDomain,
+            soa_record: Some(&soa),
+            target_name: &txt_owner,
+            chain_min_ttl: None,
+            meta: meta("1.1.1.1:53", true, false),
+        },
+        t0,
+    );
+    assert!(
+        cache
+            .lookup(&CacheKey::global(txt_owner.clone(), txt_rtype), t0)
+            .is_none(),
+        "trusted NXDOMAIN must evict non-standard positive RR types like TXT"
+    );
+
+    // Answer-rank positive A evicts contradicted cross-type NXDOMAIN(AAAA)
+    // (explicitly verified present right before `insert_positive`), and
+    // separately preserves sibling NODATA(HTTPS) while a subsequent trusted
+    // NXDOMAIN evicts that contradictory sibling NODATA (RFC 2308 §§2.1-2.2).
+    let nx_owner = name("revived.example.com.");
+    let _ = cache.insert_negative(
+        CacheKey::global(nx_owner.clone(), RecordType::Aaaa),
+        NegativeEntryInput {
+            kind: NegativeKind::NxDomain,
+            soa_record: Some(&soa),
+            target_name: &nx_owner,
+            chain_min_ttl: None,
+            meta: meta("1.1.1.1:53", true, false),
+        },
+        t0,
+    );
+    assert!(
+        cache.has_fresh_answer_rank_nxdomain_for_owner(&nx_owner, &CacheScope::Global, t0),
+        "NXDOMAIN(AAAA) must be present immediately before insert_positive(A)"
+    );
+    cache.insert_positive(
+        CacheKey::global(nx_owner.clone(), RecordType::A),
+        positive_input(
+            vec![a_record(
+                "revived.example.com.",
+                300,
+                Ipv4Addr::new(192, 0, 2, 44),
+            )],
+            None,
+            meta("1.1.1.1:53", true, false),
+        ),
+        t0,
+    );
+    assert!(
+        cache
+            .lookup(&CacheKey::global(nx_owner.clone(), RecordType::Aaaa), t0)
+            .is_none(),
+        "Answer-rank positive A must evict contradicted cross-type NXDOMAIN"
+    );
+
+    // Sibling NODATA(HTTPS) survives Answer-rank positive A, and is later
+    // evicted if a trusted NXDOMAIN arrives for the owner.
+    let _ = cache.insert_negative(
+        CacheKey::global(nx_owner.clone(), RecordType::Https),
+        NegativeEntryInput {
+            kind: NegativeKind::NoData,
+            soa_record: Some(&soa),
+            target_name: &nx_owner,
+            chain_min_ttl: None,
+            meta: meta("1.1.1.1:53", true, false),
+        },
+        t0,
+    );
+    cache.insert_positive(
+        CacheKey::global(nx_owner.clone(), RecordType::A),
+        positive_input(
+            vec![a_record(
+                "revived.example.com.",
+                300,
+                Ipv4Addr::new(192, 0, 2, 45),
+            )],
+            None,
+            meta("1.1.1.1:53", true, false),
+        ),
+        t0,
+    );
+    assert!(
+        matches!(
+            cache.lookup(&CacheKey::global(nx_owner.clone(), RecordType::Https), t0),
+            Some(CacheEntry::Negative(neg)) if neg.kind == NegativeKind::NoData
+        ),
+        "Answer-rank positive A must preserve sibling NODATA"
+    );
+    let _ = cache.insert_negative(
+        CacheKey::global(nx_owner.clone(), RecordType::A),
+        NegativeEntryInput {
+            kind: NegativeKind::NxDomain,
+            soa_record: Some(&soa),
+            target_name: &nx_owner,
+            chain_min_ttl: None,
+            meta: meta("1.1.1.1:53", true, false),
+        },
+        t0,
+    );
+    assert!(
+        cache
+            .lookup(&CacheKey::global(nx_owner, RecordType::Https), t0)
+            .is_none(),
+        "trusted NXDOMAIN must evict contradictory sibling NODATA"
+    );
+
+    // Answer-rank CNAME insert evicts cached non-standard TXT AND sibling negatives.
+    cache.insert_positive(
+        CacheKey::global(txt_owner.clone(), txt_rtype),
+        positive_input(vec![txt_record], None, meta("1.1.1.1:53", true, false)),
+        t0,
+    );
+    cache.insert_positive(
+        CacheKey::global(txt_owner.clone(), RecordType::Cname),
+        positive_input(
+            vec![cname_record(
+                "txt-coherence.example.com.",
+                300,
+                "target.example.com.",
+            )],
+            None,
+            meta("1.1.1.1:53", true, false),
+        ),
+        t0,
+    );
+    assert!(
+        cache
+            .lookup(&CacheKey::global(txt_owner.clone(), txt_rtype), t0)
+            .is_none(),
+        "Answer-rank CNAME must evict non-standard TXT"
+    );
+    assert!(
+        cache
+            .lookup(&CacheKey::global(txt_owner.clone(), RecordType::A), t0)
+            .is_none(),
+        "Answer-rank CNAME must evict sibling NXDOMAIN(A)"
+    );
+
+    // Trusted non-CNAME NODATA directly evicts Answer-rank CNAME (RFC 1034 §3.6.2).
+    let _ = cache.insert_negative(
+        CacheKey::global(txt_owner.clone(), RecordType::A),
+        NegativeEntryInput {
+            kind: NegativeKind::NoData,
+            soa_record: Some(&soa),
+            target_name: &txt_owner,
+            chain_min_ttl: None,
+            meta: meta("1.1.1.1:53", true, false),
+        },
+        t0,
+    );
+    assert!(
+        cache
+            .lookup(&CacheKey::global(txt_owner, RecordType::Cname), t0)
+            .is_none(),
+        "trusted non-CNAME NODATA must evict stale Answer-rank CNAME"
+    );
+
+    // 5. Read-side conflict checks (`has_fresh_answer_rank_nxdomain_for_owner`,
+    //    `check_answer_rank_conflict` / `insert_additional_positive`) MUST also
+    //    honor non-standard RR types (e.g. TXT) and trusted NODATA MUST evict
+    //    contradicted cross-type NXDOMAIN (RFC 2308 §§2.1-2.2, RFC 1034 §3.6.2).
+    let txt_nx_owner = name("txt-nx.example.com.");
+    let ref_origin = name("https.example.com.");
+    let _ = cache.insert_negative(
+        CacheKey::global(txt_nx_owner.clone(), txt_rtype),
+        NegativeEntryInput {
+            kind: NegativeKind::NxDomain,
+            soa_record: Some(&soa),
+            target_name: &txt_nx_owner,
+            chain_min_ttl: None,
+            meta: meta("1.1.1.1:53", true, false),
+        },
+        t0,
+    );
+    assert!(
+        cache.has_fresh_answer_rank_nxdomain_for_owner(&txt_nx_owner, &CacheScope::Global, t0),
+        "fresh trusted NXDOMAIN on TXT must be detected by owner-wide NXDOMAIN check"
+    );
+    assert_eq!(
+        cache.insert_additional_positive(
+            CacheKey::global(txt_nx_owner.clone(), RecordType::A),
+            positive_input(
+                vec![a_record(
+                    "txt-nx.example.com.",
+                    120,
+                    Ipv4Addr::new(192, 0, 2, 60)
+                )],
+                None,
+                meta("1.1.1.1:53", true, false),
+            ),
+            &ref_origin,
+            t0,
+        ),
+        CacheInsertOutcome::RejectedLowerRank,
+        "Additional A must be rejected when fresh trusted NXDOMAIN exists on TXT"
+    );
+
+    // Trusted NODATA (even on CNAME) proves the owner exists and evicts the
+    // contradicted cross-type NXDOMAIN on TXT.
+    let _ = cache.insert_negative(
+        CacheKey::global(txt_nx_owner.clone(), RecordType::Cname),
+        NegativeEntryInput {
+            kind: NegativeKind::NoData,
+            soa_record: Some(&soa),
+            target_name: &txt_nx_owner,
+            chain_min_ttl: None,
+            meta: meta("1.1.1.1:53", true, false),
+        },
+        t0,
+    );
+    assert!(
+        !cache.has_fresh_answer_rank_nxdomain_for_owner(&txt_nx_owner, &CacheScope::Global, t0),
+        "trusted NODATA must evict contradicted cross-type NXDOMAIN"
+    );
+    assert!(
+        cache
+            .lookup(&CacheKey::global(txt_nx_owner, txt_rtype), t0)
+            .is_none()
+    );
+
+    // Fresh Answer-rank TXT blocks lower-rank Additional CNAME (RFC 1034 §3.6.2).
+    let txt_pos_owner = name("txt-pos.example.com.");
+    let txt_pos_record = Record::new(
+        txt_pos_owner.clone(),
+        DnsClass::In,
+        300,
+        Rdata::Unknown {
+            rtype: txt_rtype,
+            data: vec![3, b'b', b'a', b'r'],
+        },
+    );
+    cache.insert_positive(
+        CacheKey::global(txt_pos_owner.clone(), txt_rtype),
+        positive_input(vec![txt_pos_record], None, meta("1.1.1.1:53", true, false)),
+        t0,
+    );
+    assert_eq!(
+        cache.insert_additional_positive(
+            CacheKey::global(txt_pos_owner, RecordType::Cname),
+            positive_input(
+                vec![cname_record(
+                    "txt-pos.example.com.",
+                    120,
+                    "dst.example.com."
+                )],
+                None,
+                meta("1.1.1.1:53", true, false),
+            ),
+            &ref_origin,
+            t0,
+        ),
+        CacheInsertOutcome::RejectedLowerRank,
+        "Additional CNAME must be rejected when Answer-rank TXT exists at owner"
+    );
+}

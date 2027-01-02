@@ -7987,3 +7987,121 @@ fn doh3_lookup_age_deduction_and_pre_query_service_binding_protection() {
         Some(Duration::from_secs(40))
     );
 }
+
+#[test]
+fn trusted_soa_less_nxdomain_evicts_cached_answer_rank_siblings() {
+    let mut env =
+        TestEnv::new(true).with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    let owner = Name::from_ascii("gone-no-soa.example.com.").unwrap();
+    let responder = env.snapshot.config.name_servers[0].addr;
+
+    // Seed an Answer-rank A record in cache.
+    env.cache.insert_positive(
+        CacheKey::global(owner.clone(), RecordType::A),
+        PositiveEntryInput {
+            records: vec![a_rr("gone-no-soa.example.com.", 300, "192.0.2.55")],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder,
+                trust_negative_responses: true,
+                authenticated_data: false,
+            },
+        },
+        env.now,
+    );
+    assert!(
+        env.cache
+            .lookup(&CacheKey::global(owner.clone(), RecordType::A), env.now)
+            .is_some()
+    );
+
+    // Issue an IPv6-only lookup and reply with a trusted SOA-less NXDOMAIN.
+    let mut eq = endpoint_query("gone-no-soa.example.com.");
+    eq.address_family = AddressFamily::Ipv6Only;
+    let (mut machine, acts) = env.start_endpoints(eq);
+    let sent = take_single_query(acts);
+    let nx_no_soa = encode_reply(
+        &sent.message,
+        Rcode::NxDomain,
+        false,
+        Vec::new(),
+        Vec::new(),
+    );
+    machine.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: sent.id,
+            from: sent.server.addr,
+            transport: sent.transport.kind(),
+            packet: &nx_no_soa,
+            now: LookupTime::same(env.now),
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.wall_now,
+    );
+    let _ = drain_actions(&mut machine);
+
+    // RFC 2308 §2.1: even without a cacheable SOA, a trusted NXDOMAIN on AAAA
+    // MUST evict stale Answer-rank A entries at `(owner, Global)`.
+    assert!(
+        env.cache
+            .lookup(&CacheKey::global(owner.clone(), RecordType::A), env.now)
+            .is_none(),
+        "trusted SOA-less NXDOMAIN must evict cached Answer-rank sibling A"
+    );
+
+    // RFC 2308 §§2.1-2.2: a trusted SOA-less NODATA (`RCODE=NOERROR`) proves
+    // the owner exists and MUST evict a stale cross-type cached NXDOMAIN.
+    let soa = soa_rr("example.com.", 300, 300);
+    let _ = env.cache.insert_negative(
+        CacheKey::global(owner.clone(), RecordType::A),
+        NegativeEntryInput {
+            kind: NegativeKind::NxDomain,
+            target_name: &owner,
+            soa_record: Some(&soa),
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder,
+                trust_negative_responses: true,
+                authenticated_data: false,
+            },
+        },
+        env.now,
+    );
+    assert!(env.cache.has_fresh_answer_rank_nxdomain_for_owner(
+        &owner,
+        &CacheScope::Global,
+        env.now
+    ));
+    let mut eq2 = endpoint_query("gone-no-soa.example.com.");
+    eq2.address_family = AddressFamily::Ipv6Only;
+    let (mut machine2, acts2) = env.start_endpoints(eq2);
+    let sent2 = take_single_query(acts2);
+    let nodata_no_soa = encode_reply(
+        &sent2.message,
+        Rcode::NoError,
+        false,
+        Vec::new(),
+        Vec::new(),
+    );
+    machine2.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: sent2.id,
+            from: sent2.server.addr,
+            transport: sent2.transport.kind(),
+            packet: &nodata_no_soa,
+            now: LookupTime::same(env.now),
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.wall_now,
+    );
+    let _ = drain_actions(&mut machine2);
+    assert!(
+        !env.cache
+            .has_fresh_answer_rank_nxdomain_for_owner(&owner, &CacheScope::Global, env.now),
+        "trusted SOA-less NODATA must evict stale cross-type NXDOMAIN"
+    );
+}

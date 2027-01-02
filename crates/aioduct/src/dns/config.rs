@@ -2102,6 +2102,8 @@ impl Fnv1a64 {
                 self.write_u8(6);
                 self.write_bytes(&v6.ip().octets());
                 self.write_u16(v6.port());
+                self.write_u32(v6.flowinfo());
+                self.write_u32(v6.scope_id());
             }
         }
         match &ns.protocol {
@@ -2195,7 +2197,7 @@ pub(crate) mod fuzz_harness {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddrV6};
 
     use super::*;
     use crate::dns::wire::{DNSKEY_FLAG_REVOKE, DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE, DnsClass};
@@ -3237,6 +3239,42 @@ mod tests {
                 .trust_anchor_store()
                 .closest_enclosing(&Name::from_ascii("www.example.com.").unwrap(), DnsClass::In)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn topology_fingerprint_distinguishes_ipv6_scope_id_and_flowinfo() {
+        let addr_if2 = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            53,
+            0,
+            2,
+        ));
+        let addr_if3 = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            53,
+            0,
+            3,
+        ));
+        let addr_flow = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            53,
+            7,
+            2,
+        ));
+        let cfg_if2 = DnsConfig::from_name_servers([NameServer::udp(addr_if2).unwrap()]);
+        let cfg_if3 = DnsConfig::from_name_servers([NameServer::udp(addr_if3).unwrap()]);
+        let cfg_flow = DnsConfig::from_name_servers([NameServer::udp(addr_flow).unwrap()]);
+
+        assert!(!cfg_if2.topology_matches(&cfg_if3));
+        assert_ne!(
+            cfg_if2.topology_fingerprint(),
+            cfg_if3.topology_fingerprint()
+        );
+        assert!(!cfg_if2.topology_matches(&cfg_flow));
+        assert_ne!(
+            cfg_if2.topology_fingerprint(),
+            cfg_flow.topology_fingerprint()
         );
     }
 }

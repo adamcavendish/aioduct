@@ -7,7 +7,7 @@ use super::dnssec::{
     encode_dnskey_rdata, encode_ds_rdata, encode_nsec_rdata_uncompressed, encode_nsec3_rdata,
     encode_nsec3param_rdata, encode_rrsig_rdata, validate_type_bit_maps, write_type_bit_maps,
 };
-use super::header::{HEADER_LEN, Header, Rcode, decode_header, read_be_u16, read_be_u32};
+use super::header::{HEADER_LEN, Header, Opcode, Rcode, decode_header, read_be_u16, read_be_u32};
 use super::name::Name;
 use super::record::{
     DnsClass, EDNS_OPT_PADDING, EDNS_OPT_TCP_KEEPALIVE, EdnsOption, NsecRecord, OptRecord,
@@ -388,6 +388,34 @@ pub fn decode_message_resilient(bytes: &[u8], mode: WireMode) -> Result<Message,
     decode_message_inner(bytes, mode, DecodeMode::Resilient)
 }
 
+/// Decode only the 12-byte header and single Question of a unicast truncated
+/// (`TC=1`) query response when full RR section decoding failed due to
+/// mid-section or mid-RR truncation (RFC 1035 §4.2.1, RFC 7766 §4, RFC 9250).
+///
+/// Returns `None` for [`WireMode::Multicast`], or unless `bytes` fits within
+/// [`MAX_DNS_MESSAGE_LEN`], carries `QR=1`, `TC=1`, `Opcode::Query`, and
+/// `QDCOUNT == 1`, and has a complete, syntactically valid Question section so
+/// callers can still enforce full RFC 5452 §9.1 / DNS 0x20 query matching
+/// before falling back to TCP or classifying a truncated stream response.
+pub fn decode_truncated_header_and_question(bytes: &[u8], mode: WireMode) -> Option<Message> {
+    if mode == WireMode::Multicast || bytes.len() > MAX_DNS_MESSAGE_LEN {
+        return None;
+    }
+    let header = decode_header(bytes).ok()?;
+    if !header.qr || !header.tc || header.opcode != Opcode::Query || header.qdcount != 1 {
+        return None;
+    }
+    let (question, _) = decode_question(bytes, HEADER_LEN, mode).ok()?;
+    Some(Message {
+        header,
+        questions: vec![question],
+        answers: Vec::new(),
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    })
+}
+
 /// Skip a wire-encoded DNS domain name starting at `cursor`, returning the
 /// offset immediately after the name (without decoding compression targets).
 fn skip_wire_name(bytes: &[u8], mut cursor: usize) -> Option<usize> {
@@ -412,9 +440,10 @@ fn skip_wire_name(bytes: &[u8], mut cursor: usize) -> Option<usize> {
     None
 }
 
-/// Skip one DNS resource-record header (name + 10-byte fixed header), returning
-/// `(rtype, rdata_start, rdata_end)` if bounded within `bytes`.
-fn skip_wire_rr_header(bytes: &[u8], cursor: usize) -> Option<(u16, usize, usize)> {
+/// Parse one DNS resource-record header (name + 10-byte fixed header),
+/// returning `(rtype, rdata_start, declared_rdata_end)` when the fixed header
+/// fits within `bytes` (even if RDATA itself was truncated past `bytes.len()`).
+fn parse_wire_rr_header(bytes: &[u8], cursor: usize) -> Option<(u16, usize, usize)> {
     let after_name = skip_wire_name(bytes, cursor)?;
     let rdata_start = after_name.checked_add(RR_FIXED_HEADER_LEN)?;
     if rdata_start > bytes.len() {
@@ -423,14 +452,21 @@ fn skip_wire_rr_header(bytes: &[u8], cursor: usize) -> Option<(u16, usize, usize
     let rtype = read_be_u16(bytes, after_name).ok()?;
     let rdlength = usize::from(read_be_u16(bytes, after_name + 8).ok()?);
     let rdata_end = rdata_start.checked_add(rdlength)?;
+    Some((rtype, rdata_start, rdata_end))
+}
+
+/// Skip one complete DNS resource record, returning `(rtype, rdata_start,
+/// rdata_end)` if bounded within `bytes`.
+fn skip_wire_rr_header(bytes: &[u8], cursor: usize) -> Option<(u16, usize, usize)> {
+    let (rtype, rdata_start, rdata_end) = parse_wire_rr_header(bytes, cursor)?;
     (rdata_end <= bytes.len()).then_some((rtype, rdata_start, rdata_end))
 }
 
 /// Zero-allocation bounded wire scanner checking whether ANY OPT pseudo-RR
 /// (`TYPE = 41`) in the Additional section carries `edns-tcp-keepalive`
 /// (`code = 11`, RFC 7828 / RFC 9250 §5.5.2), even if the message exceeds local
-/// RR caps, carries a duplicate OPT RR, sets `TC=1`, has truncated keepalive
-/// TLV data, or has malformed RDATA in another record.
+/// RR caps, carries a duplicate OPT RR, sets `TC=1`, is truncated mid-OPT, has
+/// truncated keepalive TLV data, or has malformed RDATA in another record.
 pub fn wire_has_edns_tcp_keepalive(bytes: &[u8]) -> bool {
     if bytes.len() < HEADER_LEN {
         return false;
@@ -474,12 +510,13 @@ pub fn wire_has_edns_tcp_keepalive(bytes: &[u8]) -> bool {
 
     let opt_rtype = RecordType::Opt.to_u16();
     for _ in 0..arcount {
-        let Some((rtype, rdata_start, rdata_end)) = skip_wire_rr_header(bytes, cursor) else {
+        let Some((rtype, rdata_start, declared_end)) = parse_wire_rr_header(bytes, cursor) else {
             return false;
         };
+        let scan_end = declared_end.min(bytes.len());
         if rtype == opt_rtype {
             let mut pos = rdata_start;
-            while rdata_end.saturating_sub(pos) >= 4 {
+            while scan_end.saturating_sub(pos) >= 4 {
                 let Ok(code) = read_be_u16(bytes, pos) else {
                     break;
                 };
@@ -492,13 +529,16 @@ pub fn wire_has_edns_tcp_keepalive(bytes: &[u8]) -> bool {
                 let Some(next_opt) = pos.checked_add(4).and_then(|p| p.checked_add(opt_len)) else {
                     break;
                 };
-                if next_opt > rdata_end {
+                if next_opt > scan_end {
                     break;
                 }
                 pos = next_opt;
             }
         }
-        cursor = rdata_end;
+        if declared_end > bytes.len() {
+            return false;
+        }
+        cursor = declared_end;
     }
     false
 }
@@ -1128,6 +1168,7 @@ fn decode_rdata(
                 Ok(svcb) => Ok(Rdata::Svcb(svcb)),
                 Err(_) if decode_mode == DecodeMode::Resilient => Ok(Rdata::MalformedSvcb {
                     rtype: RecordType::Svcb,
+                    data: packet[rdata_start..rdata_end].to_vec(),
                 }),
                 Err(err) => Err(err),
             }
@@ -1152,6 +1193,7 @@ fn decode_rdata(
                 Ok(svcb) => Ok(Rdata::Https(svcb)),
                 Err(_) if decode_mode == DecodeMode::Resilient => Ok(Rdata::MalformedSvcb {
                     rtype: RecordType::Https,
+                    data: packet[rdata_start..rdata_end].to_vec(),
                 }),
                 Err(err) => Err(err),
             }
@@ -1322,11 +1364,11 @@ fn encode_record(
             // TargetName to be encoded uncompressed.
             encode_svcb_rdata(svcb, out)?;
         }
-        Rdata::MalformedSvcb { rtype } => {
+        Rdata::MalformedSvcb { rtype, data } => {
             return Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
                 rtype: rtype.to_u16(),
                 expected: DnsRdataLengthExpectation::SvcbHeader,
-                actual: 0,
+                actual: data.len(),
             }));
         }
         Rdata::Unknown { data, .. } => {

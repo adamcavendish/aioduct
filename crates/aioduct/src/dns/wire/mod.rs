@@ -40,9 +40,9 @@ pub use header::{HEADER_LEN, Header, Opcode, Rcode, decode_header};
 pub use message::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, MAX_DNS_MESSAGE_LEN, MAX_MESSAGE_QUESTIONS, MAX_MESSAGE_RECORDS,
     Message, QueryOptions, build_query, collect_distinct_cnames, decode_message,
-    decode_message_resilient, encode_message, encode_message_compressed,
-    encode_message_with_block_padding, encode_query, find_closest_dname, validate_dname_synthesis,
-    wire_has_edns_tcp_keepalive,
+    decode_message_resilient, decode_truncated_header_and_question, encode_message,
+    encode_message_compressed, encode_message_with_block_padding, encode_query, find_closest_dname,
+    validate_dname_synthesis, wire_has_edns_tcp_keepalive,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use name::{Labels, MAX_COMPRESSION_HOPS, MAX_LABEL_LEN, MAX_NAME_WIRE_LEN, Name};
