@@ -18,7 +18,6 @@ use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Empty, Full, StreamBody};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[cfg(any(feature = "tokio", feature = "compio"))]
 use super::sealed::Sealed as _;
 use super::transport::{BoxFuture, HostForwardOptions, HostResponse};
 use super::*;

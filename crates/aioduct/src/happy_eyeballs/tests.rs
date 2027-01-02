@@ -539,40 +539,38 @@ fn delay_constants_match_rfc8305_bounds() {
     assert!(HAPPY_EYEBALLS_DELAY <= MAX_ATTEMPT_DELAY);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn connect_empty_addrs_errors() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-    let connector = TcpConnector;
-    let result = connect_happy_eyeballs::<TokioRuntime, TcpConnector>(&connector, &[], None).await;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    let connector = DevTcpConnector;
+    let result =
+        connect_happy_eyeballs::<DevPollRuntime, DevTcpConnector>(&connector, &[], None).await;
     let err = result.err().expect("should be an error");
     assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn connect_single_addr_succeeds() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-    let connector = TcpConnector;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    let connector = DevTcpConnector;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stream, connected_addr) =
-        connect_happy_eyeballs::<TokioRuntime, TcpConnector>(&connector, &[addr], None)
+        connect_happy_eyeballs::<DevPollRuntime, DevTcpConnector>(&connector, &[addr], None)
             .await
             .unwrap();
     assert_eq!(connected_addr, addr);
     drop(stream);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn connect_multi_addrs_first_succeeds() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-    let connector = TcpConnector;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    let connector = DevTcpConnector;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let good_addr = listener.local_addr().unwrap();
     let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let (stream, connected_addr) = connect_happy_eyeballs::<TokioRuntime, TcpConnector>(
+    let (stream, connected_addr) = connect_happy_eyeballs::<DevPollRuntime, DevTcpConnector>(
         &connector,
         &[good_addr, bad_addr],
         None,
@@ -583,15 +581,14 @@ async fn connect_multi_addrs_first_succeeds() {
     drop(stream);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn connect_multi_addrs_second_succeeds() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-    let connector = TcpConnector;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    let connector = DevTcpConnector;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let good_addr = listener.local_addr().unwrap();
     let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let (stream, connected_addr) = connect_happy_eyeballs::<TokioRuntime, TcpConnector>(
+    let (stream, connected_addr) = connect_happy_eyeballs::<DevPollRuntime, DevTcpConnector>(
         &connector,
         &[bad_addr, good_addr],
         None,
@@ -1509,7 +1506,6 @@ fn check_minimum_spacing<R: RuntimeCompletion>(
     );
 }
 
-#[cfg(any(feature = "tokio", feature = "compio"))]
 #[derive(Clone)]
 struct RecordDials<C> {
     inner: C,
@@ -1517,7 +1513,6 @@ struct RecordDials<C> {
     starts: std::sync::Arc<Mutex<Vec<MonoTime>>>,
 }
 
-#[cfg(any(feature = "tokio", feature = "compio"))]
 impl<C: Default> RecordDials<C> {
     fn new<R: RuntimeCompletion>() -> Self {
         Self {
@@ -1528,7 +1523,6 @@ impl<C: Default> RecordDials<C> {
     }
 }
 
-#[cfg(feature = "tokio")]
 impl<C: ConnectorSend> ConnectorSend for RecordDials<C> {
     type Stream = C::Stream;
     async fn connect(
@@ -1554,7 +1548,6 @@ impl<C: ConnectorLocal + Clone> ConnectorLocal for RecordDials<C> {
     }
 }
 
-#[cfg(any(feature = "tokio", feature = "compio"))]
 async fn stalled_dial_spacing<C, F: Future<Output = io::Result<(S, SocketAddr)>>, S>(
     connector: &RecordDials<C>,
     dial: F,
@@ -1573,7 +1566,6 @@ async fn stalled_dial_spacing<C, F: Future<Output = io::Result<(S, SocketAddr)>>
     );
 }
 
-#[cfg(any(feature = "tokio", feature = "compio"))]
 fn refused_loopback_addrs() -> [SocketAddr; 2] {
     let sockets = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
     sockets
@@ -1581,15 +1573,14 @@ fn refused_loopback_addrs() -> [SocketAddr; 2] {
         .map(|socket| socket.local_addr().unwrap())
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test(flavor = "current_thread")]
 async fn supervised_tcp_dials_stay_spaced_after_executor_stall() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-    let connector = RecordDials::<TcpConnector>::new::<TokioRuntime>();
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    let connector = RecordDials::<DevTcpConnector>::new::<DevPollRuntime>();
     let addrs = refused_loopback_addrs();
     stalled_dial_spacing(
         &connector,
-        connect_happy_eyeballs::<TokioRuntime, _>(&connector, &addrs, None),
+        connect_happy_eyeballs::<DevPollRuntime, _>(&connector, &addrs, None),
     )
     .await;
 }
@@ -1768,15 +1759,15 @@ fn local_observed_candidate_failure_keeps_the_original_error_source() {
     });
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn connect_all_fail() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-    let connector = TcpConnector;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    let connector = DevTcpConnector;
     let bad1: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let bad2: SocketAddr = "127.0.0.1:2".parse().unwrap();
     let result =
-        connect_happy_eyeballs::<TokioRuntime, TcpConnector>(&connector, &[bad1, bad2], None).await;
+        connect_happy_eyeballs::<DevPollRuntime, DevTcpConnector>(&connector, &[bad1, bad2], None)
+            .await;
     assert!(result.is_err());
 }
 
@@ -1897,32 +1888,33 @@ fn parent_cancellation_signals_compio_attempts() {
         ));
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn connect_single_addr_with_local_address() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-    let connector = TcpConnector;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    let connector = DevTcpConnector;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let local_ip: IpAddr = "127.0.0.1".parse().unwrap();
-    let result =
-        connect_happy_eyeballs::<TokioRuntime, TcpConnector>(&connector, &[addr], Some(local_ip))
-            .await;
+    let result = connect_happy_eyeballs::<DevPollRuntime, DevTcpConnector>(
+        &connector,
+        &[addr],
+        Some(local_ip),
+    )
+    .await;
     assert!(result.is_ok());
     let (_, connected_addr) = result.unwrap();
     assert_eq!(connected_addr, addr);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn connect_multi_with_local_address() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-    let connector = TcpConnector;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    let connector = DevTcpConnector;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let good_addr = listener.local_addr().unwrap();
     let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let local_ip: IpAddr = "127.0.0.1".parse().unwrap();
-    let result = connect_happy_eyeballs::<TokioRuntime, TcpConnector>(
+    let result = connect_happy_eyeballs::<DevPollRuntime, DevTcpConnector>(
         &connector,
         &[bad_addr, good_addr],
         Some(local_ip),
@@ -2119,16 +2111,15 @@ fn waiting_for_capacity_keeps_polling_the_viable_first_dial() {
 
 /// Tests the DeadlineReached path: first address is non-routable (hangs),
 /// so the happy-eyeballs timer fires and tries the second (good) address.
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn connect_deadline_reached_then_second_succeeds() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-    let connector = TcpConnector;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    let connector = DevTcpConnector;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let good_addr = listener.local_addr().unwrap();
     // TEST-NET-1: non-routable, connection will hang (triggers DeadlineReached)
     let hanging_addr: SocketAddr = "192.0.2.1:80".parse().unwrap();
-    let (stream, connected_addr) = connect_happy_eyeballs::<TokioRuntime, TcpConnector>(
+    let (stream, connected_addr) = connect_happy_eyeballs::<DevPollRuntime, DevTcpConnector>(
         &connector,
         &[hanging_addr, good_addr],
         None,

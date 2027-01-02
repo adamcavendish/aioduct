@@ -6,7 +6,7 @@ mod machine;
 mod policy;
 
 pub(super) use driver::{ProxyMode, configure_proxy_socket};
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
 pub(super) use handshake::PrefixedIo;
 #[cfg(test)]
 pub(super) use handshake::do_connect_handshake;

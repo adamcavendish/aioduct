@@ -1,16 +1,20 @@
 use super::*;
 use std::time::Duration;
 
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 #[tokio::test]
 async fn version_fallback_keeps_the_h1_first_byte_deadline_after_a_stale_checkout() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
     let (quic, h3_count) = version_fallback_peer().await;
     let (pooled, observer) = h1_closed_after_checkout().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (resolver, started, release) = stalled_origin_dns(listener.local_addr().unwrap());
-    let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let engine = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .observer(observer)
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::AltSvc)
@@ -30,12 +34,16 @@ async fn version_fallback_keeps_the_h1_first_byte_deadline_after_a_stale_checkou
         .connect_timeout(STALE_CONNECT)
         .first_byte_timeout(STALE_FIRST_BYTE)
         .timeout(Duration::from_secs(5));
-    check_parked_first_byte::<TokioRuntime, _>(get.send(), started, release, &listener).await;
+    check_parked_first_byte::<DevPollRuntime, _>(get.send(), started, release, &listener).await;
     assert_eq!(h3_count.requests(), 1);
     assert_eq!(engine.pool_stats().stale_reuse_retries, 1);
 }
 
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 fn advertise_quic(core: &Core, origin: &Uri, peer: std::net::SocketAddr) {
     let mut headers = http::HeaderMap::new();
     headers.insert(
@@ -45,7 +53,11 @@ fn advertise_quic(core: &Core, origin: &Uri, peer: std::net::SocketAddr) {
     core.cache_alt_svc(origin, &headers, std::time::Duration::ZERO);
 }
 
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 #[tokio::test]
 async fn version_fallback_exact_h1_return_expires_queued_and_assigned_dials() {
     for assigned in [false, true] {
@@ -58,9 +70,13 @@ async fn version_fallback_exact_h1_return_expires_queued_and_assigned_dials() {
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 async fn check_expired_h1_ticket(assigned: bool) {
-    use crate::runtime::TokioRuntime;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
     let (quic, h3) = version_fallback_peer().await;
     let (addr, _, tcp) = aioduct_test_server::tls::tls_server_with(
@@ -69,7 +85,7 @@ async fn check_expired_h1_ticket(assigned: bool) {
     )
     .await;
     let (mut pooled, observer) = h1_closed_after_checkout().await;
-    let engine = crate::TokioClient::builder()
+    let engine = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .observer(observer)
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::AltSvc)
@@ -88,7 +104,7 @@ async fn check_expired_h1_ticket(assigned: bool) {
     );
     let pool = &engine.inner.core.pool;
     let (dials, mut active) = pool.reserve_tcp(&auto).unwrap();
-    let (candidate, ticket, observe) = dials.start::<TokioRuntime>().await.unwrap();
+    let (candidate, ticket, observe) = dials.start::<DevPollRuntime>().await.unwrap();
     tokio::spawn(observe.run());
     let (lifetime, returned) = ticket.start().unwrap();
     returned.send(()).unwrap();
@@ -136,7 +152,11 @@ async fn check_expired_h1_ticket(assigned: bool) {
     assert_eq!(engine.pool_stats().waiters, 0);
 }
 
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 async fn poll_to_h1_queue(
     pool: &crate::pool::ConnectionPool<BoxBodySend>,
     mut request: std::pin::Pin<&mut impl Future>,

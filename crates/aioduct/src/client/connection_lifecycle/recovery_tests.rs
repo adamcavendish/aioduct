@@ -800,10 +800,14 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
     origin.await.unwrap();
 }
 
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 #[tokio::test]
 async fn version_fallback_redials_with_http11_when_the_borrowed_sender_goes_stale() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
     let (quic, h3_count) = version_fallback_peer().await;
     let (origin, _, tcp) = aioduct_test_server::tls::tls_server_with(
@@ -812,7 +816,7 @@ async fn version_fallback_redials_with_http11_when_the_borrowed_sender_goes_stal
     )
     .await;
     let (pooled, observer) = h1_closed_after_checkout().await;
-    let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let engine = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .observer(observer)
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::AltSvc)
@@ -851,7 +855,11 @@ async fn version_fallback_redials_with_http11_when_the_borrowed_sender_goes_stal
     );
 }
 
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 async fn version_fallback_peer() -> (std::net::SocketAddr, aioduct_test_server::ConnectionCounter) {
     let (quic, _, h3_count) = aioduct_test_server::h3::h3_server_streaming_with_transport(
         Arc::new(aioduct_test_server::h3::TransportConfig::default()),

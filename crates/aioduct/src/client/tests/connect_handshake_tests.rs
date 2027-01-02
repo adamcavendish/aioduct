@@ -232,7 +232,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
 mod tokio_tests {
     use std::cell::Cell;
     use std::pin::Pin;
@@ -272,7 +272,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
+        let stream = aioduct_test_server::TokioIo::new(client_io);
         do_connect_handshake(stream, &proxy, "target.example.com:443")
             .await
             .map(|_| ())
@@ -302,7 +302,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
+        let stream = aioduct_test_server::TokioIo::new(client_io);
         let result = do_connect_handshake(stream, &proxy, &target).await;
         assert!(result.is_ok(), "handshake should succeed");
     }
@@ -353,7 +353,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
+        let stream = aioduct_test_server::TokioIo::new(client_io);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             do_connect_handshake(stream, &proxy, "target.example.com:443"),
@@ -383,7 +383,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
+        let stream = aioduct_test_server::TokioIo::new(client_io);
         let (stream, leftover) = do_connect_handshake(stream, &proxy, "target.example.com:443")
             .await
             .unwrap();
@@ -450,7 +450,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
+        let stream = aioduct_test_server::TokioIo::new(client_io);
         let (stream, leftover) = do_connect_handshake(stream, &proxy, "target.example.com:443")
             .await
             .unwrap();
@@ -488,7 +488,7 @@ mod tokio_tests {
             });
 
             let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-            let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
+            let stream = aioduct_test_server::TokioIo::new(client_io);
             let (stream, leftover) = do_connect_handshake(stream, &proxy, "target.example.com:443")
                 .await
                 .unwrap();
@@ -540,7 +540,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
+        let stream = aioduct_test_server::TokioIo::new(client_io);
         let result = do_connect_handshake(stream, &proxy, &target).await;
         assert!(result.is_err());
         let err = format!("{}", result.err().unwrap());
@@ -561,7 +561,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
+        let stream = aioduct_test_server::TokioIo::new(client_io);
         let result = do_connect_handshake(stream, &proxy, &target).await;
         assert!(result.is_err());
     }
@@ -589,7 +589,7 @@ mod tokio_tests {
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080")
             .unwrap()
             .basic_auth("user", "pass");
-        let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
+        let stream = aioduct_test_server::TokioIo::new(client_io);
         let result = do_connect_handshake(stream, &proxy, &target).await;
         assert!(result.is_ok());
     }

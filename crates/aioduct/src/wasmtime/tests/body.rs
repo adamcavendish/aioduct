@@ -996,9 +996,11 @@ async fn wasi_body_error_mapping_preserves_hyper_wrapped_error() {
     assert!(matches!(err, ErrorCode::ConnectionWriteTimeout));
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 #[tokio::test]
 async fn wasi_h2_streaming_body_error_limit_and_trailer_rejections_preserve_error_codes() {
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+
     let (addr, cert, counter) = aioduct_test_server::tls::tls_h2_server_with(|req| async move {
         assert_eq!(req.version(), http::Version::HTTP_2);
         let _ = req.into_body().collect().await;
@@ -1007,7 +1009,7 @@ async fn wasi_h2_streaming_body_error_limit_and_trailer_rejections_preserve_erro
     .await;
 
     let origin = format!("https://localhost:{}", addr.port());
-    let transport = crate::TokioClient::builder()
+    let transport = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::new(
             aioduct_test_server::tls::make_client_config(&cert),
         ))

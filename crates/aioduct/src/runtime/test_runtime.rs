@@ -1,7 +1,8 @@
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -9,7 +10,9 @@ use aioduct_test_server::TokioIo;
 
 use crate::error::AioductError;
 use crate::mode::SendMode;
-use crate::runtime::{ConnectorSend, RuntimeCompletion, RuntimePoll, TransportLifetime};
+use crate::runtime::{
+    BlockingRuntime, ConnectorSend, RuntimeCompletion, RuntimePoll, TransportLifetime,
+};
 
 /// Crate-internal `RuntimePoll` implementation backed by `dev-dependencies`'s
 /// `tokio`, allowing native unit tests to drive real in-process loopback peers
@@ -61,6 +64,36 @@ impl RuntimeCompletion for DevPollRuntime {
 impl RuntimePoll for DevPollRuntime {
     fn spawn_send<F: Future<Output = ()> + Send + 'static>(future: F) {
         tokio::spawn(future);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DevBlockingSession(Arc<(tokio::runtime::Runtime, Mutex<()>)>);
+
+impl BlockingRuntime for DevPollRuntime {
+    type Session = DevBlockingSession;
+
+    fn new_session() -> Result<Self::Session, AioductError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(AioductError::from)?;
+        Ok(DevBlockingSession(Arc::new((runtime, Mutex::new(())))))
+    }
+
+    fn block_on_session<F: Future>(
+        session: &Self::Session,
+        future: F,
+    ) -> Result<F::Output, AioductError> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(AioductError::BlockingInAsyncRuntime);
+        }
+        let _guard = session
+            .0
+            .1
+            .lock()
+            .map_err(|_| AioductError::BlockingSessionPoisoned)?;
+        Ok(session.0.0.block_on(future))
     }
 }
 
@@ -118,22 +151,49 @@ impl crate::runtime::SocketConfig for DevTcpStream {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DevTcpConnector;
 
+async fn connect_dev_tcp(
+    addr: SocketAddr,
+    local: Option<IpAddr>,
+    mut lifetime: TransportLifetime,
+) -> io::Result<crate::runtime::tcp_transport::TcpTransport<DevTcpStream>> {
+    let dial = async {
+        let stream = if let Some(local) = local {
+            let socket = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            socket.bind(SocketAddr::new(local, 0))?;
+            socket.connect(addr).await?
+        } else {
+            tokio::net::TcpStream::connect(addr).await?
+        };
+        let _ = stream.set_nodelay(true);
+        Ok(DevTcpStream(TokioIo::new(stream)))
+    };
+    let result = crate::timeout::race_deadline(dial, lifetime.close_requested())
+        .await
+        .unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into()));
+    crate::runtime::tcp_transport::TcpTransport::connected(result, lifetime)
+}
+
 impl ConnectorSend for DevTcpConnector {
     type Stream = crate::runtime::tcp_transport::TcpTransport<DevTcpStream>;
 
     async fn connect(
         &self,
         addr: SocketAddr,
-        mut lifetime: TransportLifetime,
+        lifetime: TransportLifetime,
     ) -> io::Result<Self::Stream> {
-        let dial = async {
-            let stream = tokio::net::TcpStream::connect(addr).await?;
-            let _ = stream.set_nodelay(true);
-            Ok(DevTcpStream(TokioIo::new(stream)))
-        };
-        let result = crate::timeout::race_deadline(dial, lifetime.close_requested())
-            .await
-            .unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into()));
-        crate::runtime::tcp_transport::TcpTransport::connected(result, lifetime)
+        connect_dev_tcp(addr, None, lifetime).await
+    }
+
+    async fn connect_bound(
+        &self,
+        addr: SocketAddr,
+        local: IpAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        connect_dev_tcp(addr, Some(local), lifetime).await
     }
 }

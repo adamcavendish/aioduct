@@ -14,9 +14,8 @@ use crate::endpoint_discovery::membership::NextRefresh;
 use crate::observer::{EndpointEventKind, EndpointRecorder, NoopObserver};
 use crate::pool::{TcpAdmission, TcpReuse};
 use crate::runtime::EndpointAnswers;
-#[cfg(feature = "tokio")]
-use crate::runtime::TokioRuntime;
 use crate::runtime::fake::FakeRuntime;
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 use crate::{
     AddressFamily, EndpointAnswer, EndpointDiscoveryErrorKind, EndpointFamilies, EndpointOutcome,
     EndpointPlan, EndpointQuery, EndpointScope, EndpointSelection, NoEndpointsReason,
@@ -889,11 +888,10 @@ fn endpoint_callbacks_can_read_discovery_and_pool_state_during_refresh() {
     });
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn tokio_logical_timeout_drops_a_resolver_that_ignores_its_deadline() {
     let (resolver, calls) = script();
-    let client = crate::TokioClient::builder()
+    let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .resolver(resolver)
         .client_side_load_balancing(Default::default())
         .build()
@@ -922,7 +920,6 @@ async fn tokio_logical_timeout_drops_a_resolver_that_ignores_its_deadline() {
     );
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_refresh_rechecks_the_proxy_before_the_first_resolver_call() {
     let (resolver, calls) = script();
@@ -931,7 +928,7 @@ async fn tokio_refresh_rechecks_the_proxy_before_the_first_resolver_call() {
         (!first.swap(false, Ordering::AcqRel))
             .then(|| ProxyConfig::http("http://proxy.test:8080").unwrap())
     });
-    let client = crate::TokioClient::builder()
+    let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .resolver(resolver)
         .proxy_settings(settings)
         .client_side_load_balancing(Default::default())
@@ -947,11 +944,10 @@ async fn tokio_refresh_rechecks_the_proxy_before_the_first_resolver_call() {
     assert!(calls.is_empty());
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
     let (resolver, calls) = script();
-    let client = crate::TokioClient::builder()
+    let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .resolver(resolver)
         .client_side_load_balancing(Default::default())
         .build()
@@ -972,7 +968,7 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
         })
     ));
     let origin = origin(client.inner.discovery.as_ref().unwrap());
-    paused::<TokioRuntime, _, _>(&origin).await;
+    paused::<DevPollRuntime, _, _>(&origin).await;
     origin.state.lock().machine.reset_schedule();
     let mut refresh = Box::pin(client.inner.discover(&uri, DispatchDeadline::default()));
     assert!(refresh.as_mut().now_or_never().is_none());
@@ -989,11 +985,10 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
             reason: NoEndpointsReason::ConfirmedEmpty
         })
     ));
-    paused::<TokioRuntime, _, _>(&origin).await;
+    paused::<DevPollRuntime, _, _>(&origin).await;
     assert!(origin.state.lock().machine.table().confirmed_empty());
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_immediately_due_refresh_yields_before_another_round() {
     struct Immediate(Arc<std::sync::atomic::AtomicUsize>);
@@ -1014,7 +1009,7 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
     }
 
     let count = Arc::default();
-    let client = crate::TokioClient::builder()
+    let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .resolver(Immediate(Arc::clone(&count)))
         .client_side_load_balancing(
             ClientSideLoadBalancingConfig::default().min_refresh_interval(Duration::from_nanos(1)),
@@ -1023,7 +1018,7 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
         .unwrap();
     let uri = uri();
     let driver = Mutex::new(None);
-    let mut first = Box::pin(client.inner.core.discover::<TokioRuntime, _>(
+    let mut first = Box::pin(client.inner.core.discover::<DevPollRuntime, _>(
         client.inner.discovery.as_ref(),
         &uri,
         DispatchDeadline::default(),
@@ -1031,7 +1026,7 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
     ));
     assert!(first.as_mut().now_or_never().is_none());
     let task = driver.lock().take().unwrap();
-    let mut task = pin!(task.run::<TokioRuntime>(|_, _| false));
+    let mut task = pin!(task.run::<DevPollRuntime>(|_, _| false));
     assert!(task.as_mut().now_or_never().is_none());
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert_eq!(addresses(&first.await.unwrap().unwrap()), [address(1)]);

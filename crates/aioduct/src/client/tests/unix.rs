@@ -92,10 +92,14 @@ async fn smol_unix_dial_inside_tokio_releases_the_only_connection_slot() {
     (&mut peer.task).await.unwrap();
 }
 
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol"),
+    feature = "http3",
+    feature = "rustls"
+))]
 #[tokio::test]
 async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
-    use crate::runtime::{TokioRuntime, tokio_rt::TcpConnector};
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
     use crate::tls::{Certificate, RustlsConnector};
     use std::sync::Arc;
 
@@ -103,7 +107,7 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
     let dns = Arc::new(AtomicUsize::new(0));
     let builder = || {
         let lookups = dns.clone();
-        HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
             .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
                 cert.to_vec(),
             )]))
