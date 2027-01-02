@@ -122,7 +122,7 @@ const RESET_STREAM_TTL: Duration = Duration::from_secs(30);
 
 /// State of the server's initial RFC 9113 §3.4 `SETTINGS` connection preface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PrefaceState {
+pub enum PrefaceState {
     /// Waiting for the server's initial non-ACK `SETTINGS` frame.
     Pending,
     /// Server delivered a complete, valid initial `SETTINGS` frame at `observed_at`.
@@ -145,7 +145,7 @@ pub(crate) struct RemoteGoAway {
 
 /// Terminal connection fault produced by the protocol state machine.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ConnectionFault {
+pub enum ConnectionFault {
     /// Remote peer sent a fatal non-`NO_ERROR` `GOAWAY` or closed after `GOAWAY`.
     RemoteGoAway {
         last_stream_id: u32,
@@ -165,7 +165,7 @@ pub(crate) enum ConnectionFault {
 
 /// Stream-level failure delivered to the owning stream consumer.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum StreamFault {
+pub enum StreamFault {
     /// Peer sent `GOAWAY` with `last_stream_id < stream_id`: provably
     /// unprocessed by the server per RFC 9113 §6.8.
     UnprocessedGoAway {
@@ -193,7 +193,7 @@ pub(crate) enum StreamFault {
 
 /// High-level events emitted by [`ClientConnection`] to its transport driver.
 #[derive(Clone, Debug)]
-pub(crate) enum ClientEvent {
+pub enum ClientEvent {
     /// Initial server `SETTINGS` preface was accepted at `observed_at`.
     PrefaceConfirmed { observed_at: MonoTime },
     /// Extended CONNECT capability changed (`Disabled`, `Enabled`, or `Invalid`).
@@ -240,7 +240,7 @@ pub(crate) enum ClientEvent {
 
 /// Rejection when attempting to open a new stream synchronously.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum OpenStreamRejection {
+pub enum OpenStreamRejection {
     /// Peer's `SETTINGS_MAX_CONCURRENT_STREAMS` is currently saturated.
     ConcurrencyLimit,
     /// Connection is no longer accepting new streams (`GOAWAY`, stream ID
@@ -663,14 +663,14 @@ impl RecentlyResetStreams {
 /// across arbitrary raw chunks and same-frame flushes.
 #[cfg(feature = "__fuzz")]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FuzzPeerWireEvent {
-    pub(crate) wire_offset: usize,
-    pub(crate) kind: FuzzPeerWireEventKind,
+pub struct FuzzPeerWireEvent {
+    pub wire_offset: usize,
+    pub kind: FuzzPeerWireEventKind,
 }
 
 #[cfg(feature = "__fuzz")]
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum FuzzPeerWireEventKind {
+pub enum FuzzPeerWireEventKind {
     MaxFrameSize(u32),
     HeaderTableSize(usize),
     InitialWindowSize(u32),
@@ -679,7 +679,7 @@ pub(crate) enum FuzzPeerWireEventKind {
 }
 
 /// Sans-IO RFC 9113 HTTP/2 client connection state machine.
-pub(crate) struct ClientConnection {
+pub struct ClientConnection {
     local: LocalSettings,
     peer: PeerSettings,
     preface: PrefaceState,
@@ -719,7 +719,7 @@ impl ClientConnection {
     /// Create a new client HTTP/2 connection and immediately enqueue the
     /// 24-byte client preface, initial `SETTINGS`, and any connection
     /// `WINDOW_UPDATE` needed above 65,535 octets.
-    pub(crate) fn new(local: LocalSettings, now: MonoTime) -> Self {
+    pub fn new(local: LocalSettings, now: MonoTime) -> Self {
         let mut out_buf = BytesMut::with_capacity(256);
         out_buf.extend_from_slice(CLIENT_PREFACE);
         let wire_settings = local.initial_wire_entries();
@@ -781,7 +781,7 @@ impl ClientConnection {
         }
     }
 
-    pub(crate) fn preface_state(&self) -> PrefaceState {
+    pub fn preface_state(&self) -> PrefaceState {
         self.preface
     }
 
@@ -791,83 +791,83 @@ impl ClientConnection {
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn active_stream_count(&self) -> usize {
+    pub fn active_stream_count(&self) -> usize {
         self.streams.len()
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn set_next_stream_id_for_test(&mut self, next_stream_id: u32) {
+    pub fn set_next_stream_id_for_test(&mut self, next_stream_id: u32) {
         self.next_stream_id = next_stream_id;
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn conn_send_window_raw(&self) -> i64 {
+    pub fn conn_send_window_raw(&self) -> i64 {
         self.conn_send_window.available_raw()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn conn_recv_window_remaining(&self) -> u32 {
+    pub fn conn_recv_window_remaining(&self) -> u32 {
         self.conn_recv_window.remaining()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn conn_recv_window_unreleased(&self) -> u64 {
+    pub fn conn_recv_window_unreleased(&self) -> u64 {
         self.conn_recv_window.unreleased()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn stream_send_window_raw(&self, stream_id: u32) -> Option<i64> {
+    pub fn stream_send_window_raw(&self, stream_id: u32) -> Option<i64> {
         self.streams
             .get(&stream_id)
             .map(|s| s.send_window.available_raw())
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn stream_recv_window_remaining(&self, stream_id: u32) -> Option<u32> {
+    pub fn stream_recv_window_remaining(&self, stream_id: u32) -> Option<u32> {
         self.streams
             .get(&stream_id)
             .map(|s| s.recv_window.remaining())
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn active_stream_ids(&self) -> Vec<u32> {
+    pub fn active_stream_ids(&self) -> Vec<u32> {
         self.streams.keys().copied().collect()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn remote_goaway_last_stream_id(&self) -> Option<u32> {
+    pub fn remote_goaway_last_stream_id(&self) -> Option<u32> {
         self.remote_goaway.as_ref().map(|g| g.last_stream_id)
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn pending_continuation_count(&self) -> usize {
+    pub fn pending_continuation_count(&self) -> usize {
         self.pending_headers
             .as_ref()
             .map_or(0, |p| p.continuation_count)
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn pending_control_responses(&self) -> usize {
+    pub fn pending_control_responses(&self) -> usize {
         self.pending_control_watermarks.len()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn non_productive_frames(&self) -> usize {
+    pub fn non_productive_frames(&self) -> usize {
         self.non_productive_frames
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn recently_reset_len(&self) -> usize {
+    pub fn recently_reset_len(&self) -> usize {
         self.recently_reset.len()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn peer_max_frame_size(&self) -> u32 {
+    pub fn peer_max_frame_size(&self) -> u32 {
         self.peer.max_frame_size
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn drain_fuzz_wire_events(&mut self) -> Vec<FuzzPeerWireEvent> {
+    pub fn drain_fuzz_wire_events(&mut self) -> Vec<FuzzPeerWireEvent> {
         std::mem::take(&mut self.fuzz_wire_events)
     }
 
@@ -879,7 +879,7 @@ impl ClientConnection {
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn next_stream_id(&self) -> u32 {
+    pub fn next_stream_id(&self) -> u32 {
         self.next_stream_id
     }
 
@@ -888,13 +888,13 @@ impl ClientConnection {
         (self.in_buf.capacity(), self.out_buf.capacity())
     }
 
-    pub(crate) fn is_terminated(&self) -> bool {
+    pub fn is_terminated(&self) -> bool {
         self.terminal.is_some()
     }
 
     /// True if the connection is still eligible to open new client streams
     /// (ignoring transient `MAX_CONCURRENT_STREAMS` saturation).
-    pub(crate) fn is_accepting_streams(&self) -> bool {
+    pub fn is_accepting_streams(&self) -> bool {
         self.terminal.is_none()
             && self.remote_goaway.is_none()
             && !self.graceful_shutdown
@@ -975,7 +975,7 @@ impl ClientConnection {
         self.streams.get(&stream_id).map_or(0, |s| s.send_buffered)
     }
 
-    pub(crate) fn has_outgoing_bytes(&self) -> bool {
+    pub fn has_outgoing_bytes(&self) -> bool {
         !self.out_buf.is_empty()
     }
 
@@ -995,7 +995,7 @@ impl ClientConnection {
     /// Reset a stream locally after an upload body error without emitting a
     /// duplicate `Cancelled` event (the driver delivers the isolated body error
     /// directly).
-    pub(crate) fn reset_stream_for_upload_error(&mut self, stream_id: u32, now: MonoTime) {
+    pub fn reset_stream_for_upload_error(&mut self, stream_id: u32, now: MonoTime) {
         if self.terminal.is_some() {
             return;
         }
@@ -1007,12 +1007,12 @@ impl ClientConnection {
     }
 
     /// Inspect buffered outgoing wire bytes waiting to be written to the socket.
-    pub(crate) fn outgoing_bytes(&self) -> &[u8] {
+    pub fn outgoing_bytes(&self) -> &[u8] {
         &self.out_buf
     }
 
     /// Advance the outgoing wire buffer after `n` bytes were written to the socket.
-    pub(crate) fn advance_outgoing(&mut self, n: usize) {
+    pub fn advance_outgoing(&mut self, n: usize) {
         let take = n.min(self.out_buf.len());
         if take == self.out_buf.len() {
             // Clearing on full drain keeps `BytesMut`'s base pointer pinned so
@@ -1038,7 +1038,7 @@ impl ClientConnection {
     }
 
     /// Pop the next protocol event emitted by the state machine.
-    pub(crate) fn poll_event(&mut self) -> Option<ClientEvent> {
+    pub fn poll_event(&mut self) -> Option<ClientEvent> {
         self.events.pop_front()
     }
 
@@ -1069,7 +1069,7 @@ impl ClientConnection {
     }
 
     /// Earliest timer deadline needed by keep-alive PING logic.
-    pub(crate) fn next_deadline(&self) -> Option<MonoTime> {
+    pub fn next_deadline(&self) -> Option<MonoTime> {
         if self.terminal.is_some() {
             return None;
         }
@@ -1077,7 +1077,7 @@ impl ClientConnection {
     }
 
     /// Drive keep-alive timers at `now`.
-    pub(crate) fn handle_timeout(&mut self, now: MonoTime) {
+    pub fn handle_timeout(&mut self, now: MonoTime) {
         if self.terminal.is_some() {
             return;
         }
@@ -1095,7 +1095,7 @@ impl ClientConnection {
 
     /// Open a new client stream, encode its request `HEADERS` (and any
     /// `CONTINUATION` frames), and return its allocated odd stream ID.
-    pub(crate) fn open_stream(
+    pub fn open_stream(
         &mut self,
         request: &Request<()>,
         end_stream: bool,
@@ -1262,7 +1262,7 @@ impl ClientConnection {
     /// Queue outgoing `DATA` bytes (and optional `end_stream`) on an open stream
     /// and immediately frame ready bytes into `out_buf`.
     #[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
-    pub(crate) fn send_data(&mut self, stream_id: u32, data: Bytes, end_stream: bool) {
+    pub fn send_data(&mut self, stream_id: u32, data: Bytes, end_stream: bool) {
         if self.queue_data(stream_id, data, end_stream).is_ok() {
             self.flush_outgoing_data();
         }
@@ -1312,7 +1312,7 @@ impl ClientConnection {
     /// Queue outgoing request trailers (implicitly sets `END_STREAM`) on an
     /// open stream and immediately flush ready bytes into `out_buf`.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn send_trailers(
+    pub fn send_trailers(
         &mut self,
         stream_id: u32,
         trailers: HeaderMap,
@@ -1324,7 +1324,7 @@ impl ClientConnection {
 
     /// Locally cancel/reset a stream (sending `RST_STREAM(reason)` and tracking
     /// the stream ID in the late-frame tolerance window).
-    pub(crate) fn reset_stream(&mut self, stream_id: u32, reason: Reason, now: MonoTime) {
+    pub fn reset_stream(&mut self, stream_id: u32, reason: Reason, now: MonoTime) {
         if self.terminal.is_some() {
             return;
         }
@@ -1382,7 +1382,7 @@ impl ClientConnection {
     /// thresholds are met) and advance BDP estimation from real consumption
     /// rather than wire arrival.
     #[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
-    pub(crate) fn release_recv_capacity(&mut self, stream_id: u32, bytes: u32, now: MonoTime) {
+    pub fn release_recv_capacity(&mut self, stream_id: u32, bytes: u32, now: MonoTime) {
         if bytes == 0 || self.terminal.is_some() {
             return;
         }
@@ -1403,13 +1403,13 @@ impl ClientConnection {
     }
 
     /// Stop accepting new streams and close gracefully once all active streams finish.
-    pub(crate) fn begin_graceful_shutdown(&mut self) {
+    pub fn begin_graceful_shutdown(&mut self) {
         self.graceful_shutdown = true;
         self.maybe_finish_graceful_shutdown();
     }
 
     /// Feed raw bytes read from the transport at `now` into the protocol engine.
-    pub(crate) fn feed_bytes(&mut self, mut bytes: &[u8], now: MonoTime) {
+    pub fn feed_bytes(&mut self, mut bytes: &[u8], now: MonoTime) {
         if self.terminal.is_some() || bytes.is_empty() {
             return;
         }
@@ -1536,7 +1536,7 @@ impl ClientConnection {
     }
 
     /// Notify the protocol engine that the peer closed its write side (EOF) at `now`.
-    pub(crate) fn feed_eof(&mut self, now: MonoTime) {
+    pub fn feed_eof(&mut self, now: MonoTime) {
         if self.terminal.is_some() {
             return;
         }

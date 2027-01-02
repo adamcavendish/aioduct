@@ -36,7 +36,7 @@ enum H2RecvBodyInner {
 /// Unconditionally `Send + Sync + Unpin + 'static` across both `SendMode` and
 /// `LocalMode`. Releasing each chunk returns flow-control credit to the
 /// connection driver, and dropping an unread body cancels the stream.
-pub(crate) struct H2RecvBody {
+pub struct H2RecvBody {
     inner: H2RecvBodyInner,
 }
 
@@ -69,7 +69,7 @@ impl H2RecvBody {
 
     /// Detached empty body used for `HEADERS(END_STREAM)` and `2xx CONNECT`
     /// responses where no streaming [`StreamChannel`] body is needed.
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             inner: H2RecvBodyInner::Empty,
         }

@@ -25,15 +25,15 @@ const HEADER_FIELD_OVERHEAD: usize = 32;
 
 /// Metadata extracted from a validated incoming response `HEADERS` block.
 #[derive(Clone, Debug)]
-pub(crate) struct DecodedResponseHead {
-    pub(crate) status: StatusCode,
-    pub(crate) headers: HeaderMap,
-    pub(crate) content_length: Option<u64>,
+pub struct DecodedResponseHead {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub content_length: Option<u64>,
 }
 
 /// Rejection while decoding an incoming response header or trailer block.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum HeaderBlockRejection {
+pub enum HeaderBlockRejection {
     /// Connection-wide HPACK compression error (`COMPRESSION_ERROR`).
     Compression(&'static str),
     /// Decoded header block exceeded `SETTINGS_MAX_HEADER_LIST_SIZE`.
@@ -45,7 +45,7 @@ pub(crate) enum HeaderBlockRejection {
 /// Caller-known outgoing request body framing passed to
 /// [`encode_request_headers`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OutgoingBodyLength {
+pub enum OutgoingBodyLength {
     /// Exact byte length known ahead of time; validates any surviving explicit
     /// `Content-Length` and synthesizes one when absent (if non-zero or for
     /// payload-bearing methods).
@@ -62,7 +62,7 @@ pub(crate) enum OutgoingBodyLength {
 
 impl OutgoingBodyLength {
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) const fn from_exact(exact_body_len: Option<u64>) -> Self {
+    pub const fn from_exact(exact_body_len: Option<u64>) -> Self {
         match exact_body_len {
             Some(len) => Self::Exact(len),
             None => Self::Streaming,
@@ -72,7 +72,7 @@ impl OutgoingBodyLength {
 
 /// Encode an outgoing HTTP/2 request header block into `out` using `encoder`,
 /// returning any validated wire `Content-Length` bound to the request body.
-pub(crate) fn encode_request_headers(
+pub fn encode_request_headers(
     encoder: &mut Encoder,
     request: &Request<()>,
     body_length: OutgoingBodyLength,
@@ -434,7 +434,7 @@ pub(crate) fn encode_validated_request_trailers(
 /// Encode outgoing HTTP/2 request trailers into `out` after validating them
 /// against [`H2H3FieldPolicy`] and `peer_max_header_list_size`.
 #[cfg(any(test, feature = "__fuzz"))]
-pub(crate) fn encode_request_trailers(
+pub fn encode_request_trailers(
     encoder: &mut Encoder,
     trailers: &HeaderMap,
     peer_max_header_list_size: Option<u32>,
@@ -447,7 +447,7 @@ pub(crate) fn encode_request_trailers(
 
 /// Decode and strictly validate an incoming HTTP/2 response `HEADERS` block
 /// (RFC 9113 §§8.1–8.3).
-pub(crate) fn decode_response_headers(
+pub fn decode_response_headers(
     decoder: &mut Decoder,
     block: &[u8],
     max_header_list_size: usize,
@@ -730,7 +730,7 @@ fn apply_response_header_field(
 }
 
 /// Decode and strictly validate an incoming HTTP/2 response trailer block.
-pub(crate) fn decode_response_trailers(
+pub fn decode_response_trailers(
     decoder: &mut Decoder,
     block: &[u8],
     max_header_list_size: usize,
@@ -805,7 +805,7 @@ fn apply_response_trailer_field(
 }
 
 /// Convert a [`DecodedResponseHead`] into an `http::Response<()>`.
-pub(crate) fn build_response_head(decoded: DecodedResponseHead) -> Response<()> {
+pub fn build_response_head(decoded: DecodedResponseHead) -> Response<()> {
     let mut response = Response::new(());
     *response.status_mut() = decoded.status;
     *response.version_mut() = Version::HTTP_2;

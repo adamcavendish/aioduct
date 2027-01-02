@@ -15,7 +15,7 @@ use crate::h2_proto::frame::Reason;
 /// Transport-level evidence indicating whether a failed HTTP/2 request is
 /// guaranteed not to have been processed by the remote server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum H2ReplayEvidence {
+pub enum H2ReplayEvidence {
     /// RFC 9113 §6.8 (`GOAWAY` with `stream_id > last_stream_id`) or §8.7
     /// (`RST_STREAM(REFUSED_STREAM)`), or pre-submit rejection before any
     /// stream was opened.
@@ -25,7 +25,7 @@ pub(crate) enum H2ReplayEvidence {
 }
 
 /// Private conversion from a request body's error type into [`AioductError`].
-pub(crate) trait IntoH2BodyError {
+pub trait IntoH2BodyError {
     fn into_h2_body_error(self) -> AioductError;
 }
 
@@ -45,14 +45,14 @@ impl IntoH2BodyError for Infallible {
 
 /// Isolate an outgoing request body stream error so upstream transport failures
 /// never poison downstream HTTP/2 connection health or replay classification.
-pub(crate) fn isolate_upload_error<E: IntoH2BodyError>(error: E) -> AioductError {
+pub fn isolate_upload_error<E: IntoH2BodyError>(error: E) -> AioductError {
     isolate_request_body_error(error.into_h2_body_error())
 }
 
 /// Convert a socket-level [`std::io::Error`] from an HTTP/2 connection into a
 /// value-typed [`AioductError`], extracting wrapped `rustls::Error` into
 /// [`AioductError::Tls`] and preserving HTTP transport I/O classification.
-pub(crate) fn map_io_error(error: &io::Error) -> AioductError {
+pub fn map_io_error(error: &io::Error) -> AioductError {
     match AioductError::from_io_ref(error) {
         AioductError::Io(io_err) => AioductError::HttpProtocol(HttpProtocolError::Io {
             kind: io_err.kind(),
@@ -64,7 +64,7 @@ pub(crate) fn map_io_error(error: &io::Error) -> AioductError {
 }
 
 /// Convert a connection-level protocol fault into a structured [`AioductError`].
-pub(crate) fn map_connection_fault(fault: &ConnectionFault) -> AioductError {
+pub fn map_connection_fault(fault: &ConnectionFault) -> AioductError {
     match fault {
         ConnectionFault::RemoteGoAway {
             last_stream_id,
@@ -109,7 +109,7 @@ pub(crate) fn map_connection_fault(fault: &ConnectionFault) -> AioductError {
 
 /// Convert a stream-level protocol fault into a structured [`AioductError`] and
 /// optional [`H2ReplayEvidence`].
-pub(crate) fn map_stream_fault(
+pub fn map_stream_fault(
     fault: &StreamFault,
     transport_error: Option<&AioductError>,
     awaiting_body: bool,
@@ -201,7 +201,7 @@ pub(crate) fn map_stream_fault(
 
 /// Convert an [`AioductError`] into a [`std::io::Error`] suitable for returning
 /// from `H2UpgradeIo`'s `Read`/`Write` methods.
-pub(crate) fn aioduct_error_to_io(error: &AioductError) -> io::Error {
+pub fn aioduct_error_to_io(error: &AioductError) -> io::Error {
     match error.unwrap_context() {
         AioductError::HttpProtocol(HttpProtocolError::Io { kind, message, .. }) => {
             io::Error::new(*kind, message.clone())
@@ -220,7 +220,7 @@ pub(crate) fn aioduct_error_to_io(error: &AioductError) -> io::Error {
 
 /// Default connection-closed error used when a request cannot be submitted to a
 /// terminated HTTP/2 driver without a more specific cause.
-pub(crate) fn connection_closed_error() -> AioductError {
+pub fn connection_closed_error() -> AioductError {
     AioductError::HttpProtocol(HttpProtocolError::ConnectionClosed {
         message: "HTTP/2 connection closed".to_owned(),
     })

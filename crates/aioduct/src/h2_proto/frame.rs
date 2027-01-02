@@ -9,44 +9,44 @@ use bytes::{BufMut, BytesMut};
 use crate::http2::Http2Config;
 
 /// Length of an HTTP/2 frame header in octets (RFC 9113 §4.1).
-pub(crate) const FRAME_HEADER_LEN: usize = 9;
+pub const FRAME_HEADER_LEN: usize = 9;
 
 /// Length of a single `SETTINGS` parameter entry in octets (RFC 9113 §6.5.1).
 pub(crate) const SETTING_ENTRY_LEN: usize = 6;
 
 /// Client HTTP/2 connection preface magic string (RFC 9113 §3.4).
-pub(crate) const CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub const CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// Maximum HTTP/2 stream identifier (`2^31 - 1`, RFC 9113 §5.1.1).
-pub(crate) const MAX_STREAM_ID: u32 = 0x7fff_ffff;
+pub const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 
 /// Maximum debug data bytes retained from a remote `GOAWAY` frame for diagnostics.
 const MAX_RETAINED_GOAWAY_DEBUG: usize = 256;
 
 // Frame types (RFC 9113 §6).
-pub(crate) const TYPE_DATA: u8 = 0x00;
-pub(crate) const TYPE_HEADERS: u8 = 0x01;
-pub(crate) const TYPE_PRIORITY: u8 = 0x02;
-pub(crate) const TYPE_RST_STREAM: u8 = 0x03;
-pub(crate) const TYPE_SETTINGS: u8 = 0x04;
-pub(crate) const TYPE_PUSH_PROMISE: u8 = 0x05;
-pub(crate) const TYPE_PING: u8 = 0x06;
-pub(crate) const TYPE_GOAWAY: u8 = 0x07;
-pub(crate) const TYPE_WINDOW_UPDATE: u8 = 0x08;
-pub(crate) const TYPE_CONTINUATION: u8 = 0x09;
+pub const TYPE_DATA: u8 = 0x00;
+pub const TYPE_HEADERS: u8 = 0x01;
+pub const TYPE_PRIORITY: u8 = 0x02;
+pub const TYPE_RST_STREAM: u8 = 0x03;
+pub const TYPE_SETTINGS: u8 = 0x04;
+pub const TYPE_PUSH_PROMISE: u8 = 0x05;
+pub const TYPE_PING: u8 = 0x06;
+pub const TYPE_GOAWAY: u8 = 0x07;
+pub const TYPE_WINDOW_UPDATE: u8 = 0x08;
+pub const TYPE_CONTINUATION: u8 = 0x09;
 
 // Frame flags (RFC 9113 §6).
-pub(crate) const FLAG_END_STREAM: u8 = 0x01;
-pub(crate) const FLAG_ACK: u8 = 0x01;
-pub(crate) const FLAG_END_HEADERS: u8 = 0x04;
-pub(crate) const FLAG_PADDED: u8 = 0x08;
-pub(crate) const FLAG_PRIORITY: u8 = 0x20;
+pub const FLAG_END_STREAM: u8 = 0x01;
+pub const FLAG_ACK: u8 = 0x01;
+pub const FLAG_END_HEADERS: u8 = 0x04;
+pub const FLAG_PADDED: u8 = 0x08;
+pub const FLAG_PRIORITY: u8 = 0x20;
 
 /// RFC 9113 §7 HTTP/2 error codes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(dead_code, reason = "full RFC 9113 §7 error code registry")]
 #[repr(u32)]
-pub(crate) enum Reason {
+pub enum Reason {
     NoError = 0x0,
     ProtocolError = 0x1,
     InternalError = 0x2,
@@ -64,23 +64,23 @@ pub(crate) enum Reason {
 }
 
 impl Reason {
-    pub(crate) const fn code(self) -> u32 {
+    pub const fn code(self) -> u32 {
         self as u32
     }
 }
 
 /// Decoded 9-byte HTTP/2 frame header (RFC 9113 §4.1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FrameHeader {
-    pub(crate) length: u32,
-    pub(crate) frame_type: u8,
-    pub(crate) flags: u8,
-    pub(crate) stream_id: u32,
+pub struct FrameHeader {
+    pub length: u32,
+    pub frame_type: u8,
+    pub flags: u8,
+    pub stream_id: u32,
 }
 
 impl FrameHeader {
     #[inline]
-    pub(crate) fn parse(raw: &[u8; FRAME_HEADER_LEN]) -> Self {
+    pub fn parse(raw: &[u8; FRAME_HEADER_LEN]) -> Self {
         let length = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
         let frame_type = raw[3];
         let flags = raw[4];
@@ -98,7 +98,7 @@ impl FrameHeader {
     }
 
     #[inline]
-    pub(crate) fn encode(self, out: &mut BytesMut) {
+    pub fn encode(self, out: &mut BytesMut) {
         debug_assert!(self.length <= Http2Config::MAX_MAX_FRAME_SIZE);
         debug_assert!(self.stream_id <= MAX_STREAM_ID);
         let len = self.length.to_be_bytes();
@@ -120,7 +120,7 @@ impl FrameHeader {
 /// Wire-level frame decoding rejection separating connection-wide faults from
 /// stream-scoped faults per RFC 9113 §5.4.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum FrameRejection {
+pub enum FrameRejection {
     Connection {
         reason: Reason,
         message: &'static str,
@@ -135,7 +135,7 @@ pub(crate) enum FrameRejection {
 /// Parsed incoming HTTP/2 frame with owned payload buffers.
 #[cfg(any(test, feature = "__fuzz"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Frame {
+pub enum Frame {
     Data {
         stream_id: u32,
         end_stream: bool,
@@ -348,7 +348,7 @@ pub(crate) fn decode_data_frame(
 /// Parse one complete HTTP/2 frame payload whose length has already been
 /// validated against `local_max_frame_size`.
 #[cfg(any(test, feature = "__fuzz"))]
-pub(crate) fn decode_frame(header: FrameHeader, payload: Bytes) -> Result<Frame, FrameRejection> {
+pub fn decode_frame(header: FrameHeader, payload: Bytes) -> Result<Frame, FrameRejection> {
     debug_assert_eq!(payload.len(), header.length as usize);
 
     if header.frame_type == TYPE_DATA {
@@ -727,7 +727,7 @@ fn decode_continuation_borrowed<'a>(
 // ── Frame encoders ───────────────────────────────────────────────────────────
 
 /// Encode a `SETTINGS` frame into `out`.
-pub(crate) fn encode_settings(entries: &[(u16, u32)], out: &mut BytesMut) {
+pub fn encode_settings(entries: &[(u16, u32)], out: &mut BytesMut) {
     let length = (entries.len() * SETTING_ENTRY_LEN) as u32;
     FrameHeader {
         length,
@@ -743,7 +743,7 @@ pub(crate) fn encode_settings(entries: &[(u16, u32)], out: &mut BytesMut) {
 }
 
 /// Encode an empty `SETTINGS` ACK frame into `out`.
-pub(crate) fn encode_settings_ack(out: &mut BytesMut) {
+pub fn encode_settings_ack(out: &mut BytesMut) {
     FrameHeader {
         length: 0,
         frame_type: TYPE_SETTINGS,
@@ -755,7 +755,7 @@ pub(crate) fn encode_settings_ack(out: &mut BytesMut) {
 
 /// Encode a `HEADERS` frame followed by zero or more `CONTINUATION` frames,
 /// splitting `header_block` at `max_frame_size`.
-pub(crate) fn encode_headers_block(
+pub fn encode_headers_block(
     stream_id: u32,
     header_block: &[u8],
     end_stream: bool,
@@ -806,7 +806,7 @@ pub(crate) fn encode_headers_block(
 }
 
 /// Encode one `DATA` frame (already bounded by `max_frame_size` and flow-control).
-pub(crate) fn encode_data(stream_id: u32, data: &[u8], end_stream: bool, out: &mut BytesMut) {
+pub fn encode_data(stream_id: u32, data: &[u8], end_stream: bool, out: &mut BytesMut) {
     debug_assert!(stream_id > 0 && stream_id <= MAX_STREAM_ID);
     FrameHeader {
         length: data.len() as u32,
@@ -819,7 +819,7 @@ pub(crate) fn encode_data(stream_id: u32, data: &[u8], end_stream: bool, out: &m
 }
 
 /// Encode a `RST_STREAM` frame.
-pub(crate) fn encode_rst_stream(stream_id: u32, reason: Reason, out: &mut BytesMut) {
+pub fn encode_rst_stream(stream_id: u32, reason: Reason, out: &mut BytesMut) {
     debug_assert!(stream_id > 0 && stream_id <= MAX_STREAM_ID);
     FrameHeader {
         length: 4,
@@ -832,7 +832,7 @@ pub(crate) fn encode_rst_stream(stream_id: u32, reason: Reason, out: &mut BytesM
 }
 
 /// Encode a `PING` or `PING ACK` frame.
-pub(crate) fn encode_ping(ack: bool, payload: [u8; 8], out: &mut BytesMut) {
+pub fn encode_ping(ack: bool, payload: [u8; 8], out: &mut BytesMut) {
     FrameHeader {
         length: 8,
         frame_type: TYPE_PING,
@@ -844,7 +844,7 @@ pub(crate) fn encode_ping(ack: bool, payload: [u8; 8], out: &mut BytesMut) {
 }
 
 /// Encode a `WINDOW_UPDATE` frame for connection (`stream_id == 0`) or a stream.
-pub(crate) fn encode_window_update(stream_id: u32, increment: u32, out: &mut BytesMut) {
+pub fn encode_window_update(stream_id: u32, increment: u32, out: &mut BytesMut) {
     debug_assert!(increment > 0 && increment <= MAX_STREAM_ID);
     FrameHeader {
         length: 4,
@@ -857,7 +857,7 @@ pub(crate) fn encode_window_update(stream_id: u32, increment: u32, out: &mut Byt
 }
 
 /// Encode a `GOAWAY` frame.
-pub(crate) fn encode_goaway(last_stream_id: u32, reason: Reason, out: &mut BytesMut) {
+pub fn encode_goaway(last_stream_id: u32, reason: Reason, out: &mut BytesMut) {
     FrameHeader {
         length: 8,
         frame_type: TYPE_GOAWAY,

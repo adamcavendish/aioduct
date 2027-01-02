@@ -43,7 +43,7 @@ use super::upgrade::H2UpgradeIo;
 /// Whether `H2Driver` exited naturally (socket/protocol termination) or was
 /// cancelled explicitly (pool retirement or drop).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DriverExit {
+pub enum DriverExit {
     /// Driver finished naturally; emit `Closed` on attached lifecycle metrics.
     Natural,
     /// Driver was cancelled/dropped; suppress synthetic natural `Closed`.
@@ -53,7 +53,7 @@ pub(crate) enum DriverExit {
 /// Outcome of attaching lifecycle metrics after an adaptive probe emits
 /// `Established`.
 #[derive(Debug)]
-pub(crate) enum MetricsAttachOutcome {
+pub enum MetricsAttachOutcome {
     /// Connection is still open and `metrics` is now owned by the driver.
     AttachedOpen,
     /// Connection already closed/closing due to peer or transport action;
@@ -66,7 +66,7 @@ pub(crate) enum MetricsAttachOutcome {
 
 /// Admission lifecycle of an HTTP/2 connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AdmissionPhase {
+pub enum AdmissionPhase {
     /// Connection is open and accepting new streams.
     Open,
     /// Peer sent `GOAWAY`; existing streams with `id <= last_stream_id` may
@@ -85,9 +85,9 @@ pub(crate) enum AdmissionPhase {
 
 /// Summary of the most recent remote `GOAWAY` frame observed on the connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RemoteGoAwayInfo {
-    pub(crate) last_stream_id: u32,
-    pub(crate) error_code: u32,
+pub struct RemoteGoAwayInfo {
+    pub last_stream_id: u32,
+    pub error_code: u32,
 }
 
 /// Maximum per-stream receive-capacity release batch before pushing a
@@ -285,7 +285,7 @@ impl ControlState {
 
 /// Non-generic, always-`Send + Sync` control plane shared between
 /// `H2Connection`, `H2Driver`, `H2RecvBody`, `H2UpgradeIo`, and pool budgets.
-pub(crate) struct H2Control {
+pub struct H2Control {
     max_send_buf_size: usize,
     recv_release_batch: AtomicU32,
     conn_window_low: AtomicBool,
@@ -456,15 +456,15 @@ impl H2Control {
         }
     }
 
-    pub(crate) fn is_accepting(&self) -> bool {
+    pub fn is_accepting(&self) -> bool {
         self.state.lock().admission == AdmissionPhase::Open
     }
 
-    pub(crate) fn admission_phase(&self) -> AdmissionPhase {
+    pub fn admission_phase(&self) -> AdmissionPhase {
         self.state.lock().admission
     }
 
-    pub(crate) fn remote_goaway(&self) -> Option<RemoteGoAwayInfo> {
+    pub fn remote_goaway(&self) -> Option<RemoteGoAwayInfo> {
         self.state.lock().remote_goaway
     }
 
@@ -478,7 +478,7 @@ impl H2Control {
         }
     }
 
-    pub(crate) fn terminal_error(&self) -> Option<AioductError> {
+    pub fn terminal_error(&self) -> Option<AioductError> {
         self.state.lock().terminal_error.clone()
     }
 
@@ -486,7 +486,7 @@ impl H2Control {
         self.state.lock().stream_id_exhausted
     }
 
-    pub(crate) fn rejection_error(&self) -> AioductError {
+    pub fn rejection_error(&self) -> AioductError {
         self.state.lock().rejection_error()
     }
 
@@ -539,7 +539,7 @@ impl H2Control {
     /// adaptive h2c probe, enforcing strict `< deadline` semantics on the
     /// observation timestamp of the final frame byte (or rejection/close).
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) async fn wait_preface_within<R: RuntimeCompletion>(
+    pub async fn wait_preface_within<R: RuntimeCompletion>(
         &self,
         timeout: Duration,
     ) -> Result<MonoTime, AioductError> {
@@ -619,7 +619,7 @@ impl H2Control {
 
     /// Wait for the peer's initial `SETTINGS` preface before submitting a reused
     /// adaptive h2c request onto a shared connection (no 200 ms probe cap).
-    pub(crate) async fn wait_preface_for_reuse(&self) -> Result<(), AioductError> {
+    pub async fn wait_preface_for_reuse(&self) -> Result<(), AioductError> {
         loop {
             if let Some(decision) = self.state.lock().evaluate_preface_for_reuse() {
                 return decision;
@@ -632,7 +632,7 @@ impl H2Control {
         }
     }
 
-    pub(crate) async fn admission_closed(&self) {
+    pub async fn admission_closed(&self) {
         loop {
             if !self.is_accepting() {
                 return;
@@ -645,7 +645,7 @@ impl H2Control {
         }
     }
 
-    pub(crate) async fn wait_connect_protocol(&self) -> PeerConnectProtocolState {
+    pub async fn wait_connect_protocol(&self) -> PeerConnectProtocolState {
         loop {
             let (state, done) = {
                 let guard = self.state.lock();
@@ -674,7 +674,7 @@ impl H2Control {
         }
     }
 
-    pub(crate) fn set_preface(&self, preface: PrefaceState) {
+    pub fn set_preface(&self, preface: PrefaceState) {
         {
             let mut guard = self.state.lock();
             guard.preface = preface;
@@ -682,12 +682,12 @@ impl H2Control {
         self.preface_changed.notify(usize::MAX);
     }
 
-    pub(crate) fn set_connect_protocol(&self, connect_protocol: PeerConnectProtocolState) {
+    pub fn set_connect_protocol(&self, connect_protocol: PeerConnectProtocolState) {
         self.state.lock().connect_protocol = connect_protocol;
         self.connect_protocol_changed.notify(usize::MAX);
     }
 
-    pub(crate) fn mark_goaway(&self, info: RemoteGoAwayInfo, observed_at: MonoTime) {
+    pub fn mark_goaway(&self, info: RemoteGoAwayInfo, observed_at: MonoTime) {
         let changed = {
             let mut guard = self.state.lock();
             guard.remote_goaway = Some(info);
@@ -768,11 +768,7 @@ impl H2Control {
         }
     }
 
-    pub(crate) fn mark_transport_closing(
-        &self,
-        error: Option<AioductError>,
-        observed_at: MonoTime,
-    ) {
+    pub fn mark_transport_closing(&self, error: Option<AioductError>, observed_at: MonoTime) {
         let changed = {
             let mut guard = self.state.lock();
             if guard.terminal_error.is_none() {
@@ -938,7 +934,7 @@ impl H2Control {
         }
     }
 
-    pub(crate) fn request_graceful_shutdown(&self) {
+    pub fn request_graceful_shutdown(&self) {
         let (changed, waker) = {
             let mut guard = self.state.lock();
             if guard.admission == AdmissionPhase::DriverFinished {
@@ -983,27 +979,27 @@ impl H2Control {
     }
 
     #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-    pub(super) fn pending_command_count(&self) -> usize {
+    pub fn pending_command_count(&self) -> usize {
         self.state.lock().commands.len()
     }
 
     #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-    pub(super) fn has_driver_waker(&self) -> bool {
+    pub fn has_driver_waker(&self) -> bool {
         self.state.lock().driver_waker.is_some()
     }
 
     #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-    pub(super) fn has_metrics(&self) -> bool {
+    pub fn has_metrics(&self) -> bool {
         self.state.lock().metrics.is_some()
     }
 }
 
 /// Successful HTTP/2 stream response head plus body and optional `2xx CONNECT`
 /// bidirectional tunnel handle.
-pub(crate) struct H2OpenedResponse {
-    pub(crate) response: http::Response<()>,
-    pub(crate) body: H2RecvBody,
-    pub(crate) upgrade: Option<H2UpgradeIo>,
+pub struct H2OpenedResponse {
+    pub response: http::Response<()>,
+    pub body: H2RecvBody,
+    pub upgrade: Option<H2UpgradeIo>,
 }
 
 impl H2OpenedResponse {

@@ -1,11 +1,20 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
-use aioduct::__fuzz::h2_proto_hpack::{
+mod client;
+mod frames_headers;
+mod hpack;
+mod types;
+
+use crate::client::{check_flow_control_invariants, run_h2_client_sequence};
+use crate::frames_headers::{
+    check_frame_roundtrips, check_frames_raw, check_headers_invariants, check_settings_invariants,
+};
+use crate::hpack::{check_hpack_raw, check_hpack_roundtrip, check_hpack_static_and_dynamic_table};
+use crate::types::{
     FuzzClientConfig, FuzzClientOp, FuzzDynTableOp, FuzzFlowControlOp, FuzzFrameEncodeOp,
     FuzzH2Method, FuzzHeaderField, FuzzHpackField, FuzzHpackIndexing, FuzzHpackOp,
-    FuzzRequestHeaderSpec, check_flow_control_invariants, check_frame_roundtrips, check_frames_raw,
-    check_headers_invariants, check_hpack_raw, check_hpack_roundtrip,
-    check_hpack_static_and_dynamic_table, check_settings_invariants, run_h2_client_sequence,
+    FuzzRequestHeaderSpec,
 };
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;

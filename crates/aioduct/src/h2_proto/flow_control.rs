@@ -10,7 +10,7 @@ use super::frame::Reason;
 use super::settings::DEFAULT_INITIAL_WINDOW_SIZE;
 
 /// Maximum RFC 9113 flow-control window size (`2^31 - 1`).
-pub(crate) const MAX_WINDOW_SIZE: i64 = Http2Config::MAX_FLOW_CONTROL_WINDOW as i64;
+pub const MAX_WINDOW_SIZE: i64 = Http2Config::MAX_FLOW_CONTROL_WINDOW as i64;
 
 /// Maximum BDP adaptive stream window ceiling (16 MiB).
 pub(super) const MAX_ADAPTIVE_WINDOW: u32 = 16 * 1024 * 1024;
@@ -157,19 +157,19 @@ impl WindowUpdateGuard {
 /// Per RFC 9113 §6.9.2, a stream send window can legitimately become negative
 /// when a server lowers `SETTINGS_INITIAL_WINDOW_SIZE`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SendWindow {
+pub struct SendWindow {
     available: i64,
 }
 
 impl SendWindow {
-    pub(crate) const fn new(initial: u32) -> Self {
+    pub const fn new(initial: u32) -> Self {
         Self {
             available: initial as i64,
         }
     }
 
     #[inline]
-    pub(crate) const fn available(&self) -> usize {
+    pub const fn available(&self) -> usize {
         if self.available <= 0 {
             0
         } else {
@@ -179,13 +179,13 @@ impl SendWindow {
 
     #[cfg(feature = "__fuzz")]
     #[inline]
-    pub(crate) const fn available_raw(&self) -> i64 {
+    pub const fn available_raw(&self) -> i64 {
         self.available
     }
 
     /// Consume `bytes` that have been framed into an outgoing `DATA` frame.
     #[inline]
-    pub(crate) fn consume(&mut self, bytes: u32) {
+    pub fn consume(&mut self, bytes: u32) {
         self.available -= i64::from(bytes);
     }
 
@@ -197,7 +197,7 @@ impl SendWindow {
     //# sends a RST_STREAM with an error code of FLOW_CONTROL_ERROR; for the
     //# connection, a GOAWAY frame with an error code of FLOW_CONTROL_ERROR
     //# is sent.
-    pub(crate) fn increase(&mut self, increment: u32) -> Result<(), Reason> {
+    pub fn increase(&mut self, increment: u32) -> Result<(), Reason> {
         let next = self.available.saturating_add(i64::from(increment));
         if next > MAX_WINDOW_SIZE {
             return Err(Reason::FlowControlError);
@@ -209,7 +209,7 @@ impl SendWindow {
     /// Check whether applying `delta` would keep the send window within
     /// RFC 9113 §6.9.2's `2^31 - 1` limit without mutating state.
     #[inline]
-    pub(crate) fn can_apply_initial_window_delta(&self, delta: i64) -> bool {
+    pub fn can_apply_initial_window_delta(&self, delta: i64) -> bool {
         self.available.saturating_add(delta) <= MAX_WINDOW_SIZE
     }
 
@@ -233,7 +233,7 @@ impl SendWindow {
     //# An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE that
     //# causes any flow-control window to exceed the maximum size as a
     //# connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR.
-    pub(crate) fn apply_initial_window_delta(&mut self, delta: i64) -> Result<(), Reason> {
+    pub fn apply_initial_window_delta(&mut self, delta: i64) -> Result<(), Reason> {
         let next = self.available.saturating_add(delta);
         if next > MAX_WINDOW_SIZE {
             return Err(Reason::FlowControlError);
@@ -268,7 +268,7 @@ enum WindowUpdateMode {
 /// One directional receive flow-control window with lazy `WINDOW_UPDATE`
 /// batching to avoid excessive tiny control frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RecvWindow {
+pub struct RecvWindow {
     scope: RecvWindowScope,
     /// Bytes the peer is still permitted to send before violating flow control.
     remaining: u32,
@@ -285,13 +285,13 @@ pub(crate) struct RecvWindow {
 impl RecvWindow {
     /// Create a shared connection receive window starting at `wire_initial`
     /// with desired `target`.
-    pub(crate) const fn new_connection(wire_initial: u32, target: u32) -> Self {
+    pub const fn new_connection(wire_initial: u32, target: u32) -> Self {
         Self::new_with_scope(RecvWindowScope::Connection, wire_initial, target)
     }
 
     /// Create a per-stream receive window starting at `wire_initial` with
     /// desired `target`.
-    pub(crate) const fn new_stream(wire_initial: u32, target: u32) -> Self {
+    pub const fn new_stream(wire_initial: u32, target: u32) -> Self {
         Self::new_with_scope(RecvWindowScope::Stream, wire_initial, target)
     }
 
@@ -306,12 +306,12 @@ impl RecvWindow {
     }
 
     #[inline]
-    pub(crate) const fn target(&self) -> u32 {
+    pub const fn target(&self) -> u32 {
         self.target
     }
 
     #[inline]
-    pub(crate) const fn remaining(&self) -> u32 {
+    pub const fn remaining(&self) -> u32 {
         self.remaining
     }
 
@@ -327,25 +327,25 @@ impl RecvWindow {
     /// Flush any already-released credit if incoming data drove `remaining`
     /// down to or below `unreleased` on the shared connection window.
     #[inline]
-    pub(crate) fn flush_if_low(&mut self) -> Option<u32> {
+    pub fn flush_if_low(&mut self) -> Option<u32> {
         self.take_window_update(WindowUpdateMode::Threshold)
     }
 
     #[cfg(feature = "__fuzz")]
     #[inline]
-    pub(crate) const fn unreleased(&self) -> u64 {
+    pub const fn unreleased(&self) -> u64 {
         self.unreleased
     }
 
     #[cfg(feature = "__fuzz")]
     #[inline]
-    pub(crate) const fn shrink_credit(&self) -> u64 {
+    pub const fn shrink_credit(&self) -> u64 {
         self.shrink_credit
     }
 
     /// Record `flow_controlled_len` octets received on the wire (including any
     /// `DATA` frame padding per RFC 9113 §6.9.1).
-    pub(crate) fn record_received(&mut self, flow_controlled_len: u32) -> Result<(), Reason> {
+    pub fn record_received(&mut self, flow_controlled_len: u32) -> Result<(), Reason> {
         let Some(next) = self.remaining.checked_sub(flow_controlled_len) else {
             return Err(Reason::FlowControlError);
         };
@@ -356,7 +356,7 @@ impl RecvWindow {
     /// Release `bytes` that have been consumed (or immediately discarded, such
     /// as padding or data for a closed stream) and return a `WINDOW_UPDATE`
     /// increment when the threshold is reached.
-    pub(crate) fn release(&mut self, bytes: u32) -> Option<u32> {
+    pub fn release(&mut self, bytes: u32) -> Option<u32> {
         let bytes = u64::from(bytes);
         let absorbed = bytes.min(self.shrink_credit);
         self.shrink_credit -= absorbed;
@@ -367,7 +367,7 @@ impl RecvWindow {
 
     /// Raise or adjust the target window size (used by adaptive BDP estimation
     /// and initial connection window expansion above 65,535).
-    pub(crate) fn set_target(&mut self, new_target: u32) -> Option<u32> {
+    pub fn set_target(&mut self, new_target: u32) -> Option<u32> {
         let clamped = new_target.min(Http2Config::MAX_FLOW_CONTROL_WINDOW);
         if clamped > self.target {
             let growth = u64::from(clamped - self.target);
@@ -410,7 +410,7 @@ impl RecvWindow {
     /// `remaining` and `target` without emitting a duplicate `WINDOW_UPDATE`,
     /// while preserving `shrink_credit` conservation if clamping occurs near
     /// `2^31 - 1`.
-    pub(crate) fn grow_from_local_settings(&mut self, delta: u32) {
+    pub fn grow_from_local_settings(&mut self, delta: u32) {
         let old_remaining = self.remaining;
         let old_target = self.target;
         self.remaining = old_remaining
@@ -479,7 +479,7 @@ impl RecvWindow {
 
 /// Outcome of matching an incoming `PING ACK` against [`BdpEstimator`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BdpPingAck {
+pub enum BdpPingAck {
     /// Payload did not match an active BDP probe.
     NotMatched,
     /// Payload matched the active BDP probe, but the target window did not grow.
@@ -491,7 +491,7 @@ pub(crate) enum BdpPingAck {
 /// Lightweight PING-based Bandwidth-Delay Product (BDP) estimator for
 /// `Http2Config::adaptive_window(true)`.
 #[derive(Clone, Debug)]
-pub(crate) struct BdpEstimator {
+pub struct BdpEstimator {
     enabled: bool,
     current_window: u32,
     bytes_since_ping: usize,
@@ -503,7 +503,7 @@ pub(crate) struct BdpEstimator {
 }
 
 impl BdpEstimator {
-    pub(crate) fn new(enabled: bool, initial_window: u32, now: MonoTime) -> Self {
+    pub fn new(enabled: bool, initial_window: u32, now: MonoTime) -> Self {
         Self {
             enabled,
             current_window: initial_window.max(BDP_MIN_WINDOW),
@@ -518,7 +518,7 @@ impl BdpEstimator {
 
     /// Record application-consumed `DATA` bytes; returns a BDP `PING` payload
     /// to send when a new RTT sample should be started.
-    pub(crate) fn record_data(&mut self, bytes: usize, now: MonoTime) -> Option<[u8; 8]> {
+    pub fn record_data(&mut self, bytes: usize, now: MonoTime) -> Option<[u8; 8]> {
         if !self.enabled || self.current_window >= MAX_ADAPTIVE_WINDOW {
             return None;
         }
@@ -558,7 +558,7 @@ impl BdpEstimator {
 
     /// Process a received `PING ACK` and report whether it matched an active
     /// BDP probe and whether the target receive window grew.
-    pub(crate) fn on_ping_ack(&mut self, payload: [u8; 8], now: MonoTime) -> BdpPingAck {
+    pub fn on_ping_ack(&mut self, payload: [u8; 8], now: MonoTime) -> BdpPingAck {
         if !self.enabled {
             return BdpPingAck::NotMatched;
         }

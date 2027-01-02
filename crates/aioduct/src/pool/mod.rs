@@ -6,6 +6,8 @@ pub(crate) use coalescing::RejectedAlias;
 pub(crate) use coalescing::fuzz_harness as coalescing_fuzz_harness;
 #[cfg(feature = "rustls")]
 pub(crate) use coalescing::{AliasAdmission, AliasResolution, AliasRoute};
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod fuzz_shim;
 mod h2_exchange;
 mod tcp_wait;
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]

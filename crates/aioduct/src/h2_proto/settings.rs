@@ -5,15 +5,15 @@ use crate::http2::Http2Config;
 use super::frame::Reason;
 
 pub(crate) const SETTINGS_HEADER_TABLE_SIZE: u16 = 0x01;
-pub(crate) const SETTINGS_ENABLE_PUSH: u16 = 0x02;
-pub(crate) const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 0x03;
-pub(crate) const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x04;
-pub(crate) const SETTINGS_MAX_FRAME_SIZE: u16 = 0x05;
+pub const SETTINGS_ENABLE_PUSH: u16 = 0x02;
+pub const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 0x03;
+pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x04;
+pub const SETTINGS_MAX_FRAME_SIZE: u16 = 0x05;
 pub(crate) const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x06;
-pub(crate) const SETTINGS_ENABLE_CONNECT_PROTOCOL: u16 = 0x08;
+pub const SETTINGS_ENABLE_CONNECT_PROTOCOL: u16 = 0x08;
 
 /// RFC 9113 §6.5.2 default initial stream/connection flow-control window size.
-pub(crate) const DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535;
+pub const DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535;
 
 /// Default initial `SETTINGS_MAX_CONCURRENT_STREAMS` assumed prior to receiving
 /// the server's initial `SETTINGS` frame (RFC 9113 §6.5.2 recommendation).
@@ -37,7 +37,7 @@ pub(crate) const DEFAULT_MAX_CONCURRENT_RESET_STREAMS: usize = 128;
 
 /// RFC 8441 Extended CONNECT advertisement state observed from the remote peer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PeerConnectProtocolState {
+pub enum PeerConnectProtocolState {
     /// Initial server `SETTINGS` preface has not yet been received.
     Pending,
     /// Server advertised `SETTINGS` without enabling extended CONNECT (`0` or omitted).
@@ -50,18 +50,18 @@ pub(crate) enum PeerConnectProtocolState {
 
 /// Local HTTP/2 configuration materialized for one connection.
 #[derive(Clone, Debug)]
-pub(crate) struct LocalSettings {
-    pub(crate) header_table_size: u32,
-    pub(crate) initial_stream_window_size: u32,
-    pub(crate) initial_connection_window_size: u32,
-    pub(crate) max_frame_size: u32,
-    pub(crate) max_header_list_size: u32,
-    pub(crate) max_send_buf_size: usize,
-    pub(crate) max_concurrent_reset_streams: usize,
-    pub(crate) adaptive_window: bool,
-    pub(crate) keep_alive_interval: Option<std::time::Duration>,
-    pub(crate) keep_alive_timeout: std::time::Duration,
-    pub(crate) keep_alive_while_idle: bool,
+pub struct LocalSettings {
+    pub header_table_size: u32,
+    pub initial_stream_window_size: u32,
+    pub initial_connection_window_size: u32,
+    pub max_frame_size: u32,
+    pub max_header_list_size: u32,
+    pub max_send_buf_size: usize,
+    pub max_concurrent_reset_streams: usize,
+    pub adaptive_window: bool,
+    pub keep_alive_interval: Option<std::time::Duration>,
+    pub keep_alive_timeout: std::time::Duration,
+    pub keep_alive_while_idle: bool,
 }
 
 impl LocalSettings {
@@ -155,22 +155,22 @@ impl Default for LocalSettings {
 
 /// Active settings advertised by the remote HTTP/2 server.
 #[derive(Clone, Debug)]
-pub(crate) struct PeerSettings {
+pub struct PeerSettings {
     pub(crate) header_table_size: u32,
-    pub(crate) max_concurrent_streams: u32,
-    pub(crate) initial_window_size: u32,
-    pub(crate) max_frame_size: u32,
+    pub max_concurrent_streams: u32,
+    pub initial_window_size: u32,
+    pub max_frame_size: u32,
     pub(crate) max_header_list_size: Option<u32>,
-    pub(crate) connect_protocol: PeerConnectProtocolState,
+    pub connect_protocol: PeerConnectProtocolState,
     received_initial: bool,
 }
 
 /// Changes produced by applying one remote `SETTINGS` frame.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct PeerSettingsDiff {
+pub struct PeerSettingsDiff {
     /// Signed delta to apply to every open stream's send window
     /// (`new_initial_window_size - old_initial_window_size`, RFC 9113 §6.9.2).
-    pub(crate) initial_window_delta: i64,
+    pub initial_window_delta: i64,
     /// Maximum intermediate signed delta reached while processing
     /// `SETTINGS_INITIAL_WINDOW_SIZE` entries in wire order (RFC 9113 §6.5).
     pub(crate) max_initial_window_delta: i64,
@@ -202,7 +202,7 @@ impl PeerSettings {
     /// Validate and atomically apply one server `SETTINGS` frame (both initial
     /// preface and subsequent updates share this exact validation path).
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn apply_remote_settings(
+    pub fn apply_remote_settings(
         &mut self,
         entries: &[(u16, u32)],
     ) -> Result<PeerSettingsDiff, (Reason, &'static str)> {
