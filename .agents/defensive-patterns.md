@@ -40,6 +40,17 @@ reviewing a PR. For general Rust rules, see the
   candidates and physical slots stay charged until driver teardown finishes. In
   HTTP/3, verify request disposal *after* QUIC driver teardown because callers
   can observe a connection error before the driver finishes dropping the body.
+- **Defer graceful pool retirement while completion-I/O TX is flushing, without
+  blocking forced close or readiness backpressure.** Under `io_uring` / `IOCP`,
+  even a single `RESET_STREAM`, `STOP_SENDING`, or `FIN` datagram leaves an
+  in-flight kernel send or lookahead `staged_tx` (`tx_flush_in_progress() ==
+  true`); cancelling an attached driver immediately on `TaskGroup::retire()`
+  emits `CONNECTION_CLOSE(H3_NO_ERROR)` and triggers `should_discard_pending_tx`
+  to drop the unsent stream frames. Route graceful retirement through
+  `TaskGroup::track_with_retirement_deferral` using `tx_flush_in_progress()`
+  while continuing to poll the inner driver for peer `GOAWAY`/errors, and keep
+  `TaskGroup::close()` plus readiness `PollTxOutcome::Blocked` immediate so
+  permanently backpressured sockets still drain.
 - **Stop assigning HTTP/2 streams on `GOAWAY` immediately.** Even at full
   occupancy, retire the connection for new streams while letting accepted
   streams finish, and preserve submission ambiguity for non-replayable `POST`s.

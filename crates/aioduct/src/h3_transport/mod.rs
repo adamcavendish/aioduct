@@ -275,72 +275,75 @@ mod transport_impl {
     ) -> Result<Option<(PooledConnection<B>, impl Future<Output = ()> + use<B>)>, AioductError>
     {
         let quic_driver = lifecycle.core.driver.clone();
-        let driver_task = lifecycle.core.tasks.track_with(|| {
-            // Struct field drop order is declaration order even when the
-            // attached future is dropped while still `Unresumed` before
-            // its first poll: `Drop::drop` runs first (draining any
-            // already-buffered peer `GOAWAY` or protocol error before
-            // finalizing `outcome` and closing QUIC), and THEN `driver`
-            // drops (`ControlSendGuard` and `control_sync.finish()`).
-            struct ActivatedDriver<B> {
-                outcome: Option<lifecycle::DriverOutcome<B>>,
-                driver: connection::H3ClientDriver,
-            }
-
-            impl<B> Drop for ActivatedDriver<B> {
-                fn drop(&mut self) {
-                    if let Some(outcome) = self.outcome.take() {
-                        let fallback = outcome.cancel_cause();
-                        let cause = if std::thread::panicking() {
-                            self.driver.close_admission_without_drain(fallback)
-                        } else {
-                            self.driver.finalize_terminal(fallback)
-                        };
-                        outcome.finish(cause);
+        let tx_flush_conn = driver_conn.clone();
+        let driver_task =
+            lifecycle.core.tasks.track_with_retirement_deferral(
+                || {
+                    // Struct field drop order is declaration order even when the
+                    // attached future is dropped while still `Unresumed` before
+                    // its first poll: `Drop::drop` runs first (draining any
+                    // already-buffered peer `GOAWAY` or protocol error before
+                    // finalizing `outcome` and closing QUIC), and THEN `driver`
+                    // drops (`ControlSendGuard` and `control_sync.finish()`).
+                    struct ActivatedDriver<B> {
+                        outcome: Option<lifecycle::DriverOutcome<B>>,
+                        driver: connection::H3ClientDriver,
                     }
-                }
-            }
 
-            // Only emit `Established` and arm `DriverOutcome` once the
-            // task slot is reserved in the group; a concurrent retirement
-            // before this point must drop `HandshakeGuard` cleanly with
-            // `H3_NO_ERROR` and zero `Established`/`Closed` callbacks.
-            pooled.observe_established();
-            let metrics = std::sync::Arc::clone(&pooled.metrics);
-            let mut activated = ActivatedDriver {
-                outcome: Some(lifecycle.driver(metrics, driver_conn)),
-                driver,
-            };
-            async move {
-                let result = lifecycle::until_driver_ends(
-                    &quic_driver,
-                    poll_fn(|cx| activated.driver.poll_drive(cx)),
-                )
-                .await
-                .unwrap_or_else(|driver_err| {
-                    // If the QUIC driver reported termination first, run
-                    // one bounded non-blocking drain and drive `Admission`
-                    // to `Terminal` (preserving buffered GOAWAY, protocol
-                    // violations, `local_close`, and any already-decoded
-                    // peer QUIC close reason) before `outcome.finish` and
-                    // `driver` drop wake `ControlSync` waiters.
-                    let close_reason = activated
-                        .outcome
-                        .as_ref()
-                        .and_then(lifecycle::DriverOutcome::connection_close_reason);
-                    activated
-                        .driver
-                        .finalize_terminal(lifecycle::established_driver_cause(
-                            &driver_err,
-                            close_reason,
-                        ))
-                });
-                if let Some(outcome) = activated.outcome.take() {
-                    outcome.finish(result);
-                }
-                drop(activated);
-            }
-        });
+                    impl<B> Drop for ActivatedDriver<B> {
+                        fn drop(&mut self) {
+                            if let Some(outcome) = self.outcome.take() {
+                                let fallback = outcome.cancel_cause();
+                                let cause = if std::thread::panicking() {
+                                    self.driver.close_admission_without_drain(fallback)
+                                } else {
+                                    self.driver.finalize_terminal(fallback)
+                                };
+                                outcome.finish(cause);
+                            }
+                        }
+                    }
+
+                    // Only emit `Established` and arm `DriverOutcome` once the
+                    // task slot is reserved in the group; a concurrent retirement
+                    // before this point must drop `HandshakeGuard` cleanly with
+                    // `H3_NO_ERROR` and zero `Established`/`Closed` callbacks.
+                    pooled.observe_established();
+                    let metrics = std::sync::Arc::clone(&pooled.metrics);
+                    let mut activated = ActivatedDriver {
+                        outcome: Some(lifecycle.driver(metrics, driver_conn)),
+                        driver,
+                    };
+                    async move {
+                        let result =
+                            lifecycle::until_driver_ends(
+                                &quic_driver,
+                                poll_fn(|cx| activated.driver.poll_drive(cx)),
+                            )
+                            .await
+                            .unwrap_or_else(|driver_err| {
+                                // If the QUIC driver reported termination first, run
+                                // one bounded non-blocking drain and drive `Admission`
+                                // to `Terminal` (preserving buffered GOAWAY, protocol
+                                // violations, `local_close`, and any already-decoded
+                                // peer QUIC close reason) before `outcome.finish` and
+                                // `driver` drop wake `ControlSync` waiters.
+                                let close_reason = activated
+                                    .outcome
+                                    .as_ref()
+                                    .and_then(lifecycle::DriverOutcome::connection_close_reason);
+                                activated.driver.finalize_terminal(
+                                    lifecycle::established_driver_cause(&driver_err, close_reason),
+                                )
+                            });
+                        if let Some(outcome) = activated.outcome.take() {
+                            outcome.finish(result);
+                        }
+                        drop(activated);
+                    }
+                },
+                move || tx_flush_conn.tx_flush_in_progress(),
+            );
         let Some(driver_task) = driver_task else {
             if lifecycle.core.tasks.retired_by_pool() {
                 return Ok(None);

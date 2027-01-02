@@ -35,6 +35,13 @@ by seccomp.
      `anon_inode:[io_uring]` rings in the actual test process).
    - Confirm total open FDs stay flat across rolling membership changes and
      compare `VmRSS` growth against expected harness allocations.
+4. **Bisect Compio-only Linux flakes differentially across `Seccomp: 2` and
+   `Seccomp: 0`**: run the exact same compiled test binary in sequential and
+   parallel loops (for example 50 sequential + 8x25 parallel) on both
+   `Seccomp: 2` (`Poll` fallback) and `Seccomp: 0`
+   (`AIODUCT_REQUIRE_IO_URING=1`). Passing cleanly on macOS `kqueue` and Linux
+   `Poll` while failing only under `Seccomp: 0` isolates a completion-I/O
+   timing, in-flight send, or cancellation race before touching protocol code.
 
 ## Separating container constraints from regressions
 

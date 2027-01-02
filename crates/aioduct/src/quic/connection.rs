@@ -285,6 +285,11 @@ impl ConnectionShared {
     }
 
     #[cfg(test)]
+    pub(super) fn notify_driver_waker(&self) {
+        self.driver_waker.wake();
+    }
+
+    #[cfg(test)]
     pub(super) fn send_stopped_waiter_count(&self, stream_id: Option<StreamId>) -> usize {
         let state = self.state.lock();
         match stream_id {
@@ -1411,10 +1416,16 @@ impl QuicConnection {
     }
 
     /// Return `true` while the QUIC driver is actively flushing an in-progress
-    /// transmit burst or kernel completion so graceful shutdown defers closing
-    /// until queued frames hit the wire.
+    /// transmit burst, completion-I/O send, or newly queued local stream signal
+    /// so graceful shutdown and pool retirement defer closing until queued
+    /// frames hit the wire.
     pub fn tx_flush_in_progress(&self) -> bool {
-        self.shared().tx_flush_in_progress.load(Ordering::Acquire)
+        let shared = self.shared();
+        if shared.tx_flush_in_progress.load(Ordering::Acquire) {
+            return true;
+        }
+        let state = shared.state.lock();
+        state.needs_drive && state.close_reason.is_none() && state.pending_close.is_none()
     }
 
     /// Close the QUIC connection with application `error_code` and `reason`.
@@ -3000,7 +3011,7 @@ async fn run_compio_connection(
 
                 let tx_blocked = yielded_eintr || link.in_flight.get();
                 let hit_budget = !tx_blocked && sent_datagrams >= MAX_TRANSMIT_DATAGRAMS;
-                let flushing = hit_budget || link.in_flight.get() || staged_tx.is_some();
+                let flushing = hit_budget || tx_blocked || staged_tx.is_some();
 
                 teardown
                     .shared
