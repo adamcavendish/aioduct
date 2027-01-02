@@ -579,6 +579,14 @@ fn encrypted_dns_transport_errors_classify_tls_permanent_and_http_by_kind() {
         ),
         (
             DnsError::Http {
+                kind: DnsHttpKind::TimedOut,
+                message: "http keep-alive ping timed out".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Timeout,
+            true,
+        ),
+        (
+            DnsError::Http {
                 kind: DnsHttpKind::Transport,
                 message: "http transport error".to_owned(),
             },

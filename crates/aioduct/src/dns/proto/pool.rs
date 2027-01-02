@@ -481,6 +481,20 @@ where
         take_slot_if(&mut self.entries, key, |entry| &mut entry.dial, predicate)
     }
 
+    /// Remove and return every pooled entry for out-of-lock retirement/drop
+    /// (for example on system DNS topology generation rotation).
+    #[must_use = "drop or retire drained entries outside the bucket lock"]
+    pub(crate) fn drain_all(&mut self) -> Vec<EvictedMuxEntry<H, D>> {
+        self.touch_seq = 0;
+        self.entries
+            .drain()
+            .map(|(_, entry)| EvictedMuxEntry {
+                conn: entry.conn,
+                dial: entry.dial,
+            })
+            .collect()
+    }
+
     #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn contains_key(&self, key: &K) -> bool {
         self.entries.contains_key(key)
@@ -808,6 +822,21 @@ where
         take_slot_if(&mut self.entries, key, |entry| &mut entry.dial, predicate)
     }
 
+    /// Remove and return every pooled DoH entry for out-of-lock drop (for
+    /// example on system DNS topology generation rotation).
+    #[must_use = "drop drained entries outside the bucket lock"]
+    pub(crate) fn drain_all(&mut self) -> Vec<EvictedDohEntry<H2, H1, D>> {
+        self.touch_seq = 0;
+        self.entries
+            .drain()
+            .map(|(_, entry)| EvictedDohEntry {
+                h2: entry.h2,
+                h1_idle: entry.h1_idle.into_iter().collect(),
+                dial: entry.dial,
+            })
+            .collect()
+    }
+
     #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn contains_key(&self, key: &K) -> bool {
         self.entries.contains_key(key)
@@ -885,6 +914,19 @@ impl<K, C> IdlePoolBucket<K, C> {
             entries: HashMap::new(),
             touch_seq: 0,
         }
+    }
+
+    /// Remove and return every parked idle connection across all server keys
+    /// for out-of-lock drop (for example on system DNS topology generation
+    /// rotation).
+    #[must_use = "drop drained connections outside the bucket lock"]
+    pub(crate) fn drain_all(&mut self) -> Vec<C> {
+        self.touch_seq = 0;
+        let mut drained = Vec::new();
+        for (_, entry) in self.entries.drain() {
+            drained.extend(entry.conns.into_iter().map(|(conn, _)| conn));
+        }
+        drained
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
@@ -3688,6 +3730,74 @@ mod tests {
         assert_eq!(
             inline_d.on_doh_failure(RetryDisposition::Retryable),
             RetryAction::Fail
+        );
+    }
+
+    #[test]
+    fn pool_buckets_drain_all_evicts_every_entry_and_resets_cleanly() {
+        let t0 = MonoTime::ZERO;
+
+        // 1. MuxPoolBucket::drain_all
+        let mut mux: MuxPoolBucket<u8, u32, u64> = MuxPoolBucket::new();
+        let _ = mux.acquire(&1, 4, |_| true, || 100u64);
+        let _ = mux.install(&1, 10u32, 4, |_| true);
+        let _ = mux.acquire(&2, 4, |_| true, || 200u64);
+        assert_eq!(mux.len(), 2);
+        let drained_mux = mux.drain_all();
+        assert_eq!(drained_mux.len(), 2);
+        assert_eq!(mux.len(), 0);
+        assert!(
+            drained_mux
+                .iter()
+                .any(|e| e.conn == Some(10) && e.dial == Some(100))
+        );
+        assert!(
+            drained_mux
+                .iter()
+                .any(|e| e.conn.is_none() && e.dial == Some(200))
+        );
+        // Bucket remains usable after draining.
+        let post = mux.acquire(&1, 4, |_| true, || 300u64);
+        assert_eq!(post.decision, MuxAcquireDecision::LeadDial(300));
+
+        // 2. DohPoolBucket::drain_all
+        let mut doh: DohPoolBucket<u8, u32, u16, u64> = DohPoolBucket::new();
+        let _ = doh.install_h2(&1, 11u32, 4, |_| true, |_| true);
+        let _ = doh.park_idle_h1(
+            &2,
+            22u16,
+            IdlePoolLimits {
+                max_idle_per_key: 2,
+                max_buckets: 4,
+            },
+            |_| true,
+            |_| true,
+        );
+        assert_eq!(doh.len(), 2);
+        let drained_doh = doh.drain_all();
+        assert_eq!(drained_doh.len(), 2);
+        assert_eq!(doh.len(), 0);
+        assert!(drained_doh.iter().any(|e| e.h2 == Some(11)));
+        assert!(drained_doh.iter().any(|e| e.h1_idle == vec![22]));
+
+        // 3. IdlePoolBucket::drain_all
+        let mut idle: IdlePoolBucket<u8, u32> = IdlePoolBucket::new();
+        let limits = IdlePoolLimits {
+            max_idle_per_key: 2,
+            max_buckets: 4,
+        };
+        assert!(idle.push(1, 101, t0, limits).is_empty());
+        assert!(idle.push(1, 102, t0, limits).is_empty());
+        assert!(idle.push(2, 201, t0, limits).is_empty());
+        assert_eq!(idle.len(), 2);
+        let mut drained_idle = idle.drain_all();
+        drained_idle.sort_unstable();
+        assert_eq!(drained_idle, vec![101, 102, 201]);
+        assert_eq!(idle.len(), 0);
+        assert!(
+            idle.pop_fresh(&1, t0, Duration::from_secs(10))
+                .conn
+                .is_none()
         );
     }
 }

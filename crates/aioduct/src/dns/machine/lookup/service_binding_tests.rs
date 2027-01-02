@@ -6255,3 +6255,318 @@ fn dnssec_svcb_secure_soa_less_negative_and_dname_cname_eviction() {
     assert_eq!(ans_ref.endpoints.len(), 1);
     assert_eq!(ans_ref.endpoints[0].target, "real-svc.example.com.");
 }
+
+#[test]
+fn dnssec_signed_malformed_svcb_authenticates_secure_and_falls_back_while_tampered_fails_bogus() {
+    let hierarchy = MockSignedHierarchy::new();
+    let mut env = SbEnv::new(true);
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env.machine_config = env
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    // 1. Validly DNSSEC-signed malformed `HTTPS` RR (truncated SVCB RDATA
+    //    `[0x00, 0x01]` signed verbatim per RFC 3597 §7): `decode_message_resilient`
+    //    decodes it into `Rdata::MalformedSvcb { rtype: Https, data }`, DNSSEC
+    //    validation succeeds (`Secure`), and `ServiceBindingTask` falls back
+    //    cleanly per RFC 9460 §2.2 (empty endpoints) instead of failing closed
+    //    with `Bogus(CanonicalizationFailed)`.
+    let malformed_wire_rr = Record::new(
+        name("broken-https.example.com."),
+        DnsClass::In,
+        120,
+        Rdata::Unknown {
+            rtype: RecordType::Https,
+            data: vec![0x00, 0x01],
+        },
+    );
+    let malformed_sig = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        &[Record::new(
+            name("broken-https.example.com."),
+            DnsClass::In,
+            120,
+            Rdata::MalformedSvcb {
+                rtype: RecordType::Https,
+                data: vec![0x00, 0x01],
+            },
+        )],
+        hierarchy.expiration,
+    );
+
+    let (mut m_ok, mut acts_ok) =
+        env.start(ServiceBindingQuery::https("broken-https.example.com.", 443));
+    let ans_ok = loop {
+        if acts_ok.len() == 1 && matches!(acts_ok[0], LookupAction::Finish(_)) {
+            break expect_finish(acts_ok).unwrap();
+        }
+        let sent = expect_single_query(acts_ok);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_ok = env.respond(
+                &mut m_ok,
+                &sent,
+                rcode,
+                false,
+                answers,
+                authorities,
+                Vec::new(),
+            );
+        } else {
+            acts_ok = env.respond(
+                &mut m_ok,
+                &sent,
+                Rcode::NoError,
+                false,
+                vec![malformed_wire_rr.clone(), malformed_sig.clone()],
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    };
+    assert!(
+        ans_ok.endpoints.is_empty(),
+        "validly signed malformed HTTPS RRset must fall back cleanly per RFC 9460 §2.2"
+    );
+
+    // 2. Tampering with one byte of the malformed wire RDATA after signing
+    //    MUST fail closed as `Bogus(SignatureVerificationFailed)`.
+    let tampered_wire_rr = Record::new(
+        name("tampered-https.example.com."),
+        DnsClass::In,
+        120,
+        Rdata::Unknown {
+            rtype: RecordType::Https,
+            data: vec![0x00, 0x02],
+        },
+    );
+    let untampered_sig = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        &[Record::new(
+            name("tampered-https.example.com."),
+            DnsClass::In,
+            120,
+            Rdata::MalformedSvcb {
+                rtype: RecordType::Https,
+                data: vec![0x00, 0x01],
+            },
+        )],
+        hierarchy.expiration,
+    );
+    let (mut m_bad, mut acts_bad) = env.start(ServiceBindingQuery::https(
+        "tampered-https.example.com.",
+        443,
+    ));
+    let err_bad = loop {
+        if acts_bad.len() == 1 && matches!(acts_bad[0], LookupAction::Finish(_)) {
+            break expect_finish(acts_bad).unwrap_err();
+        }
+        let sent = expect_single_query(acts_bad);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_bad = env.respond(
+                &mut m_bad,
+                &sent,
+                rcode,
+                false,
+                answers,
+                authorities,
+                Vec::new(),
+            );
+        } else {
+            acts_bad = env.respond(
+                &mut m_bad,
+                &sent,
+                Rcode::NoError,
+                false,
+                vec![tampered_wire_rr.clone(), untampered_sig.clone()],
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    };
+    assert_eq!(
+        err_bad.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::SignatureVerificationFailed),
+        "tampered malformed HTTPS wire RDATA must fail closed as SignatureVerificationFailed, got {err_bad:?}"
+    );
+}
+
+#[test]
+fn trusted_soa_less_nxdomain_in_service_binding_evicts_cached_answer_rank_siblings() {
+    let mut env = SbEnv::new(true);
+    let owner = name("gone-sb-no-soa.example.com.");
+    let responder = env.snapshot.config.name_servers[0].addr;
+
+    // Seed an Answer-rank A record for the service-binding owner.
+    env.cache.insert_positive(
+        CacheKey::global(owner.clone(), RecordType::A),
+        PositiveEntryInput {
+            records: vec![a_rr(
+                "gone-sb-no-soa.example.com.",
+                300,
+                Ipv4Addr::new(192, 0, 2, 77),
+            )],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder,
+                trust_negative_responses: true,
+                authenticated_data: false,
+            },
+        },
+        env.now,
+    );
+    assert!(
+        env.cache
+            .lookup(&CacheKey::global(owner.clone(), RecordType::A), env.now)
+            .is_some()
+    );
+
+    // Issue an HTTPS lookup and answer with a trusted SOA-less NXDOMAIN.
+    let (mut machine, acts) = env.start(ServiceBindingQuery::https(
+        "gone-sb-no-soa.example.com.",
+        443,
+    ));
+    let sent = expect_single_query(acts);
+    let _ = env.respond(
+        &mut machine,
+        &sent,
+        Rcode::NxDomain,
+        false,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+
+    // RFC 2308 §2.1: trusted SOA-less NXDOMAIN on HTTPS MUST evict Answer-rank A.
+    assert!(
+        env.cache
+            .lookup(&CacheKey::global(owner.clone(), RecordType::A), env.now)
+            .is_none(),
+        "trusted SOA-less NXDOMAIN on HTTPS must evict cached Answer-rank sibling A"
+    );
+
+    // RFC 2308 §§2.1-2.2: trusted SOA-less NODATA on HTTPS MUST evict stale
+    // cross-type NXDOMAIN on A.
+    let soa = soa_rr("example.com.", 300, 300);
+    let _ = env.cache.insert_negative(
+        CacheKey::global(owner.clone(), RecordType::A),
+        NegativeEntryInput {
+            kind: NegativeKind::NxDomain,
+            target_name: &owner,
+            soa_record: Some(&soa),
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder,
+                trust_negative_responses: true,
+                authenticated_data: false,
+            },
+        },
+        env.now,
+    );
+    assert!(env.cache.has_fresh_answer_rank_nxdomain_for_owner(
+        &owner,
+        &CacheScope::Global,
+        env.now
+    ));
+    let (mut machine2, acts2) = env.start(ServiceBindingQuery::https(
+        "gone-sb-no-soa.example.com.",
+        443,
+    ));
+    let sent2 = expect_single_query(acts2);
+    let _ = env.respond(
+        &mut machine2,
+        &sent2,
+        Rcode::NoError,
+        false,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(
+        !env.cache
+            .has_fresh_answer_rank_nxdomain_for_owner(&owner, &CacheScope::Global, env.now),
+        "trusted SOA-less NODATA on HTTPS must evict stale cross-type NXDOMAIN"
+    );
+
+    // AliasMode hop -> target returns trusted NODATA with Additional A glue
+    // while a stale cross-type NXDOMAIN exists at target: target's NXDOMAIN
+    // MUST be evicted BEFORE glue harvest so the Additional A glue is retained.
+    let alias_owner = name("alias-glue.example.com.");
+    let target_owner = name("target-glue.example.com.");
+    let _ = env.cache.insert_negative(
+        CacheKey::global(target_owner.clone(), RecordType::A),
+        NegativeEntryInput {
+            kind: NegativeKind::NxDomain,
+            target_name: &target_owner,
+            soa_record: Some(&soa),
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder,
+                trust_negative_responses: true,
+                authenticated_data: false,
+            },
+        },
+        env.now,
+    );
+    let (mut m_alias, acts_alias) =
+        env.start(ServiceBindingQuery::https("alias-glue.example.com.", 443));
+    let sent_alias = expect_single_query(acts_alias);
+    let alias_rr = Record::new(
+        alias_owner,
+        DnsClass::In,
+        120,
+        Rdata::Https(SvcbRecord {
+            priority: 0,
+            target_name: target_owner.clone(),
+            params: Vec::new(),
+        }),
+    );
+    let acts_target = env.respond(
+        &mut m_alias,
+        &sent_alias,
+        Rcode::NoError,
+        false,
+        vec![alias_rr],
+        Vec::new(),
+        Vec::new(),
+    );
+    let sent_target = expect_single_query(acts_target);
+    let acts_done = env.respond(
+        &mut m_alias,
+        &sent_target,
+        Rcode::NoError,
+        false,
+        Vec::new(),
+        vec![soa],
+        vec![a_rr(
+            "target-glue.example.com.",
+            120,
+            Ipv4Addr::new(192, 0, 2, 88),
+        )],
+    );
+    let ans_alias = expect_finish(acts_done).expect("AliasMode + NODATA with glue should settle");
+    assert!(
+        !env.cache.has_fresh_answer_rank_nxdomain_for_owner(
+            &target_owner,
+            &CacheScope::Global,
+            env.now
+        ),
+        "target NODATA must evict stale cross-type NXDOMAIN"
+    );
+    assert!(
+        ans_alias
+            .additional_addresses
+            .values()
+            .any(|ips| ips.contains(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 88)))),
+        "valid Additional A glue on trusted NODATA must not be dropped by stale NXDOMAIN: {:?}",
+        ans_alias.additional_addresses
+    );
+}

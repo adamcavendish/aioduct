@@ -1208,6 +1208,66 @@ const STUCK_TX_BLOCKED_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const STUCK_TX_BLOCKED_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const MAX_STUCK_BACKOFF_SHIFT: u8 = 10;
 
+/// Poll an active outbound `udp_send` slot, recycling its buffer and mapping
+/// fatal UDP send errors on completion.
+///
+/// Returns `Poll::Pending` while the send is still in flight,
+/// `Poll::Ready(Ok(true))` when a send completed (or suffered a non-fatal
+/// transient UDP error such as `ENOBUFS`), `Poll::Ready(Ok(false))` when no
+/// send was active, or `Poll::Ready(Err(fatal))` on a fatal socket error.
+fn poll_dns_quic_send_slot<F>(
+    mut send_slot: Pin<&mut Option<F>>,
+    proto: &mut DnsQuicProto,
+    cx: &mut Context<'_>,
+) -> Poll<Result<bool, DnsError>>
+where
+    F: Future<Output = (io::Result<usize>, Vec<u8>)>,
+{
+    let Some(fut) = send_slot.as_mut().as_pin_mut() else {
+        return Poll::Ready(Ok(false));
+    };
+    match fut.poll(cx) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready((res, buf)) => {
+            send_slot.set(None);
+            proto.recycle_tx_buf(buf);
+            match res {
+                Ok(_) => Poll::Ready(Ok(true)),
+                Err(err) => match classify_udp_send_error(err, proto.connected) {
+                    Some(fatal) => Poll::Ready(Err(fatal)),
+                    None => Poll::Ready(Ok(true)),
+                },
+            }
+        }
+    }
+}
+
+/// Drive a latched `deferred_connect_out` to completion once any already-active
+/// outbound `send_slot` finishes, mapping fatal UDP send errors through
+/// `handler.on_terminal_error`.
+fn poll_deferred_connect_out<F, H>(
+    deferred_connect_out: &mut Option<H::Output>,
+    send_slot: Pin<&mut Option<F>>,
+    proto: &mut DnsQuicProto,
+    handler: &mut H,
+    now: MonoTime,
+    cx: &mut Context<'_>,
+) -> Option<Poll<H::Output>>
+where
+    F: Future<Output = (io::Result<usize>, Vec<u8>)>,
+    H: QuicSessionHandler,
+{
+    let out = deferred_connect_out.take()?;
+    Some(match poll_dns_quic_send_slot(send_slot, proto, cx) {
+        Poll::Pending => {
+            *deferred_connect_out = Some(out);
+            Poll::Pending
+        }
+        Poll::Ready(Ok(_)) => Poll::Ready(out),
+        Poll::Ready(Err(fatal)) => Poll::Ready(handler.on_terminal_error(proto, fatal, now)),
+    })
+}
+
 /// Drive one QUIC connection over `sock` until `handler` breaks or a fatal
 /// QUIC/TLS/UDP error terminates the session.
 ///
@@ -1225,20 +1285,24 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
     let mut timer_slot = pin!(ArmedTimer::<T::Sleep>::new());
     let mut spare_recv_buf = Some(Vec::with_capacity(UDP_RECV_BUF_LEN));
     let mut flush_before_overflow_drain = false;
+    let mut deferred_connect_out: Option<H::Output> = None;
 
     poll_fn(|cx| {
+        if let Some(poll) = poll_deferred_connect_out(
+            &mut deferred_connect_out,
+            send_slot.as_mut(),
+            proto,
+            handler,
+            T::now(),
+            cx,
+        ) {
+            return poll;
+        }
         if flush_before_overflow_drain {
             flush_before_overflow_drain = false;
-            if let Some(fut) = send_slot.as_mut().as_pin_mut()
-                && let Poll::Ready((res, buf)) = Future::poll(fut, cx)
+            if let Poll::Ready(Err(fatal)) = poll_dns_quic_send_slot(send_slot.as_mut(), proto, cx)
             {
-                send_slot.set(None);
-                proto.recycle_tx_buf(buf);
-                if let Err(err) = res
-                    && let Some(fatal) = classify_udp_send_error(err, proto.connected)
-                {
-                    return Poll::Ready(handler.on_terminal_error(proto, fatal, T::now()));
-                }
+                return Poll::Ready(handler.on_terminal_error(proto, fatal, T::now()));
             }
         }
         let mut timeout_due = timer_slot
@@ -1315,7 +1379,18 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                     Event::Connected => {
                         proto.connected = true;
                         if let ControlFlow::Break(out) = handler.on_connected(proto, ev_now) {
-                            return Poll::Ready(out);
+                            if send_slot.is_none() {
+                                return Poll::Ready(out);
+                            }
+                            // Wait for the already-submitted outbound `send_slot`
+                            // future to finish before returning so completion-based
+                            // I/O (io_uring/IOCP) never drops an in-flight
+                            // handshake transmit, while immediately stopping
+                            // `proto.conn.poll()` and `recv_slot` so early
+                            // 0.5-RTT/1-RTT stream events remain queued for the
+                            // session driver.
+                            deferred_connect_out = Some(out);
+                            break;
                         }
                     }
                     Event::ConnectionLost { reason } => {
@@ -1336,6 +1411,17 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                 }
             }
 
+            if let Some(poll) = poll_deferred_connect_out(
+                &mut deferred_connect_out,
+                send_slot.as_mut(),
+                proto,
+                handler,
+                T::now(),
+                cx,
+            ) {
+                return poll;
+            }
+
             if proto.conn.is_drained() {
                 return Poll::Ready(handler.on_terminal_error(
                     proto,
@@ -1354,18 +1440,15 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                     send_slot.set(Some(T::udp_send(sock, pkt)));
                 }
             }
-            if let Some(fut) = send_slot.as_mut().as_pin_mut()
-                && let Poll::Ready((res, buf)) = fut.poll(cx)
-            {
-                send_slot.set(None);
-                proto.recycle_tx_buf(buf);
-                if let Err(err) = res
-                    && let Some(fatal) = classify_udp_send_error(err, proto.connected)
-                {
+            match poll_dns_quic_send_slot(send_slot.as_mut(), proto, cx) {
+                Poll::Ready(Ok(true)) => {
+                    progressed = true;
+                    tx_progressed = true;
+                }
+                Poll::Ready(Ok(false)) | Poll::Pending => {}
+                Poll::Ready(Err(fatal)) => {
                     return Poll::Ready(handler.on_terminal_error(proto, fatal, T::now()));
                 }
-                progressed = true;
-                tx_progressed = true;
             }
             let tx_blocked = send_slot.is_some();
 
@@ -1660,9 +1743,7 @@ pub(super) mod virtual_quic_test {
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::pin;
-    #[cfg(feature = "doh3")]
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::task::{Poll, Waker};
     use std::time::{Duration, Instant, SystemTime};
@@ -1788,7 +1869,6 @@ pub(super) mod virtual_quic_test {
             self.inner.lock().drop_next_c2s = count;
         }
 
-        #[cfg(feature = "doh3")]
         pub(in crate::dns::driver) fn wake_server(&self) {
             let waker = self.inner.lock().server_waker.take();
             if let Some(w) = waker {
@@ -1844,6 +1924,20 @@ pub(super) mod virtual_quic_test {
 
         pub(super) fn take_c2s(&self) -> Vec<(SocketAddr, Vec<u8>)> {
             self.inner.lock().c2s.drain(..).collect()
+        }
+
+        #[cfg(feature = "doq")]
+        pub(super) fn poll_c2s(
+            &self,
+            cx: &mut std::task::Context<'_>,
+        ) -> Option<(SocketAddr, Vec<u8>)> {
+            let mut state = self.inner.lock();
+            if let Some(pkt) = state.c2s.pop_front() {
+                Some(pkt)
+            } else {
+                state.server_waker = Some(cx.waker().clone());
+                None
+            }
         }
 
         fn send_c2s(&self, from: SocketAddr, pkt: Vec<u8>) {
@@ -2021,6 +2115,8 @@ pub(super) mod virtual_quic_test {
         Echo,
         ResetStream(u64),
         HoldForCancel,
+        HoldUntilReleased,
+        SendMalformedFrame,
     }
 
     #[cfg(feature = "doh3")]
@@ -2074,6 +2170,8 @@ pub(super) mod virtual_quic_test {
         observed_client_reset_codes: Mutex<Vec<u64>>,
         #[cfg(feature = "doq")]
         early_reply_once: Mutex<Option<Vec<u8>>>,
+        #[cfg(feature = "doq")]
+        held_doq_released: AtomicBool,
         pub(in crate::dns::driver) queries_received: AtomicUsize,
         #[cfg(feature = "doh3")]
         pub(in crate::dns::driver) client_reset_frames: AtomicUsize,
@@ -2137,6 +2235,11 @@ pub(super) mod virtual_quic_test {
         pub(in crate::dns::driver) fn set_early_reply_once(&self, framed: Vec<u8>) {
             *self.early_reply_once.lock() = Some(framed);
         }
+
+        #[cfg(feature = "doq")]
+        pub(in crate::dns::driver) fn release_held_doq(&self) {
+            self.held_doq_released.store(true, Ordering::Release);
+        }
     }
 
     #[cfg(feature = "doq")]
@@ -2145,6 +2248,7 @@ pub(super) mod virtual_quic_test {
         conn: &mut Connection,
         id: StreamId,
         stream_bufs: &mut HashMap<(ConnectionHandle, StreamId), Vec<u8>>,
+        held_replies: &mut Vec<(ConnectionHandle, StreamId, Vec<u8>)>,
         stats: &VirtualServerStats,
         on_query: &mut F,
     ) where
@@ -2193,6 +2297,13 @@ pub(super) mod virtual_quic_test {
                         .reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
                 }
                 VirtualDoqAction::HoldForCancel => {}
+                VirtualDoqAction::HoldUntilReleased => {
+                    held_replies.push((handle, id, framed));
+                }
+                VirtualDoqAction::SendMalformedFrame => {
+                    let _ = conn.send_stream(id).write(&[0x00, 0x00]);
+                    let _ = conn.send_stream(id).finish();
+                }
             }
         }
     }
@@ -2216,6 +2327,7 @@ pub(super) mod virtual_quic_test {
         );
         let mut conns: HashMap<ConnectionHandle, (SocketAddr, Connection)> = HashMap::new();
         let mut stream_bufs: HashMap<(ConnectionHandle, StreamId), Vec<u8>> = HashMap::new();
+        let mut held_replies: Vec<(ConnectionHandle, StreamId, Vec<u8>)> = Vec::new();
         let mut early_replied_streams: HashSet<(ConnectionHandle, StreamId)> = HashSet::new();
         let mut response_buf = Vec::new();
         let mut tx_buf = Vec::new();
@@ -2340,6 +2452,7 @@ pub(super) mod virtual_quic_test {
                                         conn,
                                         sid,
                                         &mut stream_bufs,
+                                        &mut held_replies,
                                         &stats,
                                         &mut on_query,
                                     );
@@ -2361,6 +2474,7 @@ pub(super) mod virtual_quic_test {
                                     conn,
                                     id,
                                     &mut stream_bufs,
+                                    &mut held_replies,
                                     &stats,
                                     &mut on_query,
                                 );
@@ -2384,6 +2498,20 @@ pub(super) mod virtual_quic_test {
                             }
                             _ => {}
                         }
+                    }
+
+                    if stats.held_doq_released.load(Ordering::Acquire) && !held_replies.is_empty() {
+                        let mut remaining = Vec::new();
+                        for (h, sid, framed) in held_replies.drain(..) {
+                            if h == handle {
+                                let _ = conn.send_stream(sid).write(&framed);
+                                let _ = conn.send_stream(sid).finish();
+                                progressed = true;
+                            } else {
+                                remaining.push((h, sid, framed));
+                            }
+                        }
+                        held_replies = remaining;
                     }
 
                     loop {
@@ -2414,6 +2542,7 @@ pub(super) mod virtual_quic_test {
                 for handle in to_remove {
                     conns.remove(&handle);
                     stream_bufs.retain(|(h, _), _| *h != handle);
+                    held_replies.retain(|(h, _, _)| *h != handle);
                     early_replied_streams.retain(|(h, _)| *h != handle);
                 }
 
@@ -4847,5 +4976,181 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(all(
+        feature = "doq",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
+    #[test]
+    fn connect_dns_quic_waits_for_in_flight_tx_before_completing_handshake() {
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _guard = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(10)), &[b"doq"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            // Block client outbound sends right after the Initial reaches the
+            // server so the client receives Server Handshake Finished and enters
+            // `Event::Connected` while its TLS Finished send is still `Pending`.
+            let block_after_initial = Arc::new(AtomicBool::new(true));
+            let block_bg = Arc::clone(&block_after_initial);
+            let fabric_server = fabric.clone();
+            let stats_bg = Arc::clone(&stats);
+            FakeRuntime::spawn_send(async move {
+                let mut ep = Endpoint::new(
+                    Arc::new(EndpointConfig::default()),
+                    Some(Arc::new(server_cfg)),
+                    false,
+                    Some([29u8; 32]),
+                );
+                let server_bridge = QuinnInstantBridge::new(FakeRuntime::now());
+                let mut conn: Option<(ConnectionHandle, Connection)> = None;
+                let mut buf = Vec::new();
+                poll_fn::<(), _>(|cx| {
+                    let mut progressed = false;
+                    while let Some((client_addr, pkt)) = fabric_server.poll_c2s(cx) {
+                        progressed = true;
+                        let now = server_bridge.to_quinn(FakeRuntime::now());
+                        buf.clear();
+                        if let Some(ev) = ep.handle(
+                            now,
+                            client_addr,
+                            None,
+                            None,
+                            BytesMut::from(pkt.as_slice()),
+                            &mut buf,
+                        ) {
+                            match ev {
+                                DatagramEvent::NewConnection(incoming) => {
+                                    buf.clear();
+                                    if let Ok((ch, mut c)) =
+                                        ep.accept(incoming, now, &mut buf, None)
+                                    {
+                                        // Open an early 0.5-RTT server-initiated
+                                        // unidirectional stream in the same flight
+                                        // as Server Finished to verify `connect_dns_quic`
+                                        // never swallows early `StreamEvent::Opened`
+                                        // events (RFC 9250 §4.3.3 / RFC 9114 §6.1).
+                                        if let Some(sid) = c.streams().open(quinn_proto::Dir::Uni) {
+                                            let _ = c.send_stream(sid).write(b"early");
+                                            let _ = c.send_stream(sid).finish();
+                                        }
+                                        conn = Some((ch, c));
+                                        if block_bg.swap(false, Ordering::SeqCst) {
+                                            fabric_server.set_tx_blocked(true);
+                                        }
+                                    }
+                                    if !buf.is_empty() {
+                                        fabric_server.send_s2c(client_addr, buf.clone());
+                                    }
+                                }
+                                DatagramEvent::ConnectionEvent(ch, cev) => {
+                                    if let Some((cur, ref mut c)) = conn
+                                        && cur == ch
+                                    {
+                                        c.handle_event(cev);
+                                    }
+                                }
+                                DatagramEvent::Response(t) => {
+                                    let end = t.size.min(buf.len());
+                                    if end > 0 {
+                                        fabric_server.send_s2c(t.destination, buf[..end].to_vec());
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((ch, ref mut c)) = conn {
+                            let now = server_bridge.to_quinn(FakeRuntime::now());
+                            while let Some(ev) = c.poll_endpoint_events() {
+                                if let Some(cev) = ep.handle_event(ch, ev) {
+                                    c.handle_event(cev);
+                                }
+                            }
+                            while let Some(ev) = c.poll() {
+                                if matches!(ev, Event::Connected) {
+                                    stats_bg.accepted_connections.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            loop {
+                                buf.clear();
+                                let Some(t) = c.poll_transmit(now, 1, &mut buf) else {
+                                    break;
+                                };
+                                let end = t.size.min(buf.len());
+                                if end > 0 {
+                                    fabric_server.send_s2c(t.destination, buf[..end].to_vec());
+                                }
+                            }
+                        }
+                    }
+                    if progressed {
+                        cx.waker().wake_by_ref();
+                    }
+                    Poll::Pending
+                })
+                .await;
+            });
+
+            let client_cfg = build_dns_quic_client_config(
+                client_tls.doq_client_config(),
+                TransportConfig::default(),
+                b"doq",
+            )
+            .unwrap();
+            let connect_res = Arc::new(parking_lot::Mutex::new(None));
+            let connect_res_bg = Arc::clone(&connect_res);
+            FakeRuntime::spawn_send(async move {
+                let res = connect_dns_quic::<VirtualUdpTransport>(
+                    "127.0.0.1:853".parse().unwrap(),
+                    "virtual.doq.test",
+                    client_cfg,
+                )
+                .await;
+                *connect_res_bg.lock() = Some(res);
+            });
+
+            // Client received Server Handshake Finished (`Event::Connected`)
+            // while outbound `send_slot` is blocked (`Pending`): `connect_dns_quic`
+            // MUST wait for `send_slot` to finish rather than returning early
+            // and dropping the in-flight handshake packet.
+            rt.run_until_stalled();
+            assert!(
+                connect_res.lock().is_none(),
+                "connect_dns_quic must defer breaking until in-flight send_slot finishes"
+            );
+
+            // Unblocking TX lets the in-flight TLS Finished send complete and
+            // finishes the handshake cleanly on both client and server.
+            fabric.set_tx_blocked(false);
+            rt.run_until_stalled();
+            let mut est = connect_res
+                .lock()
+                .take()
+                .expect("connect_dns_quic must complete once send_slot finishes")
+                .expect("handshake should succeed");
+            assert!(est.proto.is_connected());
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+
+            // The server's 0.5-RTT unidirectional stream MUST still be queued
+            // in `est.proto.conn` for the session driver (`PooledDoqHandler` /
+            // `PooledDoh3Handler`) rather than silently swallowed during
+            // handshake flush.
+            let mut saw_early_stream = false;
+            while let Some(ev) = est.proto.conn.poll() {
+                if matches!(
+                    ev,
+                    Event::Stream(StreamEvent::Opened {
+                        dir: quinn_proto::Dir::Uni
+                    })
+                ) {
+                    saw_early_stream = true;
+                }
+            }
+            assert!(
+                saw_early_stream,
+                "connect_dns_quic must preserve early 0.5-RTT StreamEvent::Opened for the session driver"
+            );
+        });
     }
 }

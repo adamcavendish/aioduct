@@ -350,6 +350,7 @@ pub enum Rdata {
     /// without dropping the entire DNS message.
     MalformedSvcb {
         rtype: RecordType,
+        data: Vec<u8>,
     },
     /// Uninterpreted opaque RDATA preserving exact wire bytes (RFC 3597 §3).
     Unknown {
@@ -376,7 +377,7 @@ impl Rdata {
             Self::Nsec3Param(_) => RecordType::Nsec3Param,
             Self::Svcb(_) => RecordType::Svcb,
             Self::Https(_) => RecordType::Https,
-            Self::MalformedSvcb { rtype } => *rtype,
+            Self::MalformedSvcb { rtype, .. } => *rtype,
             Self::Unknown { rtype, .. } => *rtype,
         }
     }
@@ -386,7 +387,11 @@ impl Rdata {
     pub const fn requires_in_class(&self) -> bool {
         matches!(
             self,
-            Self::A(_) | Self::Aaaa(_) | Self::Svcb(_) | Self::Https(_)
+            Self::A(_)
+                | Self::Aaaa(_)
+                | Self::Svcb(_)
+                | Self::Https(_)
+                | Self::MalformedSvcb { .. }
         )
     }
 

@@ -763,8 +763,13 @@ impl ServiceBindingTask {
             ctx.cache.invalidate(&CacheKey::new(
                 self.current_owner.clone(),
                 RecordType::Cname,
-                response_scope,
+                response_scope.clone(),
             ));
+            // RFC 2308 §§2.1-2.2: a `NOERROR` response carrying an Answer
+            // SVCB/HTTPS RRset proves `current_owner` exists; evict any stale
+            // cross-type `NXDOMAIN` before falling back to `A`/`AAAA`.
+            ctx.cache
+                .invalidate_nxdomain_for_owner(&self.current_owner, &response_scope);
             return SvcbStepOutcome::Settled(ServiceBindingSettlement::Resolved(
                 LookupServiceBindingAnswer::empty(),
             ));
@@ -811,16 +816,12 @@ impl ServiceBindingTask {
 
         let soa = select_negative_soa(&response.message.authorities, &self.current_owner);
         if rcode == Rcode::NxDomain {
-            // RFC 2308 §2.1: NXDOMAIN asserts that `current_owner` does not
-            // exist — never harvest Additional addresses for a non-existent
-            // domain, and evict any prior lower-rank Additional/ephemeral
-            // addresses cached for it on an earlier hop.
+            // RFC 2308 §§2.1-2.2: NXDOMAIN asserts that `current_owner` does
+            // not exist for ANY RR type — never harvest Additional addresses
+            // for a non-existent domain, and clear any ephemeral target before
+            // `finalize_negative` applies cache invalidation / negative caching.
             let cur = self.current_owner.clone();
             self.remove_ephemeral_target(&cur);
-            if meta.trust_negative_responses {
-                ctx.cache
-                    .invalidate_additional_for_owner(&cur, &response_scope);
-            }
             return SvcbStepOutcome::Settled(self.finalize_negative(
                 NegativeKind::NxDomain,
                 soa,
@@ -848,17 +849,18 @@ impl ServiceBindingTask {
             return SvcbStepOutcome::Continue;
         }
         if self.alias_hops > 0 && allow_additional_glue {
-            // RFC 1034 §3.6.2: `current_owner` just returned NODATA,
-            // proving it is not a CNAME — harvest direct A/AAAA glue
-            // only (never follow a contradictory Additional CNAME at
-            // `current_owner`). When the responder is trusted (or proved via
-            // RFC 6762 §6.1 synthesized NSEC), invalidate any prior/stale-grace
-            // CNAME at `current_owner` BEFORE harvesting so opportunistic
-            // caching of the direct glue is not blocked by a superseded CNAME
-            // slot. If an Answer-section CNAME bridged `last_alias_target` to
-            // `current_owner`, associate the direct glue with
-            // `last_alias_target` (and any intermediate Answer CNAME owners)
-            // directly without walking Additional records at
+            // RFC 1034 §3.6.2 / RFC 2308 §§2.1-2.2: `current_owner` just
+            // returned NODATA (`NOERROR`), proving it exists and is not a
+            // CNAME — harvest direct A/AAAA glue only (never follow a
+            // contradictory Additional CNAME at `current_owner`). When the
+            // responder is trusted (or proved via RFC 6762 §6.1 synthesized
+            // NSEC), invalidate any prior/stale-grace CNAME and any stale
+            // cross-type `NXDOMAIN` at `current_owner` BEFORE harvesting so
+            // opportunistic caching and ephemeral glue retention are not
+            // blocked by superseded cache slots. If an Answer-section CNAME
+            // bridged `last_alias_target` to `current_owner`, associate the
+            // direct glue with `last_alias_target` (and any intermediate Answer
+            // CNAME owners) directly without walking Additional records at
             // `last_alias_target` (RFC 9460 §10.4.4, RFC 1034 §3.6.2).
             let cur = self.current_owner.clone();
             if meta.trust_negative_responses || mdns_nsec_ttl.is_some() {
@@ -868,6 +870,8 @@ impl ServiceBindingTask {
                     RecordType::Cname,
                     response_scope.clone(),
                 ));
+                ctx.cache
+                    .invalidate_nxdomain_for_owner(&cur, &response_scope);
             }
             let alias_bridge = self
                 .last_alias_target
@@ -1921,6 +1925,16 @@ impl ServiceBindingTask {
                     RecordType::Cname,
                     commit.scope.clone(),
                 ));
+                match kind {
+                    NegativeKind::NxDomain => {
+                        ctx.cache
+                            .invalidate_for_nxdomain(&self.current_owner, commit.scope);
+                    }
+                    NegativeKind::NoData => {
+                        ctx.cache
+                            .invalidate_nxdomain_for_owner(&self.current_owner, commit.scope);
+                    }
+                }
                 self.chain_valid_until = None;
                 if !security.is_secure_terminal() {
                     self.all_hops_authenticated = false;
@@ -2421,7 +2435,7 @@ fn extract_svcb_owner_step(
                 cname_target = Some(target.clone());
                 cname_records.push(record.clone());
             }
-            Rdata::MalformedSvcb { rtype } if *rtype == qtype => {
+            Rdata::MalformedSvcb { rtype, .. } if *rtype == qtype => {
                 has_malformed_svcb = true;
             }
             rdata if extract_svcb_rdata(qtype, rdata).is_some() => {

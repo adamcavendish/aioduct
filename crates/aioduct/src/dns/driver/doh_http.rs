@@ -325,7 +325,7 @@ where
 /// Drive a Hyper HTTP/1.1 connection future and optional inline background
 /// tasks alongside a foreground request or body-frame future without spawning.
 pub(super) async fn drive_connection_step<C, ConnErr, F, O, P, E, M>(
-    mut conn: Pin<&mut C>,
+    conn: Pin<&mut C>,
     conn_state: &mut ConnDriveState,
     mut poll_background: P,
     mut background_empty: E,
@@ -340,37 +340,82 @@ where
     M: FnOnce(ConnErr) -> DnsError,
 {
     let mut foreground = std::pin::pin!(foreground);
-    let mut map_conn_err = Some(map_conn_err);
+    struct ConnDriver<'a, C, M> {
+        conn: Pin<&'a mut C>,
+        state: &'a mut ConnDriveState,
+        map_err: Option<M>,
+    }
+    impl<C, ConnErr, M> ConnDriver<'_, C, M>
+    where
+        C: Future<Output = Result<(), ConnErr>>,
+        M: FnOnce(ConnErr) -> DnsError,
+    {
+        fn poll(&mut self, cx: &mut Context<'_>) -> bool {
+            if self.state.done {
+                return false;
+            }
+            match self.conn.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.state.done = true;
+                    true
+                }
+                Poll::Ready(Err(err)) => {
+                    self.state.done = true;
+                    if let Some(mapper) = self.map_err.take() {
+                        self.state.err = Some(mapper(err));
+                    }
+                    true
+                }
+                Poll::Pending => false,
+            }
+        }
+
+        fn resolve_foreground<O>(
+            &mut self,
+            res: Result<O, DnsError>,
+            cx: &mut Context<'_>,
+        ) -> Result<O, DnsError> {
+            let is_generic_conn_drop = |err: &DnsError| {
+                matches!(
+                    err,
+                    DnsError::UnexpectedEof
+                        | DnsError::Http {
+                            kind: DnsHttpKind::Canceled | DnsHttpKind::Transport,
+                            ..
+                        }
+                )
+            };
+            match res {
+                Ok(val) => Ok(val),
+                Err(fg_err) if is_generic_conn_drop(&fg_err) => {
+                    let _ = self.poll(cx);
+                    Err(self.state.err.take().unwrap_or(fg_err))
+                }
+                Err(fg_err) => Err(fg_err),
+            }
+        }
+    }
+
+    let mut driver = ConnDriver {
+        conn,
+        state: conn_state,
+        map_err: Some(map_conn_err),
+    };
     poll_fn(|cx| {
         for pass in 0..MAX_INLINE_DRIVE_PASSES {
             if let Poll::Ready(res) = foreground.as_mut().poll(cx) {
-                return Poll::Ready(res);
+                return Poll::Ready(driver.resolve_foreground(res, cx));
             }
-            let mut progressed = false;
-            if !conn_state.done {
-                match conn.as_mut().poll(cx) {
-                    Poll::Ready(Ok(())) => {
-                        conn_state.done = true;
-                        progressed = true;
-                    }
-                    Poll::Ready(Err(err)) => {
-                        conn_state.done = true;
-                        progressed = true;
-                        if let Some(mapper) = map_conn_err.take() {
-                            conn_state.err = Some(mapper(err));
-                        }
-                    }
-                    Poll::Pending => {}
-                }
-            }
+            let mut progressed = driver.poll(cx);
             if poll_background(cx) {
                 progressed = true;
             }
             if let Poll::Ready(res) = foreground.as_mut().poll(cx) {
-                return Poll::Ready(res);
+                return Poll::Ready(driver.resolve_foreground(res, cx));
             }
-            if conn_state.done && background_empty() {
-                return Poll::Ready(Err(conn_state
+            if driver.state.done && background_empty() {
+                return Poll::Ready(Err(driver
+                    .state
                     .err
                     .take()
                     .unwrap_or(DnsError::UnexpectedEof)));
@@ -499,11 +544,16 @@ pub(super) fn map_h2_aioduct_error(err: AioductError) -> DnsError {
                     }
                 }
             }
+            HttpProtocolError::Timeout { .. } => DnsError::Http {
+                kind: DnsHttpKind::TimedOut,
+                message: protocol.to_string(),
+            },
             _ => DnsError::Http {
                 kind: DnsHttpKind::Transport,
                 message: protocol.to_string(),
             },
         },
+        AioductError::Timeout => DnsError::TimedOut,
         AioductError::Io(io_err) => {
             if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
                 DnsError::UnexpectedEof

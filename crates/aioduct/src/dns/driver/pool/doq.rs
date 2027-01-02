@@ -15,9 +15,9 @@
 //!   cleanly when cancelled or idle
 //! - Idle expiration uses lazily anchored `Timeline` / `MonoTime` /
 //!   [`ArmedMonoSleep`] clamped to `min(local, peer max_idle_timeout)`
-//! - Driver cancellation drops in strict order: `retire_guard` -> `handler`
-//!   (`fail_all`, marking unsent `queued`/`deferred` queries `Retryable`) ->
-//!   `CloseOnDropQuic` (`CONNECTION_CLOSE(DOQ_NO_ERROR)`).
+//! - Driver cancellation drops in strict order: `retire_guard` ->
+//!   `CloseOnDropQuic` (`CONNECTION_CLOSE(DOQ_NO_ERROR)`) -> `handler`
+//!   (`fail_all`, marking unsent `queued`/`deferred` queries `Retryable`).
 
 #![forbid(unsafe_code)]
 
@@ -444,10 +444,20 @@ impl<T: DnsTransport> PooledDoqHandler<T> {
                 }
                 SendProgress::Stopped(code) => {
                     let err = unexpected_stop_sending_error(Some(code.into_inner()));
-                    pending.reply.send(DoqSendOutcome::Failed {
-                        error: err.clone(),
-                        retry: RetryDisposition::Terminal,
-                    });
+                    // Keep the stream in `self.active` so `DoqMuxDriver::run`
+                    // drops `retire_guard` and flushes
+                    // `CONNECTION_CLOSE(DOQ_PROTOCOL_ERROR)` BEFORE `fail_all`
+                    // wakes the caller.
+                    self.active.insert(
+                        stream_id,
+                        ActiveDoqStream {
+                            query_id: pending.query_id,
+                            writer,
+                            reuse: pending.reuse,
+                            decoder: None,
+                            reply: pending.reply,
+                        },
+                    );
                     return ControlFlow::Break(DoqDriverExit::ProtocolViolation {
                         reason: REASON_UNEXPECTED_STOP_SENDING,
                         error: err,
@@ -471,27 +481,37 @@ impl<T: DnsTransport> PooledDoqHandler<T> {
         reply.send(DoqSendOutcome::Failed { error, retry });
     }
 
-    fn fail_deferred_retryable(&mut self, error: &DnsError) {
-        for pending in self.deferred.drain(..) {
+    fn request_retirement(&self) {
+        let mut shared = self.shared.lock();
+        shared.liveness.request_retirement();
+    }
+
+    fn fail_pending_sends(
+        pending_sends: impl IntoIterator<Item = PendingDoqQuery>,
+        error: &DnsError,
+        unsent_fresh_retry: RetryDisposition,
+    ) {
+        for pending in pending_sends {
+            let retry = match pending.reuse {
+                ConnReuse::Fresh => unsent_fresh_retry,
+                ConnReuse::Reused => RetryDisposition::Retryable,
+            };
             pending.reply.send(DoqSendOutcome::Failed {
                 error: error.clone(),
-                retry: RetryDisposition::Retryable,
+                retry,
             });
         }
     }
 
-    fn fail_all(&mut self, error: &DnsError) {
+    fn fail_deferred_retryable(&mut self, error: &DnsError) {
+        Self::fail_pending_sends(self.deferred.drain(..), error, RetryDisposition::Retryable);
+    }
+
+    fn fail_all(&mut self, error: &DnsError, unsent_fresh_retry: RetryDisposition) {
         self.callers_notified = true;
         let drained_queued = close_and_drain_shared_queued(&self.shared);
-        // Queued and deferred queries were never transmitted on this QUIC
-        // connection and are always safe to retry on a fresh connection.
-        for pending in drained_queued {
-            pending.reply.send(DoqSendOutcome::Failed {
-                error: error.clone(),
-                retry: RetryDisposition::Retryable,
-            });
-        }
-        self.fail_deferred_retryable(error);
+        Self::fail_pending_sends(drained_queued, error, unsent_fresh_retry);
+        Self::fail_pending_sends(self.deferred.drain(..), error, unsent_fresh_retry);
         //= references/rfc/rfc9250.txt#section-4.4
         //# If a connection fails, all the
         //# in-progress transactions on that connection MUST be abandoned.
@@ -508,12 +528,12 @@ impl<T: DnsTransport> PooledDoqHandler<T> {
 impl<T: DnsTransport> Drop for PooledDoqHandler<T> {
     fn drop(&mut self) {
         if !self.callers_notified {
-            // Ensure cancelling `DoqMuxDriver::run` still drains `shared.queued`
-            // and `self.deferred` as `RetryDisposition::Retryable` (even for
-            // `ConnReuse::Fresh`) BEFORE `CloseOnDropQuic::drop` flushes
-            // `CONNECTION_CLOSE(DOQ_NO_ERROR)`.
+            // Runs AFTER `CloseOnDropQuic::drop` has flushed synchronous
+            // `CONNECTION_CLOSE(DOQ_NO_ERROR)` so waking callers never tear
+            // down a per-session blocking runtime before the close datagram is
+            // sent.
             let err = closed_error("DoQ connection driver cancelled");
-            self.fail_all(&err);
+            self.fail_all(&err, RetryDisposition::Retryable);
         }
     }
 }
@@ -664,10 +684,11 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
                                     SendProgress::Stopped(code) => {
                                         let err =
                                             unexpected_stop_sending_error(Some(code.into_inner()));
-                                        done.reply.send(DoqSendOutcome::Failed {
-                                            error: err.clone(),
-                                            retry: RetryDisposition::Terminal,
-                                        });
+                                        // Re-insert into `self.active` so
+                                        // `DoqMuxDriver::run` evicts and flushes
+                                        // `CONNECTION_CLOSE(DOQ_PROTOCOL_ERROR)`
+                                        // BEFORE `fail_all` wakes the caller.
+                                        self.active.insert(id, done);
                                         return ControlFlow::Break(
                                             DoqDriverExit::ProtocolViolation {
                                                 reason: REASON_UNEXPECTED_STOP_SENDING,
@@ -702,9 +723,22 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
                         // only this single DNS transaction; an unexpected error
                         // code such as `DOQ_PROTOCOL_ERROR` on `RESET_STREAM`
                         // MUST be treated identically to `DOQ_UNSPECIFIED_ERROR`.
-                        let reset_action = self.lifecycle.on_peer_stream_reset(now);
                         let error = stream_reset_error(code.into_inner());
+                        let mut should_exit_gracefully = false;
                         if let Some(removed) = self.active.remove(&id) {
+                            if self.lifecycle.on_peer_stream_reset(now)
+                                == QuicResetAction::RetireThresholdReached
+                            {
+                                // Publish retirement BEFORE waking `removed.reply` so a
+                                // multi-threaded caller retrying immediately observes
+                                // `!handle.is_usable()` and dials a fresh connection,
+                                // while healthy concurrent sibling streams drain cleanly.
+                                self.request_retirement();
+                                self.fail_deferred_retryable(&closed_error(
+                                    "DoQ connection retired after consecutive stream resets",
+                                ));
+                                should_exit_gracefully = self.active.is_empty();
+                            }
                             self.publish_dns_activity_if_changed();
                             if !removed.writer.finished {
                                 let _ = proto
@@ -714,8 +748,10 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
                             }
                             let retry = classify_doq_connection_retry(&error, removed.reuse);
                             removed.reply.send(DoqSendOutcome::Failed { error, retry });
+                        } else {
+                            self.lifecycle.record_activity(now);
                         }
-                        if reset_action == QuicResetAction::RetireThresholdReached {
+                        if should_exit_gracefully {
                             return ControlFlow::Break(DoqDriverExit::Graceful);
                         }
                         ControlFlow::Continue(())
@@ -780,19 +816,12 @@ where
             return;
         };
 
-        // Declaration order determines reverse drop order on cancellation:
+        // Strict reverse drop order on cancellation:
         // 1. `retire_guard` marks `shared.liveness.mark_closed()` and runs `on_evict` FIRST.
-        // 2. `handler` runs `Drop` -> `fail_all`, draining `shared.queued` and
-        //    `deferred` as `Retryable` (and `active` via reuse policy) AFTER
-        //    eviction so waking callers immediately dial fresh.
-        // 3. `session` (`CloseOnDropQuic`) flushes synchronous
-        //    `CONNECTION_CLOSE(DOQ_NO_ERROR)` over the still-open UDP socket LAST.
-        let mut session = CloseOnDropQuic::<T> {
-            sock,
-            proto,
-            close_code: doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
-            closed: false,
-        };
+        // 2. `session` (`CloseOnDropQuic`) flushes synchronous
+        //    `CONNECTION_CLOSE(DOQ_NO_ERROR)` over the still-open UDP socket SECOND.
+        // 3. `handler` runs `Drop` -> `fail_all` LAST, waking callers only after
+        //    eviction and `CONNECTION_CLOSE` transmission have completed.
         let mut handler = PooledDoqHandler::<T> {
             shared: Arc::clone(&self.shared),
             shutdown,
@@ -801,6 +830,12 @@ where
             lifecycle: self.lifecycle,
             idle_sleep: ArmedMonoSleep::new(),
             callers_notified: false,
+        };
+        let mut session = CloseOnDropQuic::<T> {
+            sock,
+            proto,
+            close_code: doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
+            closed: false,
         };
 
         struct RetireOnDrop<E: FnOnce(u64)> {
@@ -827,16 +862,18 @@ where
         };
 
         let exit = drive_dns_quic::<T, _>(&session.sock, &mut session.proto, &mut handler).await;
-        session.closed = true;
 
-        // Mark closed & evict BEFORE waking callers or flushing `CONNECTION_CLOSE`
-        // so concurrent lookups immediately stop targeting this retiring connection.
+        // Mark closed & evict BEFORE flushing `CONNECTION_CLOSE` or waking
+        // callers so concurrent lookups immediately stop targeting this
+        // retiring connection.
         drop(retire_guard);
 
         match exit {
             DoqDriverExit::Graceful => {
-                let err = closed_error("DoQ connection closed gracefully");
-                handler.fail_all(&err);
+                // Flush `CONNECTION_CLOSE(DOQ_NO_ERROR)` BEFORE waking callers
+                // so dropping a per-session blocking runtime right after wakeup
+                // never drops the close datagram, and keep `session.closed = false`
+                // until flushed so mid-flush cancellation falls back to Drop.
                 //= references/rfc/rfc9250.txt#section-4.4
                 //# A client that has outstanding queries SHOULD close
                 //# the connection explicitly using QUIC's CONNECTION_CLOSE mechanism and
@@ -848,25 +885,31 @@ where
                     b"idle or shutdown",
                 )
                 .await;
+                session.closed = true;
+                let err = closed_error("DoQ connection closed gracefully");
+                handler.fail_all(&err, RetryDisposition::Retryable);
             }
             DoqDriverExit::ProtocolViolation { reason, error } => {
-                handler.fail_all(&error);
+                session.close_code = doq_code_varint(DnsQuicKind::DOQ_PROTOCOL_ERROR);
                 close_and_flush_dns_quic::<T>(
                     &session.sock,
                     &mut session.proto,
-                    doq_code_varint(DnsQuicKind::DOQ_PROTOCOL_ERROR),
+                    session.close_code,
                     reason,
                 )
                 .await;
+                session.closed = true;
+                handler.fail_all(&error, RetryDisposition::Terminal);
             }
             DoqDriverExit::Terminal(error) => {
-                handler.fail_all(&error);
+                session.closed = true;
                 flush_pending_transmits::<T>(
                     &session.sock,
                     &mut session.proto,
                     MAX_CLOSE_FLUSH_PACKETS,
                 )
                 .await;
+                handler.fail_all(&error, RetryDisposition::Terminal);
             }
         }
     }

@@ -154,8 +154,10 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
     };
 
     let result = drive_dns_quic::<T, _>(&session.sock, &mut session.proto, &mut handler).await;
-    session.closed = true;
 
+    // Keep `session.closed = false` until the async close flush completes so
+    // cancellation mid-flush (for example `MonoDeadline::race` expiry on
+    // completion-based Compio) still falls back to `CloseOnDropQuic::drop`.
     match (&result, handler.protocol_close_reason) {
         (Ok(_), _) => {
             close_and_flush_dns_quic::<T>(
@@ -165,6 +167,7 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
                 b"done",
             )
             .await;
+            session.closed = true;
         }
         (Err(_), Some(reason)) => {
             //= references/rfc/rfc9250.txt#section-4.3.3
@@ -172,18 +175,28 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
             //# fatal error.  It SHOULD forcibly abort the connection using QUIC's
             //# CONNECTION_CLOSE mechanism and SHOULD use the DoQ error code
             //# DOQ_PROTOCOL_ERROR.
+            session.close_code = doq_code_varint(DnsQuicKind::DOQ_PROTOCOL_ERROR);
+            if session.proto.is_connected() && handler.stream_id.is_none() {
+                // Flush Client TLS Finished before sending a 1-RTT
+                // `CONNECTION_CLOSE(DOQ_PROTOCOL_ERROR)` so peers can decrypt
+                // the DoQ error code even on immediate post-handshake errors
+                // (for example a forbidden 0.5-RTT server-initiated stream).
+                flush_pending_transmits::<T>(&session.sock, &mut session.proto, 4).await;
+            }
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
-                doq_code_varint(DnsQuicKind::DOQ_PROTOCOL_ERROR),
+                session.close_code,
                 reason,
             )
             .await;
+            session.closed = true;
         }
         (Err(_), None) if !handler.connection_lost && session.proto.is_connected() => {
-            // Stream-only failure (such as `RESET_STREAM` or `ClosedStream`)
-            // while the QUIC connection itself is still open: tear it down
-            // explicitly with `CONNECTION_CLOSE(DOQ_NO_ERROR)` per RFC 9250 §4.4.
+            // Flush any queued Client TLS Finished or stream-local
+            // `STOP_SENDING`/`RESET_STREAM` frames before closing explicitly
+            // with `CONNECTION_CLOSE(DOQ_NO_ERROR)` per RFC 9250 §4.4.
+            flush_pending_transmits::<T>(&session.sock, &mut session.proto, 4).await;
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
@@ -191,8 +204,10 @@ pub(super) async fn exchange_doq_framed<T: DnsTransport>(
                 b"done",
             )
             .await;
+            session.closed = true;
         }
         (Err(_), None) => {
+            session.closed = true;
             // Flush any `CONNECTION_CLOSE` already queued by `quinn-proto`
             // (for example RFC 9001 §8.1 `0x0178` ALPN mismatch or TLS alert).
             flush_pending_transmits::<T>(

@@ -67,6 +67,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(feature = "tokio")]
 use std::sync::Weak;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[cfg(all(
@@ -214,17 +215,17 @@ use crate::dns::proto::pool::DohAttemptPolicy;
     any(feature = "doq", feature = "doh3"),
     any(feature = "tokio", feature = "smol", feature = "compio", test)
 ))]
-use crate::dns::proto::pool::{ConnUsability, EvictedMuxEntry, QuicAttemptPolicy};
+use crate::dns::proto::pool::{ConnUsability, QuicAttemptPolicy};
 #[cfg(all(
     feature = "doh",
     any(feature = "tokio", feature = "smol", feature = "compio", test)
 ))]
 use crate::dns::proto::pool::{
-    DohAcquireDecision, DohAcquireHooks, DohAcquirePolicy, DohPoolBucket,
+    DohAcquireDecision, DohAcquireHooks, DohAcquirePolicy, DohPoolBucket, EvictedDohEntry,
 };
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 use crate::dns::proto::pool::{
-    FramedAttemptPolicy, FramedFailureAction, MuxAcquireDecision, MuxPoolBucket,
+    EvictedMuxEntry, FramedAttemptPolicy, FramedFailureAction, MuxAcquireDecision, MuxPoolBucket,
 };
 use crate::dns::proto::pool::{IdlePoolBucket, InlineKeepAliveAttemptPolicy, RetryAction};
 use crate::runtime::RuntimeCompletion;
@@ -406,6 +407,7 @@ pub(super) struct RuntimeBucket<S>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
+    generation: u64,
     framed: MuxPoolBucket<FramedServerKey, FramedMuxHandle, Arc<DialSlot>>,
     #[cfg(feature = "doh")]
     doh: DohPoolBucket<DohServerKey, PooledH2Handle, IdleH1Conn<TlsStream<S>>, Arc<DialSlot>>,
@@ -417,13 +419,73 @@ where
     _stream: std::marker::PhantomData<fn() -> S>,
 }
 
+/// Drained contents of a [`RuntimeBucket`] extracted on topology generation
+/// rotation so every handle can be retired and dropped outside the bucket lock.
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[must_use = "retire and drop drained handles outside the bucket lock"]
+pub(super) struct RetiredBucket<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    framed: Vec<EvictedMuxEntry<FramedMuxHandle, Arc<DialSlot>>>,
+    #[cfg(feature = "doh")]
+    doh: Vec<EvictedDohEntry<PooledH2Handle, IdleH1Conn<TlsStream<S>>, Arc<DialSlot>>>,
+    #[cfg(feature = "doq")]
+    doq: Vec<EvictedMuxEntry<DoqMuxHandle, Arc<DialSlot>>>,
+    #[cfg(feature = "doh3")]
+    doh3: Vec<EvictedMuxEntry<Doh3MuxHandle, Arc<DialSlot>>>,
+    #[cfg(not(feature = "doh"))]
+    _stream: std::marker::PhantomData<fn() -> S>,
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+impl<S> RetiredBucket<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    pub(super) fn retire_and_drop(self) {
+        for entry in self.framed {
+            retire_framed_entry(Some(entry));
+        }
+        #[cfg(feature = "doq")]
+        for entry in self.doq {
+            retire_quic_entry(Some(entry));
+        }
+        #[cfg(feature = "doh3")]
+        for entry in self.doh3 {
+            retire_quic_entry(Some(entry));
+        }
+        #[cfg(feature = "doh")]
+        drop(self.doh);
+    }
+}
+
+/// Outcome of attempting to install a newly dialed multiplexed handle into a
+/// generation-tracked [`RuntimeBucket`].
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PoolInstall {
+    /// Installed into the bucket matching the dial's topology generation.
+    Installed,
+    /// Skipped installation because the bucket rotated to a newer topology
+    /// generation while dialing; the caller owns retiring the detached handle
+    /// once its own query finishes or is cancelled.
+    Detached,
+}
+
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 impl<S> RuntimeBucket<S>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
+    #[cfg(any(feature = "smol", test))]
     pub(super) fn new() -> Self {
+        Self::new_with_generation(0)
+    }
+
+    pub(super) fn new_with_generation(generation: u64) -> Self {
         Self {
+            generation,
             framed: MuxPoolBucket::new(),
             #[cfg(feature = "doh")]
             doh: DohPoolBucket::new(),
@@ -435,10 +497,30 @@ where
             _stream: std::marker::PhantomData,
         }
     }
+
+    /// Advance this bucket's generation and drain every pooled entry when
+    /// `generation` is newer than the bucket's current generation.
+    pub(super) fn retire_for_generation(&mut self, generation: u64) -> Option<RetiredBucket<S>> {
+        if self.generation >= generation {
+            return None;
+        }
+        self.generation = generation;
+        Some(RetiredBucket {
+            framed: self.framed.drain_all(),
+            #[cfg(feature = "doh")]
+            doh: self.doh.drain_all(),
+            #[cfg(feature = "doq")]
+            doq: self.doq.drain_all(),
+            #[cfg(feature = "doh3")]
+            doh3: self.doh3.drain_all(),
+            #[cfg(not(feature = "doh"))]
+            _stream: std::marker::PhantomData,
+        })
+    }
 }
 
-/// Abstract lock/cell accessor unifying `Arc<Mutex<RuntimeBucket<S>>>`
-/// (`Send` runtimes) and `Rc<RefCell<RuntimeBucket<S>>>` (`!Send` Compio).
+/// Abstract lock/cell accessor unifying [`SendBucketHandle`] (`Send` runtimes)
+/// and [`CompioBucketHandle`] (`!Send` Compio).
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 pub(super) trait BucketAccess<S>: 'static
 where
@@ -446,9 +528,64 @@ where
 {
     fn with_bucket<R>(&self, f: impl FnOnce(&mut RuntimeBucket<S>) -> R) -> R;
     fn clone_access(&self) -> Self;
+
+    /// Synchronize this bucket handle against the owning [`DnsConnPool`]'s
+    /// atomic topology generation before checkout, install, or keep-alive
+    /// parking so cross-thread generation rotations take effect immediately
+    /// across in-flight retries and mid-dial completions.
+    fn sync_for_checkout(&self) {}
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+/// `Send` runtime bucket handle paired with the owning [`DnsConnPool`]'s
+/// atomic topology generation so every checkout, install, and keep-alive park
+/// inside an in-flight retry loop observes concurrent `sync_generation`
+/// updates immediately.
+#[cfg(any(feature = "tokio", feature = "smol"))]
+struct SendBucketHandle<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    bucket: Arc<Mutex<RuntimeBucket<S>>>,
+    pool_generation: Arc<AtomicU64>,
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+impl<S> Clone for SendBucketHandle<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    fn clone(&self) -> Self {
+        Self {
+            bucket: Arc::clone(&self.bucket),
+            pool_generation: Arc::clone(&self.pool_generation),
+        }
+    }
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+impl<S> BucketAccess<S> for SendBucketHandle<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    fn with_bucket<R>(&self, f: impl FnOnce(&mut RuntimeBucket<S>) -> R) -> R {
+        let mut guard = self.bucket.lock();
+        f(&mut guard)
+    }
+
+    fn clone_access(&self) -> Self {
+        self.clone()
+    }
+
+    fn sync_for_checkout(&self) {
+        let target = self.pool_generation.load(Ordering::Acquire);
+        let retired = self.bucket.lock().retire_for_generation(target);
+        if let Some(retired) = retired {
+            retired.retire_and_drop();
+        }
+    }
+}
+
+#[cfg(test)]
 impl<S> BucketAccess<S> for Arc<Mutex<RuntimeBucket<S>>>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -463,7 +600,7 @@ where
     }
 }
 
-#[cfg(any(feature = "compio", test))]
+#[cfg(test)]
 impl<S> BucketAccess<S> for std::rc::Rc<std::cell::RefCell<RuntimeBucket<S>>>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -476,6 +613,25 @@ where
     fn clone_access(&self) -> Self {
         std::rc::Rc::clone(self)
     }
+}
+
+/// Parameters shared by [`QuicMuxSpawner::install_and_spawn`] and
+/// [`DohH2Spawner::handshake_install_and_spawn`] (and their helper builders).
+#[cfg(any(
+    all(
+        any(feature = "doq", feature = "doh3"),
+        any(feature = "tokio", feature = "smol", feature = "compio", test)
+    ),
+    all(
+        feature = "doh",
+        any(feature = "tokio", feature = "smol", feature = "compio")
+    )
+))]
+struct PoolInstallSpec<'a, K> {
+    key: &'a K,
+    expected_generation: u64,
+    config: DnsPoolConfig,
+    shutdown: Arc<ShutdownSignal>,
 }
 
 /// Installs a new multiplexed QUIC handle (`DoqMuxHandle` or `Doh3MuxHandle`)
@@ -498,10 +654,24 @@ where
         &mut self,
         established: EstablishedDnsQuic<T>,
         bucket: &Self::Bucket,
-        key: &K,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> K::Handle;
+        spec: PoolInstallSpec<'_, K>,
+    ) -> (K::Handle, PoolInstall);
+}
+
+#[cfg(all(
+    any(feature = "doq", feature = "doh3"),
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+struct RetireQuicOnDrop<H: QuicMuxHandle>(Option<H>);
+
+#[cfg(all(
+    any(feature = "doq", feature = "doh3"),
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+impl<H: QuicMuxHandle> Drop for RetireQuicOnDrop<H> {
+    fn drop(&mut self) {
+        retire_quic_handle(self.0.take());
+    }
 }
 
 /// Shared pooled QUIC (DoQ & DoH3) acquisition helpers (deduplicated across
@@ -536,23 +706,26 @@ fn acquire_quic_from_bucket<BucketStream, B, K>(
     key: &K,
     now: MonoTime,
     config: DnsPoolConfig,
-) -> MuxAcquireDecision<K::Handle, Arc<DialSlot>>
+) -> (MuxAcquireDecision<K::Handle, Arc<DialSlot>>, u64)
 where
     BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     B: BucketAccess<BucketStream>,
     K: QuicPoolKey<BucketStream>,
 {
-    let outcome = bucket.with_bucket(|b| {
-        K::bucket_mut(b).acquire(
+    bucket.sync_for_checkout();
+    let (outcome, generation) = bucket.with_bucket(|b| {
+        let generation = b.generation;
+        let outcome = K::bucket_mut(b).acquire(
             key,
             config.max_server_buckets,
             |handle| handle.is_usable(now),
             || Arc::new(DialSlot::new()),
-        )
+        );
+        (outcome, generation)
     });
     retire_quic_handle(outcome.evicted_conn);
     retire_quic_entry(outcome.evicted_entry);
-    outcome.decision
+    (outcome.decision, generation)
 }
 
 #[cfg(all(
@@ -593,18 +766,33 @@ fn install_quic_handle<BucketStream, B, K>(
     bucket: &B,
     key: &K,
     handle: K::Handle,
+    expected_generation: u64,
     now: MonoTime,
     config: DnsPoolConfig,
-) where
+) -> PoolInstall
+where
     BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     B: BucketAccess<BucketStream>,
     K: QuicPoolKey<BucketStream>,
 {
+    bucket.sync_for_checkout();
     let outcome = bucket.with_bucket(|b| {
-        K::bucket_mut(b).install(key, handle, config.max_server_buckets, |c| c.is_usable(now))
+        if b.generation != expected_generation {
+            return Err(handle);
+        }
+        Ok(K::bucket_mut(b).install(key, handle, config.max_server_buckets, |c| c.is_usable(now)))
     });
-    retire_quic_handle(outcome.replaced_conn);
-    retire_quic_entry(outcome.evicted_entry);
+    match outcome {
+        Ok(outcome) => {
+            retire_quic_handle(outcome.replaced_conn);
+            retire_quic_entry(outcome.evicted_entry);
+            PoolInstall::Installed
+        }
+        Err(stale_handle) => {
+            drop(stale_handle);
+            PoolInstall::Detached
+        }
+    }
 }
 
 /// Pair a new [`DoqMuxHandle`] + [`DoqMuxDriver`] with bucket eviction wiring
@@ -616,26 +804,35 @@ fn install_quic_handle<BucketStream, B, K>(
 fn create_and_install_doq_mux<BucketStream, T, B>(
     established: EstablishedDnsQuic<T>,
     bucket: &B,
-    key: &DoqServerKey,
-    config: DnsPoolConfig,
-    shutdown: Arc<ShutdownSignal>,
-) -> (DoqMuxHandle, DoqMuxDriver<T, impl FnOnce(u64) + 'static>)
+    spec: PoolInstallSpec<'_, DoqServerKey>,
+) -> (
+    DoqMuxHandle,
+    DoqMuxDriver<T, impl FnOnce(u64) + 'static>,
+    PoolInstall,
+)
 where
     BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     T: DnsTransport,
     B: BucketAccess<BucketStream>,
 {
     let evict_bucket = bucket.clone_access();
-    let evict_key = key.clone();
+    let evict_key = spec.key.clone();
     let (handle, driver) = new_doq_mux::<T, _>(
         established,
-        config.encrypted_idle_timeout,
-        config.max_in_flight_per_conn,
-        shutdown,
+        spec.config.encrypted_idle_timeout,
+        spec.config.max_in_flight_per_conn,
+        spec.shutdown,
         move |conn_id| evict_quic_id(&evict_bucket, &evict_key, conn_id),
     );
-    install_quic_handle(bucket, key, handle.clone(), T::now(), config);
-    (handle, driver)
+    let installed = install_quic_handle(
+        bucket,
+        spec.key,
+        handle.clone(),
+        spec.expected_generation,
+        T::now(),
+        spec.config,
+    );
+    (handle, driver, installed)
 }
 
 /// Target upstream server address, SNI, and TLS configuration for a pooled
@@ -684,8 +881,11 @@ where
     let mut policy = QuicAttemptPolicy::new();
 
     loop {
-        let (handle, reuse) = match acquire_quic_from_bucket(bucket, &key, T::now(), config) {
-            MuxAcquireDecision::UseHandle(handle) => (handle, ConnReuse::Reused),
+        let (decision, dial_generation) = acquire_quic_from_bucket(bucket, &key, T::now(), config);
+        let (handle, reuse, install) = match decision {
+            MuxAcquireDecision::UseHandle(handle) => {
+                (handle, ConnReuse::Reused, PoolInstall::Installed)
+            }
             MuxAcquireDecision::WaitDial(slot) => match slot.wait().await {
                 DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
                 #[cfg(feature = "doh")]
@@ -714,17 +914,22 @@ where
                     }
                 };
 
-                let handle = spawner.install_and_spawn(
+                let (handle, install) = spawner.install_and_spawn(
                     established,
                     bucket,
-                    &key,
-                    config,
-                    Arc::clone(shutdown),
+                    PoolInstallSpec {
+                        key: &key,
+                        expected_generation: dial_generation,
+                        config,
+                        shutdown: Arc::clone(shutdown),
+                    },
                 );
                 guard.complete(DialOutcome::Ready);
-                (handle, ConnReuse::Fresh)
+                (handle, ConnReuse::Fresh, install)
             }
         };
+        let _retire_if_detached =
+            RetireQuicOnDrop((install == PoolInstall::Detached).then(|| handle.clone()));
 
         match handle.send_query(framed_query.clone(), reuse).await {
             DoqSendOutcome::Reply(reply) => return Ok(reply),
@@ -752,26 +957,35 @@ where
 fn create_and_install_doh3_mux<BucketStream, T, B>(
     established: EstablishedDnsQuic<T>,
     bucket: &B,
-    key: &Doh3ServerKey,
-    config: DnsPoolConfig,
-    shutdown: Arc<ShutdownSignal>,
-) -> (Doh3MuxHandle, Doh3MuxDriver<T, impl FnOnce(u64) + 'static>)
+    spec: PoolInstallSpec<'_, Doh3ServerKey>,
+) -> (
+    Doh3MuxHandle,
+    Doh3MuxDriver<T, impl FnOnce(u64) + 'static>,
+    PoolInstall,
+)
 where
     BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     T: DnsTransport,
     B: BucketAccess<BucketStream>,
 {
     let evict_bucket = bucket.clone_access();
-    let evict_key = key.clone();
+    let evict_key = spec.key.clone();
     let (handle, driver) = new_doh3_mux::<T, _>(
         established,
-        config.encrypted_idle_timeout,
-        config.max_in_flight_per_conn,
-        shutdown,
+        spec.config.encrypted_idle_timeout,
+        spec.config.max_in_flight_per_conn,
+        spec.shutdown,
         move |conn_id| evict_quic_id(&evict_bucket, &evict_key, conn_id),
     );
-    install_quic_handle(bucket, key, handle.clone(), T::now(), config);
-    (handle, driver)
+    let installed = install_quic_handle(
+        bucket,
+        spec.key,
+        handle.clone(),
+        spec.expected_generation,
+        T::now(),
+        spec.config,
+    );
+    (handle, driver, installed)
 }
 
 /// Target upstream server address, validated endpoint, and TLS configuration
@@ -813,8 +1027,11 @@ where
     let mut policy = QuicAttemptPolicy::new();
 
     loop {
-        let (handle, reuse) = match acquire_quic_from_bucket(bucket, &key, T::now(), config) {
-            MuxAcquireDecision::UseHandle(handle) => (handle, ConnReuse::Reused),
+        let (decision, dial_generation) = acquire_quic_from_bucket(bucket, &key, T::now(), config);
+        let (handle, reuse, install) = match decision {
+            MuxAcquireDecision::UseHandle(handle) => {
+                (handle, ConnReuse::Reused, PoolInstall::Installed)
+            }
             MuxAcquireDecision::WaitDial(slot) => match slot.wait().await {
                 DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
                 #[cfg(feature = "doh")]
@@ -843,17 +1060,22 @@ where
                     }
                 };
 
-                let handle = spawner.install_and_spawn(
+                let (handle, install) = spawner.install_and_spawn(
                     established,
                     bucket,
-                    &key,
-                    config,
-                    Arc::clone(shutdown),
+                    PoolInstallSpec {
+                        key: &key,
+                        expected_generation: dial_generation,
+                        config,
+                        shutdown: Arc::clone(shutdown),
+                    },
                 );
                 guard.complete(DialOutcome::Ready);
-                (handle, ConnReuse::Fresh)
+                (handle, ConnReuse::Fresh, install)
             }
         };
+        let _retire_if_detached =
+            RetireQuicOnDrop((install == PoolInstall::Detached).then(|| handle.clone()));
 
         match handle
             .send_query(Arc::clone(target.endpoint), packet.clone(), reuse)
@@ -874,6 +1096,17 @@ where
     }
 }
 
+/// Parameters shared by [`FramedMuxSpawner::install_and_spawn`] and
+/// [`create_and_install_framed_mux`].
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+struct FramedInstallSpec<'a> {
+    key: &'a FramedServerKey,
+    expected_generation: u64,
+    idle_timeout: Duration,
+    config: DnsPoolConfig,
+    shutdown: Arc<ShutdownSignal>,
+}
+
 /// Installs a new [`FramedMuxHandle`] into its runtime bucket and spawns its
 /// [`FramedMuxDriver`] onto the owning runtime (installing BEFORE spawning so
 /// immediate driver exit can never race ahead of bucket insertion).
@@ -890,11 +1123,18 @@ where
         &mut self,
         stream: S,
         bucket: &Self::Bucket,
-        key: &FramedServerKey,
-        idle_timeout: Duration,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> FramedMuxHandle;
+        spec: FramedInstallSpec<'_>,
+    ) -> (FramedMuxHandle, PoolInstall);
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+struct RetireFramedOnDrop(Option<FramedMuxHandle>);
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+impl Drop for RetireFramedOnDrop {
+    fn drop(&mut self) {
+        retire_framed_handle(self.0.take());
+    }
 }
 
 // ── Inline keep-alive bucket for custom RuntimeCompletion runtimes ───────────
@@ -903,6 +1143,7 @@ struct InlineKeepAliveBucket<S>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
+    generation: u64,
     tcp_idle: IdlePoolBucket<SocketAddr, S>,
     #[cfg(feature = "dot")]
     dot_idle: IdlePoolBucket<FramedServerKey, TlsStream<S>>,
@@ -912,12 +1153,27 @@ where
     doh_h2_idle: IdlePoolBucket<DohServerKey, IdleInlineH2Conn<TlsStream<S>>>,
 }
 
+#[must_use = "drop drained inline connections outside the bucket lock"]
+struct RetiredInlineBucket<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    _tcp: Vec<S>,
+    #[cfg(feature = "dot")]
+    _dot: Vec<TlsStream<S>>,
+    #[cfg(feature = "doh")]
+    _doh_h1: Vec<IdleH1Conn<TlsStream<S>>>,
+    #[cfg(feature = "doh")]
+    _doh_h2: Vec<IdleInlineH2Conn<TlsStream<S>>>,
+}
+
 impl<S> InlineKeepAliveBucket<S>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
-    fn new() -> Self {
+    fn new_with_generation(generation: u64) -> Self {
         Self {
+            generation,
             tcp_idle: IdlePoolBucket::new(),
             #[cfg(feature = "dot")]
             dot_idle: IdlePoolBucket::new(),
@@ -926,6 +1182,22 @@ where
             #[cfg(feature = "doh")]
             doh_h2_idle: IdlePoolBucket::new(),
         }
+    }
+
+    fn retire_for_generation(&mut self, generation: u64) -> Option<RetiredInlineBucket<S>> {
+        if self.generation >= generation {
+            return None;
+        }
+        self.generation = generation;
+        Some(RetiredInlineBucket {
+            _tcp: self.tcp_idle.drain_all(),
+            #[cfg(feature = "dot")]
+            _dot: self.dot_idle.drain_all(),
+            #[cfg(feature = "doh")]
+            _doh_h1: self.doh_h1_idle.drain_all(),
+            #[cfg(feature = "doh")]
+            _doh_h2: self.doh_h2_idle.drain_all(),
+        })
     }
 }
 
@@ -944,6 +1216,7 @@ pub(crate) struct DnsConnPool {
     resolver_id: u64,
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
     shutdown: Arc<ShutdownSignal>,
+    generation: Arc<AtomicU64>,
     config: DnsPoolConfig,
     #[cfg(feature = "tokio")]
     tokio_buckets: Arc<Mutex<TokioBucketsMap>>,
@@ -964,6 +1237,7 @@ impl DnsConnPool {
             resolver_id: next_pool_id(),
             #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
             shutdown: Arc::new(ShutdownSignal::new()),
+            generation: Arc::new(AtomicU64::new(0)),
             config,
             #[cfg(feature = "tokio")]
             tokio_buckets: Arc::new(Mutex::new(HashMap::new())),
@@ -973,8 +1247,49 @@ impl DnsConnPool {
         }
     }
 
+    /// Retire and evict all pooled connections across all runtime buckets when
+    /// the owning resolver's system DNS topology generation advances (for
+    /// example on VPN or network interface switches), preventing stale sockets
+    /// bound to the old egress path from being reused.
+    pub(crate) fn sync_generation(&self, generation: u64) {
+        let prev = self.generation.fetch_max(generation, Ordering::AcqRel);
+        let target = prev.max(generation);
+
+        if prev < generation {
+            #[cfg(feature = "tokio")]
+            {
+                let buckets: Vec<Arc<Mutex<RuntimeBucket<TokioStream>>>> =
+                    self.tokio_buckets.lock().values().cloned().collect();
+                for bucket in buckets {
+                    let retired = bucket.lock().retire_for_generation(target);
+                    if let Some(retired) = retired {
+                        retired.retire_and_drop();
+                    }
+                }
+            }
+            #[cfg(feature = "smol")]
+            {
+                let retired = self.smol_bucket.lock().retire_for_generation(target);
+                if let Some(retired) = retired {
+                    retired.retire_and_drop();
+                }
+            }
+            let async_io: Vec<Arc<Mutex<InlineKeepAliveBucket<AsyncIoTcpStream>>>> =
+                self.async_io_buckets.lock().values().cloned().collect();
+            for bucket in async_io {
+                let retired = bucket.lock().retire_for_generation(target);
+                drop(retired);
+            }
+        }
+
+        // Thread-local Compio buckets on this thread must still sync against
+        // `target` even if another thread already bumped `self.generation`.
+        #[cfg(feature = "compio")]
+        retire_compio_pools_for_generation(self.resolver_id, target);
+    }
+
     #[cfg(feature = "tokio")]
-    fn tokio_bucket(&self) -> Option<(TokioRuntimeScope, Arc<Mutex<RuntimeBucket<TokioStream>>>)> {
+    fn tokio_bucket(&self) -> Option<(TokioRuntimeScope, SendBucketHandle<TokioStream>)> {
         let scope = TokioRuntimeScope::try_current()?;
         let rt_id = scope.id();
         let (bucket, is_new) = {
@@ -982,11 +1297,20 @@ impl DnsConnPool {
             if let Some(existing) = map.get(&rt_id) {
                 (Arc::clone(existing), false)
             } else {
-                let fresh = Arc::new(Mutex::new(RuntimeBucket::new()));
+                let current_gen = self.generation.load(Ordering::Acquire);
+                let fresh = Arc::new(Mutex::new(RuntimeBucket::new_with_generation(current_gen)));
                 map.insert(rt_id, Arc::clone(&fresh));
                 (fresh, true)
             }
         };
+        let handle = SendBucketHandle {
+            bucket,
+            pool_generation: Arc::clone(&self.generation),
+        };
+        // Synchronize against `self.generation` even on existing buckets so a
+        // concurrent lookup racing a `sync_generation` update can never check
+        // out a stale pre-rotation socket before retirement completes.
+        handle.sync_for_checkout();
         if is_new {
             // Spawn one lightweight sentinel on this Tokio runtime so when the
             // runtime drops (for example a `BlockingTokioClient` session), its
@@ -1024,16 +1348,36 @@ impl DnsConnPool {
                 .await;
             });
         }
-        Some((scope, bucket))
+        Some((scope, handle))
+    }
+
+    #[cfg(feature = "smol")]
+    fn smol_bucket(&self) -> SendBucketHandle<SmolStream> {
+        let handle = SendBucketHandle {
+            bucket: Arc::clone(&self.smol_bucket),
+            pool_generation: Arc::clone(&self.generation),
+        };
+        handle.sync_for_checkout();
+        handle
     }
 
     fn async_io_bucket<R: 'static>(&self) -> Arc<Mutex<InlineKeepAliveBucket<AsyncIoTcpStream>>> {
         let type_id = TypeId::of::<R>();
-        let mut map = self.async_io_buckets.lock();
-        Arc::clone(
-            map.entry(type_id)
-                .or_insert_with(|| Arc::new(Mutex::new(InlineKeepAliveBucket::new()))),
-        )
+        let bucket = {
+            let mut map = self.async_io_buckets.lock();
+            let current_gen = self.generation.load(Ordering::Acquire);
+            Arc::clone(map.entry(type_id).or_insert_with(|| {
+                Arc::new(Mutex::new(InlineKeepAliveBucket::new_with_generation(
+                    current_gen,
+                )))
+            }))
+        };
+        InlineBucketRef {
+            bucket: &bucket,
+            pool_generation: &self.generation,
+        }
+        .sync();
+        bucket
     }
 }
 
@@ -1061,6 +1405,39 @@ impl Drop for DnsConnPool {
 #[cfg(feature = "compio")]
 type CompioBucket = Rc<RefCell<RuntimeBucket<CompioStream>>>;
 
+/// Thread-local Compio bucket handle paired with the owning [`DnsConnPool`]'s
+/// atomic topology generation so every checkout, install, and keep-alive park
+/// observes cross-thread `sync_generation` updates immediately.
+#[cfg(feature = "compio")]
+#[derive(Clone)]
+struct CompioBucketHandle {
+    bucket: CompioBucket,
+    pool_generation: Arc<AtomicU64>,
+}
+
+#[cfg(feature = "compio")]
+impl BucketAccess<CompioStream> for CompioBucketHandle {
+    fn with_bucket<R>(&self, f: impl FnOnce(&mut RuntimeBucket<CompioStream>) -> R) -> R {
+        let mut guard = self.bucket.borrow_mut();
+        f(&mut guard)
+    }
+
+    fn clone_access(&self) -> Self {
+        Self {
+            bucket: Rc::clone(&self.bucket),
+            pool_generation: Arc::clone(&self.pool_generation),
+        }
+    }
+
+    fn sync_for_checkout(&self) {
+        let target = self.pool_generation.load(Ordering::Acquire);
+        let retired = self.bucket.borrow_mut().retire_for_generation(target);
+        if let Some(retired) = retired {
+            retired.retire_and_drop();
+        }
+    }
+}
+
 #[cfg(feature = "compio")]
 struct CompioPoolEntry {
     resolver_id: u64,
@@ -1075,9 +1452,35 @@ thread_local! {
 }
 
 #[cfg(feature = "compio")]
-fn compio_bucket(pool: &DnsConnPool) -> Option<(CompioRuntimeScope, CompioBucket)> {
+fn retire_compio_pools_for_generation(resolver_id: u64, target_generation: u64) {
+    let matching: Vec<CompioBucket> = COMPIO_POOLS
+        .try_with(|cell| {
+            let Ok(entries) = cell.try_borrow() else {
+                return Vec::new();
+            };
+            entries
+                .iter()
+                .filter(|e| e.resolver_id == resolver_id)
+                .map(|e| Rc::clone(&e.bucket))
+                .collect()
+        })
+        .unwrap_or_default();
+    for bucket in matching {
+        let retired = bucket
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut b| b.retire_for_generation(target_generation));
+        if let Some(retired) = retired {
+            retired.retire_and_drop();
+        }
+    }
+}
+
+#[cfg(feature = "compio")]
+fn compio_bucket(pool: &DnsConnPool) -> Option<(CompioRuntimeScope, CompioBucketHandle)> {
     let current_scope = CompioRuntimeScope::try_current()?;
     let resolver_id = pool.resolver_id;
+    let current_gen = pool.generation.load(Ordering::Acquire);
 
     let (bucket, is_new, pruned) = COMPIO_POOLS.with(|cell| {
         let mut entries = cell.borrow_mut();
@@ -1095,7 +1498,9 @@ fn compio_bucket(pool: &DnsConnPool) -> Option<(CompioRuntimeScope, CompioBucket
         }) {
             return (Rc::clone(&found.bucket), false, pruned);
         }
-        let fresh = Rc::new(RefCell::new(RuntimeBucket::new()));
+        let fresh = Rc::new(RefCell::new(RuntimeBucket::new_with_generation(
+            current_gen,
+        )));
         entries.push(CompioPoolEntry {
             resolver_id,
             shutdown: Arc::clone(&pool.shutdown),
@@ -1105,6 +1510,12 @@ fn compio_bucket(pool: &DnsConnPool) -> Option<(CompioRuntimeScope, CompioBucket
         (fresh, true, pruned)
     });
     drop(pruned);
+
+    let handle = CompioBucketHandle {
+        bucket,
+        pool_generation: Arc::clone(&pool.generation),
+    };
+    handle.sync_for_checkout();
 
     if is_new {
         // Spawn one lightweight sentinel on the current Compio runtime.
@@ -1155,32 +1566,50 @@ fn compio_bucket(pool: &DnsConnPool) -> Option<(CompioRuntimeScope, CompioBucket
         });
     }
 
-    Some((current_scope, bucket))
+    Some((current_scope, handle))
 }
 
 // ── Shared framed TCP/DoT helpers (deduplicated across Tokio/Smol/Compio) ───
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+fn retire_framed_handle(handle: Option<FramedMuxHandle>) {
+    if let Some(conn) = handle {
+        conn.retire();
+    }
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+fn retire_framed_entry(entry: Option<EvictedMuxEntry<FramedMuxHandle, Arc<DialSlot>>>) {
+    if let Some(evicted) = entry {
+        retire_framed_handle(evicted.conn);
+        drop(evicted.dial);
+    }
+}
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 fn acquire_framed_from_bucket<BucketStream, B>(
     bucket: &B,
     key: &FramedServerKey,
     config: DnsPoolConfig,
-) -> MuxAcquireDecision<FramedMuxHandle, Arc<DialSlot>>
+) -> (MuxAcquireDecision<FramedMuxHandle, Arc<DialSlot>>, u64)
 where
     BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     B: BucketAccess<BucketStream>,
 {
-    let outcome = bucket.with_bucket(|b| {
-        b.framed.acquire(
+    bucket.sync_for_checkout();
+    let (outcome, generation) = bucket.with_bucket(|b| {
+        let generation = b.generation;
+        let outcome = b.framed.acquire(
             key,
             config.max_server_buckets,
             FramedMuxHandle::is_usable,
             || Arc::new(DialSlot::new()),
-        )
+        );
+        (outcome, generation)
     });
-    drop(outcome.evicted_conn);
-    drop(outcome.evicted_entry);
-    outcome.decision
+    retire_framed_handle(outcome.evicted_conn);
+    retire_framed_entry(outcome.evicted_entry);
+    (outcome.decision, generation)
 }
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
@@ -1200,7 +1629,7 @@ where
     B: BucketAccess<BucketStream>,
 {
     let evicted = bucket.with_bucket(|b| b.framed.evict_conn_if(key, |c| c.id() == conn_id));
-    drop(evicted);
+    retire_framed_handle(evicted);
 }
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
@@ -1208,21 +1637,36 @@ fn install_framed_handle<BucketStream, B>(
     bucket: &B,
     key: &FramedServerKey,
     handle: FramedMuxHandle,
+    expected_generation: u64,
     config: DnsPoolConfig,
-) where
+) -> PoolInstall
+where
     BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     B: BucketAccess<BucketStream>,
 {
+    bucket.sync_for_checkout();
     let outcome = bucket.with_bucket(|b| {
-        b.framed.install(
+        if b.generation != expected_generation {
+            return Err(handle);
+        }
+        Ok(b.framed.install(
             key,
             handle,
             config.max_server_buckets,
             FramedMuxHandle::is_usable,
-        )
+        ))
     });
-    drop(outcome.replaced_conn);
-    drop(outcome.evicted_entry);
+    match outcome {
+        Ok(outcome) => {
+            retire_framed_handle(outcome.replaced_conn);
+            retire_framed_entry(outcome.evicted_entry);
+            PoolInstall::Installed
+        }
+        Err(stale_handle) => {
+            drop(stale_handle);
+            PoolInstall::Detached
+        }
+    }
 }
 
 /// Execute one TCP or DoT exchange over a pooled [`RuntimeBucket`] across
@@ -1251,8 +1695,11 @@ where
     let mut policy = FramedAttemptPolicy::new();
 
     loop {
-        let (handle, reuse) = match acquire_framed_from_bucket(bucket, &key, config) {
-            MuxAcquireDecision::UseHandle(handle) => (handle, ConnReuse::Reused),
+        let (decision, dial_generation) = acquire_framed_from_bucket(bucket, &key, config);
+        let (handle, reuse, install) = match decision {
+            MuxAcquireDecision::UseHandle(handle) => {
+                (handle, ConnReuse::Reused, PoolInstall::Installed)
+            }
             MuxAcquireDecision::WaitDial(slot) => match slot.wait().await {
                 DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
                 #[cfg(feature = "doh")]
@@ -1274,18 +1721,23 @@ where
                     }
                 };
 
-                let handle = spawner.install_and_spawn(
+                let (handle, install) = spawner.install_and_spawn(
                     stream,
                     bucket,
-                    &key,
-                    idle_timeout,
-                    config,
-                    Arc::clone(shutdown),
+                    FramedInstallSpec {
+                        key: &key,
+                        expected_generation: dial_generation,
+                        idle_timeout,
+                        config,
+                        shutdown: Arc::clone(shutdown),
+                    },
                 );
                 guard.complete(DialOutcome::Ready);
-                (handle, ConnReuse::Fresh)
+                (handle, ConnReuse::Fresh, install)
             }
         };
+        let _retire_if_detached =
+            RetireFramedOnDrop((install == PoolInstall::Detached).then(|| handle.clone()));
 
         match handle.send_query(query.clone(), reuse).await {
             FramedSendOutcome::Reply(reply) => return Ok(reply),
@@ -1326,15 +1778,17 @@ fn acquire_doh_from_bucket<S, T, B>(
     key: &DohServerKey,
     config: DnsPoolConfig,
     policy: DohAcquirePolicy,
-) -> DohAcquire<S, T>
+) -> (DohAcquire<S, T>, u64)
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     T: DnsTransport,
     B: BucketAccess<S>,
 {
-    let outcome = bucket.with_bucket(|b| {
+    bucket.sync_for_checkout();
+    let (outcome, generation) = bucket.with_bucket(|b| {
+        let generation = b.generation;
         let now = T::now();
-        b.doh.acquire(
+        let outcome = b.doh.acquire(
             key,
             config.max_server_buckets,
             policy,
@@ -1348,12 +1802,13 @@ where
                 },
                 make_dial: || Arc::new(DialSlot::new()),
             },
-        )
+        );
+        (outcome, generation)
     });
     drop(outcome.discarded_h1);
     drop(outcome.evicted_h2);
     drop(outcome.evicted_entry);
-    match outcome.decision {
+    let decision = match outcome.decision {
         DohAcquireDecision::UseH2 {
             handle,
             permit: (guard, driver_waker),
@@ -1369,7 +1824,8 @@ where
         DohAcquireDecision::UseIdleH1(h1) => DohAcquireDecision::UseIdleH1(h1),
         DohAcquireDecision::WaitDial(slot) => DohAcquireDecision::WaitDial(slot),
         DohAcquireDecision::LeadDial(slot) => DohAcquireDecision::LeadDial(slot),
-    }
+    };
+    (decision, generation)
 }
 
 #[cfg(all(
@@ -1380,6 +1836,7 @@ fn park_idle_h1<S, T, B>(
     bucket: &B,
     key: &DohServerKey,
     mut h1: IdleH1Conn<TlsStream<S>>,
+    expected_generation: u64,
     config: DnsPoolConfig,
 ) where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -1390,19 +1847,28 @@ fn park_idle_h1<S, T, B>(
         drop(h1);
         return;
     }
+    bucket.sync_for_checkout();
     let outcome = bucket.with_bucket(|b| {
+        if b.generation != expected_generation {
+            return Err(h1);
+        }
         let now = T::now();
         h1.touch(now);
-        b.doh.park_idle_h1(
+        Ok(b.doh.park_idle_h1(
             key,
             h1,
             config.idle_limits(),
             PooledH2Handle::is_usable,
             |idle| !idle.is_expired(now, config.encrypted_idle_timeout),
-        )
+        ))
     });
-    drop(outcome.evicted_h1);
-    drop(outcome.evicted_entry);
+    match outcome {
+        Ok(outcome) => {
+            drop(outcome.evicted_h1);
+            drop(outcome.evicted_entry);
+        }
+        Err(stale_h1) => drop(stale_h1),
+    }
 }
 
 #[cfg(all(
@@ -1426,24 +1892,39 @@ fn install_h2_handle<S, T, B>(
     bucket: &B,
     key: &DohServerKey,
     h2: PooledH2Handle,
+    expected_generation: u64,
     config: DnsPoolConfig,
-) where
+) -> PoolInstall
+where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     T: DnsTransport,
     B: BucketAccess<S>,
 {
+    bucket.sync_for_checkout();
     let outcome = bucket.with_bucket(|b| {
+        if b.generation != expected_generation {
+            return Err(h2);
+        }
         let now = T::now();
-        b.doh.install_h2(
+        Ok(b.doh.install_h2(
             key,
             h2,
             config.max_server_buckets,
             PooledH2Handle::is_usable,
             |idle| !idle.is_expired(now, config.encrypted_idle_timeout),
-        )
+        ))
     });
-    drop(outcome.replaced_h2);
-    drop(outcome.evicted_entry);
+    match outcome {
+        Ok(outcome) => {
+            drop(outcome.replaced_h2);
+            drop(outcome.evicted_entry);
+            PoolInstall::Installed
+        }
+        Err(stale_h2) => {
+            drop(stale_h2);
+            PoolInstall::Detached
+        }
+    }
 }
 
 #[cfg(all(
@@ -1476,9 +1957,7 @@ trait DohH2Spawner<T: DnsTransport> {
         &self,
         tls_stream: TlsStream<T::TcpStream>,
         bucket: &Self::Bucket,
-        key: &DohServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
+        spec: PoolInstallSpec<'_, DohServerKey>,
     ) -> impl Future<Output = Result<(PooledH2Handle, ActiveStreamGuard<T>), DnsError>>;
 }
 
@@ -1507,113 +1986,114 @@ where
     let mut policy = DohAttemptPolicy::new();
 
     loop {
-        let (h2, active_guard, h2_reuse) =
-            match acquire_doh_from_bucket::<_, T, _>(bucket, &key, config, policy.acquire_policy())
-            {
-                DohAcquireDecision::UseH2 {
-                    handle: h2,
-                    permit: active_guard,
-                } => (h2, active_guard, ConnReuse::Reused),
-                DohAcquireDecision::UseIdleH1(h1) => {
-                    match execute_doh_h1_reusable::<_, T>(h1, endpoint, packet, ConnReuse::Reused)
-                        .await
-                    {
-                        DohSendOutcome::Reply((reply, keep)) => {
-                            if let Some(idle) = keep {
-                                park_idle_h1::<_, T, _>(bucket, &key, idle, config);
-                            }
-                            return Ok(reply);
+        let (decision, dial_generation) =
+            acquire_doh_from_bucket::<_, T, _>(bucket, &key, config, policy.acquire_policy());
+        let (h2, active_guard, h2_reuse) = match decision {
+            DohAcquireDecision::UseH2 {
+                handle: h2,
+                permit: active_guard,
+            } => (h2, active_guard, ConnReuse::Reused),
+            DohAcquireDecision::UseIdleH1(h1) => {
+                match execute_doh_h1_reusable::<_, T>(h1, endpoint, packet, ConnReuse::Reused).await
+                {
+                    DohSendOutcome::Reply((reply, keep)) => {
+                        if let Some(idle) = keep {
+                            park_idle_h1::<_, T, _>(bucket, &key, idle, dial_generation, config);
                         }
-                        DohSendOutcome::Failed { error, retry, .. } => {
-                            if policy.on_reused_h1_failure(retry) == RetryAction::Retry {
-                                continue;
-                            }
-                            return Err(error);
+                        return Ok(reply);
+                    }
+                    DohSendOutcome::Failed { error, retry, .. } => {
+                        if policy.on_reused_h1_failure(retry) == RetryAction::Retry {
+                            continue;
                         }
+                        return Err(error);
                     }
                 }
-                DohAcquireDecision::WaitDial(slot) => match slot.wait().await {
-                    DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
-                    DialOutcome::NegotiatedHttp1 => {
-                        policy.on_dial_negotiated_http1();
-                        continue;
+            }
+            DohAcquireDecision::WaitDial(slot) => match slot.wait().await {
+                DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
+                DialOutcome::NegotiatedHttp1 => {
+                    policy.on_dial_negotiated_http1();
+                    continue;
+                }
+                DialOutcome::Failed(err) => return Err(err),
+            },
+            DohAcquireDecision::LeadDial(slot) => {
+                let clear_bucket = bucket.clone_access();
+                let clear_key = key.clone();
+                let guard = DialLeaderGuard::new(slot, move |slot_id| {
+                    clear_doh_dial(&clear_bucket, &clear_key, slot_id);
+                });
+
+                let tls_stream = match connect_dns_tls::<T>(
+                    server_addr,
+                    endpoint.tls_server_name.to_pki_server_name(),
+                    tls_config.doh_client_config(),
+                )
+                .await
+                {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        guard.complete(DialOutcome::Failed(err.clone()));
+                        return Err(err);
                     }
-                    DialOutcome::Failed(err) => return Err(err),
-                },
-                DohAcquireDecision::LeadDial(slot) => {
-                    let clear_bucket = bucket.clone_access();
-                    let clear_key = key.clone();
-                    let guard = DialLeaderGuard::new(slot, move |slot_id| {
-                        clear_doh_dial(&clear_bucket, &clear_key, slot_id);
-                    });
+                };
 
-                    let tls_stream = match connect_dns_tls::<T>(
-                        server_addr,
-                        endpoint.tls_server_name.to_pki_server_name(),
-                        tls_config.doh_client_config(),
-                    )
-                    .await
-                    {
-                        Ok(stream) => stream,
-                        Err(err) => {
-                            guard.complete(DialOutcome::Failed(err.clone()));
-                            return Err(err);
-                        }
-                    };
+                let version = match verify_doh_alpn(tls_stream.tls_connection().alpn_protocol()) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        guard.complete(DialOutcome::Failed(err.clone()));
+                        return Err(err);
+                    }
+                };
 
-                    let version = match verify_doh_alpn(tls_stream.tls_connection().alpn_protocol())
-                    {
-                        Ok(v) => v,
-                        Err(err) => {
-                            guard.complete(DialOutcome::Failed(err.clone()));
-                            return Err(err);
-                        }
-                    };
-
-                    match version {
-                        DohHttpVersion::Http2 => {
-                            let (h2, active_guard) = match spawner
-                                .handshake_install_and_spawn(
-                                    tls_stream,
-                                    bucket,
-                                    &key,
+                match version {
+                    DohHttpVersion::Http2 => {
+                        let (h2, active_guard) = match spawner
+                            .handshake_install_and_spawn(
+                                tls_stream,
+                                bucket,
+                                PoolInstallSpec {
+                                    key: &key,
+                                    expected_generation: dial_generation,
                                     config,
-                                    Arc::clone(shutdown),
-                                )
-                                .await
-                            {
-                                Ok(pair) => pair,
-                                Err(err) => {
-                                    guard.complete(DialOutcome::Failed(err.clone()));
-                                    return Err(err);
-                                }
-                            };
-
-                            guard.complete(DialOutcome::Ready);
-                            (h2, active_guard, ConnReuse::Fresh)
-                        }
-                        DohHttpVersion::Http1 => {
-                            guard.complete(DialOutcome::NegotiatedHttp1);
-                            let h1 = handshake_h1_conn::<_, T>(tls_stream).await?;
-                            let (reply, keep) = match execute_doh_h1_reusable::<_, T>(
-                                h1,
-                                endpoint,
-                                packet,
-                                ConnReuse::Fresh,
+                                    shutdown: Arc::clone(shutdown),
+                                },
                             )
                             .await
-                            {
-                                DohSendOutcome::Reply(res) => res,
-                                DohSendOutcome::Failed { error, .. } => return Err(error),
-                            };
-                            if let Some(idle) = keep {
-                                park_idle_h1::<_, T, _>(bucket, &key, idle, config);
+                        {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                guard.complete(DialOutcome::Failed(err.clone()));
+                                return Err(err);
                             }
-                            return Ok(reply);
+                        };
+
+                        guard.complete(DialOutcome::Ready);
+                        (h2, active_guard, ConnReuse::Fresh)
+                    }
+                    DohHttpVersion::Http1 => {
+                        guard.complete(DialOutcome::NegotiatedHttp1);
+                        let h1 = handshake_h1_conn::<_, T>(tls_stream).await?;
+                        let (reply, keep) = match execute_doh_h1_reusable::<_, T>(
+                            h1,
+                            endpoint,
+                            packet,
+                            ConnReuse::Fresh,
+                        )
+                        .await
+                        {
+                            DohSendOutcome::Reply(res) => res,
+                            DohSendOutcome::Failed { error, .. } => return Err(error),
+                        };
+                        if let Some(idle) = keep {
+                            park_idle_h1::<_, T, _>(bucket, &key, idle, dial_generation, config);
                         }
+                        return Ok(reply);
                     }
                 }
-            };
+            }
+        };
 
         match send_doh_h2_request_with_guard::<T>(&h2, active_guard, endpoint, packet, h2_reuse)
             .await
@@ -1646,13 +2126,11 @@ where
 fn create_and_install_framed_mux<BucketStream, S, T, B>(
     stream: S,
     bucket: &B,
-    key: &FramedServerKey,
-    idle_timeout: Duration,
-    config: DnsPoolConfig,
-    shutdown: Arc<ShutdownSignal>,
+    spec: FramedInstallSpec<'_>,
 ) -> (
     FramedMuxHandle,
     FramedMuxDriver<S, T, impl FnOnce(u64) + 'static>,
+    PoolInstall,
 )
 where
     BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -1661,16 +2139,22 @@ where
     B: BucketAccess<BucketStream>,
 {
     let evict_bucket = bucket.clone_access();
-    let evict_key = key.clone();
+    let evict_key = spec.key.clone();
     let (handle, driver) = new_framed_mux::<S, T, _>(
         stream,
-        idle_timeout,
-        config.max_in_flight_per_conn,
-        shutdown,
+        spec.idle_timeout,
+        spec.config.max_in_flight_per_conn,
+        spec.shutdown,
         move |conn_id| evict_framed_id(&evict_bucket, &evict_key, conn_id),
     );
-    install_framed_handle(bucket, key, handle.clone(), config);
-    (handle, driver)
+    let installed = install_framed_handle(
+        bucket,
+        spec.key,
+        handle.clone(),
+        spec.expected_generation,
+        spec.config,
+    );
+    (handle, driver, installed)
 }
 
 /// Complete the HTTP/2 client handshake, claim the initial stream guard, wire
@@ -1683,9 +2167,7 @@ where
 async fn handshake_and_install_doh_h2<T, B>(
     tls_stream: TlsStream<T::TcpStream>,
     bucket: &B,
-    key: &DohServerKey,
-    config: DnsPoolConfig,
-    shutdown: Arc<ShutdownSignal>,
+    spec: PoolInstallSpec<'_, DohServerKey>,
 ) -> Result<
     (
         PooledH2Handle,
@@ -1699,16 +2181,26 @@ where
     B: BucketAccess<T::TcpStream>,
 {
     let evict_bucket = bucket.clone_access();
-    let evict_key = key.clone();
+    let evict_key = spec.key.clone();
     let (h2, driver) = handshake_pooled_h2::<_, T, _>(
         tls_stream,
-        config.encrypted_idle_timeout,
-        shutdown,
+        spec.config.encrypted_idle_timeout,
+        spec.shutdown,
         move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
     )
     .await?;
     let active = h2.enter_initial_stream::<T>();
-    install_h2_handle::<_, T, _>(bucket, key, h2.clone(), config);
+    // Intentionally discard `PoolInstall`: when detached on a stale
+    // generation, the caller owns the sole `PooledH2Handle` (`H2KeepAlive`),
+    // so dropping it after the in-flight query completes or cancels
+    // automatically shuts down the background H2 driver.
+    let _ = install_h2_handle::<_, T, _>(
+        bucket,
+        spec.key,
+        h2.clone(),
+        spec.expected_generation,
+        spec.config,
+    );
     Ok((h2, active, driver))
 }
 
@@ -1723,7 +2215,7 @@ trait SendRuntimeSpawner {
 type SendStream<Sp> = <<Sp as SendRuntimeSpawner>::Transport as DnsTransport>::TcpStream;
 
 #[cfg(any(feature = "tokio", feature = "smol"))]
-type SendBucket<Sp> = Arc<Mutex<RuntimeBucket<SendStream<Sp>>>>;
+type SendBucket<Sp> = SendBucketHandle<SendStream<Sp>>;
 
 #[cfg(feature = "tokio")]
 impl SendRuntimeSpawner for TokioRuntimeScope {
@@ -1758,21 +2250,12 @@ where
         &mut self,
         stream: S,
         bucket: &Self::Bucket,
-        key: &FramedServerKey,
-        idle_timeout: Duration,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> FramedMuxHandle {
-        let (handle, driver) = create_and_install_framed_mux::<_, _, Sp::Transport, _>(
-            stream,
-            bucket,
-            key,
-            idle_timeout,
-            config,
-            shutdown,
-        );
+        spec: FramedInstallSpec<'_>,
+    ) -> (FramedMuxHandle, PoolInstall) {
+        let (handle, driver, install) =
+            create_and_install_framed_mux::<_, _, Sp::Transport, _>(stream, bucket, spec);
         self.0.spawn(driver.run());
-        handle
+        (handle, install)
     }
 }
 
@@ -1784,14 +2267,10 @@ impl<Sp: SendRuntimeSpawner> DohH2Spawner<Sp::Transport> for SendPoolSpawner<Sp>
         &self,
         tls_stream: TlsStream<SendStream<Sp>>,
         bucket: &Self::Bucket,
-        key: &DohServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
+        spec: PoolInstallSpec<'_, DohServerKey>,
     ) -> Result<(PooledH2Handle, ActiveStreamGuard<Sp::Transport>), DnsError> {
-        let (h2, active, driver) = handshake_and_install_doh_h2::<Sp::Transport, _>(
-            tls_stream, bucket, key, config, shutdown,
-        )
-        .await?;
+        let (h2, active, driver) =
+            handshake_and_install_doh_h2::<Sp::Transport, _>(tls_stream, bucket, spec).await?;
         self.0.spawn(driver);
         Ok((h2, active))
     }
@@ -1817,13 +2296,14 @@ macro_rules! impl_send_quic_spawner {
                 &mut self,
                 established: EstablishedDnsQuic<<$spawner as SendRuntimeSpawner>::Transport>,
                 bucket: &Self::Bucket,
-                key: &$key,
-                config: DnsPoolConfig,
-                shutdown: Arc<ShutdownSignal>,
-            ) -> <$key as QuicPoolKey<SendStream<$spawner>>>::Handle {
-                let (handle, driver) = $create_fn(established, bucket, key, config, shutdown);
+                spec: PoolInstallSpec<'_, $key>,
+            ) -> (
+                <$key as QuicPoolKey<SendStream<$spawner>>>::Handle,
+                PoolInstall,
+            ) {
+                let (handle, driver, install) = $create_fn(established, bucket, spec);
                 self.0.spawn(driver.run());
-                handle
+                (handle, install)
             }
         }
     };
@@ -1853,39 +2333,32 @@ impl<S> FramedMuxSpawner<CompioStream, S, super::transport::CompioTransport> for
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
-    type Bucket = CompioBucket;
+    type Bucket = CompioBucketHandle;
 
     fn install_and_spawn(
         &mut self,
         stream: S,
         bucket: &Self::Bucket,
-        key: &FramedServerKey,
-        idle_timeout: Duration,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> FramedMuxHandle {
-        let (handle, driver) = create_and_install_framed_mux::<
-            _,
-            _,
-            super::transport::CompioTransport,
-            _,
-        >(stream, bucket, key, idle_timeout, config, shutdown);
+        spec: FramedInstallSpec<'_>,
+    ) -> (FramedMuxHandle, PoolInstall) {
+        let (handle, driver, install) =
+            create_and_install_framed_mux::<_, _, super::transport::CompioTransport, _>(
+                stream, bucket, spec,
+            );
         self.0.spawn_local(driver.run());
-        handle
+        (handle, install)
     }
 }
 
 #[cfg(all(feature = "compio", feature = "doh"))]
 impl DohH2Spawner<super::transport::CompioTransport> for CompioPoolSpawner {
-    type Bucket = CompioBucket;
+    type Bucket = CompioBucketHandle;
 
     async fn handshake_install_and_spawn(
         &self,
         tls_stream: TlsStream<CompioStream>,
         bucket: &Self::Bucket,
-        key: &DohServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
+        spec: PoolInstallSpec<'_, DohServerKey>,
     ) -> Result<
         (
             PooledH2Handle,
@@ -1896,7 +2369,7 @@ impl DohH2Spawner<super::transport::CompioTransport> for CompioPoolSpawner {
         let (h2, active, driver) = handshake_and_install_doh_h2::<
             super::transport::CompioTransport,
             _,
-        >(tls_stream, bucket, key, config, shutdown)
+        >(tls_stream, bucket, spec)
         .await?;
         self.0.spawn_local(driver);
         Ok((h2, active))
@@ -1907,20 +2380,17 @@ impl DohH2Spawner<super::transport::CompioTransport> for CompioPoolSpawner {
 impl QuicMuxSpawner<CompioStream, super::transport::CompioTransport, DoqServerKey>
     for CompioPoolSpawner
 {
-    type Bucket = CompioBucket;
+    type Bucket = CompioBucketHandle;
 
     fn install_and_spawn(
         &mut self,
         established: EstablishedDnsQuic<super::transport::CompioTransport>,
         bucket: &Self::Bucket,
-        key: &DoqServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> DoqMuxHandle {
-        let (handle, driver) =
-            create_and_install_doq_mux(established, bucket, key, config, shutdown);
+        spec: PoolInstallSpec<'_, DoqServerKey>,
+    ) -> (DoqMuxHandle, PoolInstall) {
+        let (handle, driver, install) = create_and_install_doq_mux(established, bucket, spec);
         self.0.spawn_local(driver.run());
-        handle
+        (handle, install)
     }
 }
 
@@ -1928,20 +2398,17 @@ impl QuicMuxSpawner<CompioStream, super::transport::CompioTransport, DoqServerKe
 impl QuicMuxSpawner<CompioStream, super::transport::CompioTransport, Doh3ServerKey>
     for CompioPoolSpawner
 {
-    type Bucket = CompioBucket;
+    type Bucket = CompioBucketHandle;
 
     fn install_and_spawn(
         &mut self,
         established: EstablishedDnsQuic<super::transport::CompioTransport>,
         bucket: &Self::Bucket,
-        key: &Doh3ServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> Doh3MuxHandle {
-        let (handle, driver) =
-            create_and_install_doh3_mux(established, bucket, key, config, shutdown);
+        spec: PoolInstallSpec<'_, Doh3ServerKey>,
+    ) -> (Doh3MuxHandle, PoolInstall) {
+        let (handle, driver, install) = create_and_install_doh3_mux(established, bucket, spec);
         self.0.spawn_local(driver.run());
-        handle
+        (handle, install)
     }
 }
 
@@ -2165,9 +2632,10 @@ pub(super) async fn smol_tcp_exchange(
     server: SocketAddr,
     query: FramedDnsQuery,
 ) -> Result<Vec<u8>, DnsError> {
+    let bucket = pool.smol_bucket();
     pooled_tcp_exchange::<super::transport::SmolTransport, _>(
         pool,
-        &pool.smol_bucket,
+        &bucket,
         server,
         query,
         SendPoolSpawner(SmolRuntime),
@@ -2185,9 +2653,10 @@ pub(super) async fn smol_dot_exchange(
 ) -> Result<Vec<u8>, DnsError> {
     validate_dot_port(server)?;
     let query = FramedDnsQuery::encode(packet)?;
+    let bucket = pool.smol_bucket();
     pooled_dot_exchange::<super::transport::SmolTransport, _>(
         pool,
-        &pool.smol_bucket,
+        &bucket,
         TlsPoolTarget {
             server,
             tls_server_name,
@@ -2208,8 +2677,9 @@ pub(super) async fn smol_doh_exchange(
     tls_config: &DnsTlsConfig,
 ) -> Result<DohExchangeReply, DnsError> {
     validate_doh_query_packet_len(packet)?;
+    let bucket = pool.smol_bucket();
     execute_pooled_doh::<super::transport::SmolTransport, _>(
-        &pool.smol_bucket,
+        &bucket,
         server,
         endpoint,
         packet,
@@ -2231,8 +2701,9 @@ pub(super) async fn smol_doq_exchange(
 ) -> Result<Vec<u8>, DnsError> {
     validate_doq_port(server)?;
     let framed = Bytes::from(encode_doq_query_frame(packet)?);
+    let bucket = pool.smol_bucket();
     execute_pooled_doq::<SmolStream, super::transport::SmolTransport, _>(
-        &pool.smol_bucket,
+        &bucket,
         TlsPoolTarget {
             server,
             tls_server_name,
@@ -2255,8 +2726,9 @@ pub(super) async fn smol_doh3_exchange(
     tls_config: &DnsTlsConfig,
 ) -> Result<DohExchangeReply, DnsError> {
     validate_doh_query_packet_len(packet)?;
+    let bucket = pool.smol_bucket();
     execute_pooled_doh3::<SmolStream, super::transport::SmolTransport, _>(
-        &pool.smol_bucket,
+        &bucket,
         Doh3PoolTarget {
             server,
             endpoint,
@@ -2416,8 +2888,22 @@ pub(super) async fn compio_doh3_exchange(
 
 // ── Inline keep-alive reuse for AsyncIoTransport<R> (zero detached tasks) ────
 
+#[derive(Clone, Copy)]
+struct InlineBucketRef<'a> {
+    bucket: &'a Mutex<InlineKeepAliveBucket<AsyncIoTcpStream>>,
+    pool_generation: &'a AtomicU64,
+}
+
+impl InlineBucketRef<'_> {
+    fn sync(self) {
+        let target = self.pool_generation.load(Ordering::Acquire);
+        let retired = self.bucket.lock().retire_for_generation(target);
+        drop(retired);
+    }
+}
+
 async fn execute_inline_framed<R, K, S, DialFut>(
-    bucket: &Mutex<InlineKeepAliveBucket<AsyncIoTcpStream>>,
+    bucket_ref: InlineBucketRef<'_>,
     key: K,
     query: FramedDnsQuery,
     idle_timeout: Duration,
@@ -2436,16 +2922,19 @@ where
     let mut policy = InlineKeepAliveAttemptPolicy::new();
 
     loop {
-        let reused = if policy.should_try_idle() {
-            let outcome = {
-                let mut b = bucket.lock();
+        bucket_ref.sync();
+        let (reused, conn_generation) = {
+            let mut b = bucket_ref.bucket.lock();
+            let generation = b.generation;
+            if policy.should_try_idle() {
                 let now = R::now();
-                select_idle(&mut b).pop_fresh(&key, now, idle_timeout)
-            };
-            drop(outcome.discarded);
-            outcome.conn
-        } else {
-            None
+                let outcome = select_idle(&mut b).pop_fresh(&key, now, idle_timeout);
+                drop(b);
+                drop(outcome.discarded);
+                (outcome.conn, generation)
+            } else {
+                (None, generation)
+            }
         };
 
         let (mut stream, reuse) = match reused {
@@ -2456,10 +2945,15 @@ where
         match framed_dns_exchange(&mut stream, &query).await {
             Ok(reply) => {
                 if query.matches_reply_txid(&reply) {
+                    bucket_ref.sync();
                     let evicted = {
-                        let mut b = bucket.lock();
-                        let now = R::now();
-                        select_idle(&mut b).push(key, stream, now, config.idle_limits())
+                        let mut b = bucket_ref.bucket.lock();
+                        if b.generation == conn_generation {
+                            let now = R::now();
+                            Ok(select_idle(&mut b).push(key, stream, now, config.idle_limits()))
+                        } else {
+                            Err(stream)
+                        }
                     };
                     drop(evicted);
                 } else {
@@ -2485,7 +2979,10 @@ pub(super) async fn async_io_tcp_exchange<R: RuntimeCompletion>(
 ) -> Result<Vec<u8>, DnsError> {
     let bucket = pool.async_io_bucket::<R>();
     execute_inline_framed::<R, _, _, _>(
-        &bucket,
+        InlineBucketRef {
+            bucket: &bucket,
+            pool_generation: &pool.generation,
+        },
         server,
         query,
         pool.config.tcp_idle_timeout,
@@ -2516,7 +3013,10 @@ pub(super) async fn async_io_dot_exchange<R: RuntimeCompletion>(
         tls_server_name: Some(Arc::from(tls_server_name.as_str())),
     };
     execute_inline_framed::<R, _, _, _>(
-        &bucket,
+        InlineBucketRef {
+            bucket: &bucket,
+            pool_generation: &pool.generation,
+        },
         key,
         query,
         pool.config.encrypted_idle_timeout,
@@ -2581,43 +3081,57 @@ impl InlineDohIdleConn for IdleH1Conn<TlsStream<AsyncIoTcpStream>> {
 
 #[cfg(feature = "doh")]
 struct InlineDohPool<'a> {
-    bucket: &'a Mutex<InlineKeepAliveBucket<AsyncIoTcpStream>>,
+    bucket_ref: InlineBucketRef<'a>,
     key: &'a DohServerKey,
     config: DnsPoolConfig,
 }
 
 #[cfg(feature = "doh")]
 impl InlineDohPool<'_> {
-    fn pop<R: RuntimeCompletion, C: InlineDohIdleConn>(&self) -> Option<C> {
-        let outcome = {
-            let mut b = self.bucket.lock();
+    fn current_generation(&self) -> u64 {
+        self.bucket_ref.sync();
+        self.bucket_ref.bucket.lock().generation
+    }
+
+    fn pop<R: RuntimeCompletion, C: InlineDohIdleConn>(&self) -> (Option<C>, u64) {
+        self.bucket_ref.sync();
+        let (outcome, generation) = {
+            let mut b = self.bucket_ref.bucket.lock();
+            let generation = b.generation;
             let now = R::now();
-            C::idle_bucket_mut(&mut b).pop_usable(self.key, |conn, _| {
+            let outcome = C::idle_bucket_mut(&mut b).pop_usable(self.key, |conn, _| {
                 conn.is_reusable(now, self.config.encrypted_idle_timeout)
-            })
+            });
+            (outcome, generation)
         };
         drop(outcome.discarded);
-        outcome.conn
+        (outcome.conn, generation)
     }
 
     fn handle_outcome<R: RuntimeCompletion, C: InlineDohIdleConn>(
         &self,
         outcome: DohSendOutcome<(DohExchangeReply, Option<C>)>,
+        expected_generation: u64,
         policy: &mut InlineKeepAliveAttemptPolicy,
     ) -> ControlFlow<Result<DohExchangeReply, DnsError>> {
         match outcome {
             DohSendOutcome::Reply((reply, keep)) => {
                 if let Some(mut idle) = keep {
+                    self.bucket_ref.sync();
                     let evicted = {
-                        let mut b = self.bucket.lock();
-                        let now = R::now();
-                        idle.touch_idle(now);
-                        C::idle_bucket_mut(&mut b).push(
-                            self.key.clone(),
-                            idle,
-                            now,
-                            self.config.idle_limits(),
-                        )
+                        let mut b = self.bucket_ref.bucket.lock();
+                        if b.generation == expected_generation {
+                            let now = R::now();
+                            idle.touch_idle(now);
+                            Ok(C::idle_bucket_mut(&mut b).push(
+                                self.key.clone(),
+                                idle,
+                                now,
+                                self.config.idle_limits(),
+                            ))
+                        } else {
+                            Err(idle)
+                        }
                     };
                     drop(evicted);
                 }
@@ -2647,7 +3161,10 @@ pub(super) async fn async_io_doh_exchange<R: RuntimeCompletion>(
     let bucket = pool.async_io_bucket::<R>();
     let key = DohServerKey::from_endpoint(server, endpoint);
     let doh_pool = InlineDohPool {
-        bucket: &bucket,
+        bucket_ref: InlineBucketRef {
+            bucket: &bucket,
+            pool_generation: &pool.generation,
+        },
         key: &key,
         config: pool.config,
     };
@@ -2656,7 +3173,9 @@ pub(super) async fn async_io_doh_exchange<R: RuntimeCompletion>(
     loop {
         if policy.should_try_idle() {
             // 1. Prefer a reusable inline H2 connection if one is idle.
-            if let Some(h2) = doh_pool.pop::<R, IdleInlineH2Conn<TlsStream<AsyncIoTcpStream>>>() {
+            let (h2_opt, h2_gen) =
+                doh_pool.pop::<R, IdleInlineH2Conn<TlsStream<AsyncIoTcpStream>>>();
+            if let Some(h2) = h2_opt {
                 let outcome = execute_doh_inline_h2_reusable::<_, AsyncIoTransport<R>>(
                     h2,
                     endpoint,
@@ -2665,7 +3184,7 @@ pub(super) async fn async_io_doh_exchange<R: RuntimeCompletion>(
                 )
                 .await;
                 if let ControlFlow::Break(res) =
-                    doh_pool.handle_outcome::<R, _>(outcome, &mut policy)
+                    doh_pool.handle_outcome::<R, _>(outcome, h2_gen, &mut policy)
                 {
                     return res;
                 }
@@ -2673,7 +3192,8 @@ pub(super) async fn async_io_doh_exchange<R: RuntimeCompletion>(
             }
 
             // 2. Otherwise try an idle H1 keep-alive connection.
-            if let Some(h1) = doh_pool.pop::<R, IdleH1Conn<TlsStream<AsyncIoTcpStream>>>() {
+            let (h1_opt, h1_gen) = doh_pool.pop::<R, IdleH1Conn<TlsStream<AsyncIoTcpStream>>>();
+            if let Some(h1) = h1_opt {
                 let outcome = execute_doh_h1_reusable::<_, AsyncIoTransport<R>>(
                     h1,
                     endpoint,
@@ -2682,7 +3202,7 @@ pub(super) async fn async_io_doh_exchange<R: RuntimeCompletion>(
                 )
                 .await;
                 if let ControlFlow::Break(res) =
-                    doh_pool.handle_outcome::<R, _>(outcome, &mut policy)
+                    doh_pool.handle_outcome::<R, _>(outcome, h1_gen, &mut policy)
                 {
                     return res;
                 }
@@ -2691,6 +3211,7 @@ pub(super) async fn async_io_doh_exchange<R: RuntimeCompletion>(
         }
 
         // 3. Dial fresh TLS + negotiate ALPN.
+        let dial_generation = doh_pool.current_generation();
         let tls_stream = connect_dns_tls::<AsyncIoTransport<R>>(
             server,
             endpoint.tls_server_name.to_pki_server_name(),
@@ -2709,7 +3230,7 @@ pub(super) async fn async_io_doh_exchange<R: RuntimeCompletion>(
                 )
                 .await;
                 if let ControlFlow::Break(res) =
-                    doh_pool.handle_outcome::<R, _>(outcome, &mut policy)
+                    doh_pool.handle_outcome::<R, _>(outcome, dial_generation, &mut policy)
                 {
                     return res;
                 }
@@ -2724,7 +3245,7 @@ pub(super) async fn async_io_doh_exchange<R: RuntimeCompletion>(
                 )
                 .await;
                 if let ControlFlow::Break(res) =
-                    doh_pool.handle_outcome::<R, _>(outcome, &mut policy)
+                    doh_pool.handle_outcome::<R, _>(outcome, dial_generation, &mut policy)
                 {
                     return res;
                 }

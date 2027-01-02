@@ -214,6 +214,24 @@ where
         }
     }
 
+    /// Returns `true` if any occupied entry satisfies `predicate` without
+    /// mutating LRU order.
+    pub(super) fn any(&self, mut predicate: impl FnMut(&K, &V) -> bool) -> bool {
+        let mut cursor = self.head;
+        while let Some(idx) = cursor {
+            match self.slots.get(idx) {
+                Some(Slot::Occupied(slot)) => {
+                    if predicate(&slot.key, &slot.value) {
+                        return true;
+                    }
+                    cursor = slot.next;
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
     /// Clears all entries and resets the linked list and free-list.
     pub(super) fn clear(&mut self) {
         self.index.clear();

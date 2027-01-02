@@ -152,14 +152,18 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::future::poll_fn;
-    use std::pin::Pin;
+    use std::future::{pending, poll_fn};
+    use std::pin::{Pin, pin};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
 
     use http::{HeaderMap, HeaderValue, StatusCode};
 
     use super::*;
+    use crate::dns::DnsTlsKind;
     use crate::dns::driver::transport::TestAsyncIoTransport;
+    use crate::runtime::fake::FakeRuntime;
 
     #[test]
     fn parsed_doh_endpoint_derives_sni_authority_and_h1_h2_uris() {
@@ -1399,16 +1403,23 @@ mod tests {
             })),
             DnsError::UnexpectedEof
         ));
-        assert!(matches!(
+        let h2_timeout =
             map_h2_aioduct_error(AioductError::HttpProtocol(HttpProtocolError::Timeout {
                 version: Some(HttpProtocolVersion::Http2),
                 message: "ka".to_owned(),
-            })),
+            }));
+        assert!(matches!(
+            h2_timeout,
             DnsError::Http {
-                kind: DnsHttpKind::Transport,
+                kind: DnsHttpKind::TimedOut,
                 ..
             }
         ));
+        assert!(h2_timeout.is_timeout());
+        assert_eq!(
+            map_h2_aioduct_error(AioductError::Timeout),
+            DnsError::TimedOut
+        );
         assert!(matches!(
             map_h2_aioduct_error(AioductError::from_io_ref(&io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -1433,5 +1444,74 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn drive_connection_step_preserves_conn_err_over_generic_unexpected_eof() {
+        FakeRuntime::enter(|rt| {
+            rt.block_on(async {
+                // 1. Connection fails with a TLS alert while foreground awaits readiness,
+                //    causing foreground to return generic `UnexpectedEof` (`hyper::Error::Closed`).
+                //    `drive_connection_step` must return the real TLS alert, not `UnexpectedEof`.
+                let conn_failed = Arc::new(AtomicBool::new(false));
+                let fg_flag = Arc::clone(&conn_failed);
+                let conn_flag = Arc::clone(&conn_failed);
+                let mut conn_state = ConnDriveState::default();
+                let mut conn = pin!(poll_fn(move |_cx| {
+                    conn_flag.store(true, Ordering::SeqCst);
+                    Poll::Ready(Err::<(), &'static str>("peer alert"))
+                }));
+                let err = drive_connection_step(
+                    conn.as_mut(),
+                    &mut conn_state,
+                    |_cx| false,
+                    || true,
+                    |msg| DnsError::Tls {
+                        kind: DnsTlsKind::Handshake,
+                        message: msg.to_owned(),
+                    },
+                    poll_fn(move |_cx| {
+                        if fg_flag.load(Ordering::SeqCst) {
+                            Poll::Ready(Err::<(), DnsError>(DnsError::UnexpectedEof))
+                        } else {
+                            Poll::Pending
+                        }
+                    }),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.tls_kind(), Some(DnsTlsKind::Handshake));
+
+                // 2. Non-generic foreground errors (such as `ResponseTooLarge`) stay preserved
+                //    even when `conn_state.err` is populated.
+                let mut conn_state2 = ConnDriveState {
+                    done: true,
+                    err: Some(DnsError::Tls {
+                        kind: DnsTlsKind::Handshake,
+                        message: "secondary".to_owned(),
+                    }),
+                };
+                let mut conn2 = pin!(pending::<Result<(), ()>>());
+                let err2 = drive_connection_step(
+                    conn2.as_mut(),
+                    &mut conn_state2,
+                    |_cx| false,
+                    || true,
+                    |()| DnsError::UnexpectedEof,
+                    async {
+                        Err::<(), DnsError>(DnsError::Http {
+                            kind: DnsHttpKind::ResponseTooLarge { max: 65_535 },
+                            message: "too large".to_owned(),
+                        })
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err2.http_kind(),
+                    Some(DnsHttpKind::ResponseTooLarge { max: 65_535 })
+                );
+            });
+        });
     }
 }

@@ -67,6 +67,7 @@ use crate::dns::resolver::{DnsResolverState, ResolverClock};
 use crate::dns::system_conf::mdns_if::enumerate_mdns_interfaces;
 use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
 use crate::endpoint_discovery::types::{EndpointAnswer, EndpointQuery, ResolveRequest};
+use crate::runtime::executor::yield_once;
 use crate::runtime::time::poll_until_mono_deadline;
 
 /// Maximum number of consecutive immediate UDP continuation / retry cycles
@@ -84,9 +85,10 @@ const MAX_CONSECUTIVE_ROUTE_PROBES: usize = 16;
 /// fresh off-executor OS enumeration (`getifaddrs` / `GetAdaptersAddresses`).
 const MDNS_INTERFACE_CACHE_TTL: Duration = Duration::from_secs(2);
 
-/// Maximum follower retries inside [`MdnsInterfaceCache::get_or_refresh_with`]
-/// if an earlier leader is cancelled before its off-executor work begins.
-const MAX_MDNS_INTERFACE_REFRESH_ATTEMPTS: usize = 3;
+/// Consecutive follower wakeups inside [`MdnsInterfaceCache::get_or_refresh_with`]
+/// before cooperatively yielding to avoid spinning under repeated synchronous
+/// leader cancellations.
+const MDNS_INTERFACE_WAIT_YIELD_THRESHOLD: usize = 3;
 
 /// Persistent-store clock handle (`Copy`, zero `Arc`) carried into
 /// [`MdnsInterfaceCache::get_or_refresh`] and [`LookupClock`].
@@ -188,6 +190,7 @@ impl LookupClock {
 
 #[derive(Default)]
 struct MdnsInterfaceCacheState {
+    generation: u64,
     snapshot: Option<Arc<MdnsInterfaceSnapshot>>,
     last_refreshed: Option<MonoTime>,
     in_flight: bool,
@@ -213,6 +216,7 @@ impl AsRef<Self> for MdnsInterfaceCache {
 
 struct MdnsRefreshGuard<O: AsRef<MdnsInterfaceCache>> {
     owner: Weak<O>,
+    generation: u64,
     started_at: MonoTime,
     completed: bool,
 }
@@ -251,7 +255,7 @@ impl<O: AsRef<MdnsInterfaceCache>> PendingMdnsRefresh<O> {
         if let Some(owner) = guard.owner.upgrade() {
             (*owner)
                 .as_ref()
-                .finish_refresh(completed_at, Arc::clone(&snapshot));
+                .finish_refresh(guard.generation, completed_at, Arc::clone(&snapshot));
         }
         snapshot
     }
@@ -262,7 +266,9 @@ impl<O: AsRef<MdnsInterfaceCache>> Drop for PendingMdnsRefresh<O> {
         if let Some((mut guard, snapshot)) = self.inner.take() {
             guard.completed = true;
             if let Some(owner) = guard.owner.upgrade() {
-                (*owner).as_ref().finish_refresh(guard.started_at, snapshot);
+                (*owner)
+                    .as_ref()
+                    .finish_refresh(guard.generation, guard.started_at, snapshot);
             }
         }
     }
@@ -276,16 +282,45 @@ impl MdnsInterfaceCache {
         }
     }
 
-    fn finish_refresh(&self, at: MonoTime, snapshot: Arc<MdnsInterfaceSnapshot>) {
+    /// Invalidate cached host multicast interfaces when the system DNS
+    /// topology generation advances (for example on Wi-Fi / VPN switches) so
+    /// subsequent mDNS lookups immediately re-enumerate active interfaces and
+    /// any stale pre-switch refresh cannot overwrite the new generation.
+    pub(crate) fn sync_generation(&self, generation: u64) {
+        let invalidated = {
+            let mut state = self.inner.lock();
+            if generation > state.generation {
+                state.generation = generation;
+                state.snapshot = None;
+                state.last_refreshed = None;
+                true
+            } else {
+                false
+            }
+        };
+        if invalidated {
+            self.notify.notify(usize::MAX);
+        }
+    }
+
+    fn finish_refresh(
+        &self,
+        refresh_generation: u64,
+        at: MonoTime,
+        snapshot: Arc<MdnsInterfaceSnapshot>,
+    ) {
         {
             let mut state = self.inner.lock();
-            state.snapshot = Some(snapshot);
-            state.last_refreshed = Some(at);
+            if state.generation == refresh_generation {
+                state.snapshot = Some(snapshot);
+                state.last_refreshed = Some(at);
+            }
             state.in_flight = false;
         }
         self.notify.notify(usize::MAX);
     }
 
+    #[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio")))]
     fn fallback_snapshot(&self) -> Arc<MdnsInterfaceSnapshot> {
         self.inner
             .lock()
@@ -316,8 +351,12 @@ impl MdnsInterfaceCache {
         }
 
         let cache: &MdnsInterfaceCache = (**owner).as_ref();
+        let mut wait_retries = 0usize;
 
-        for _ in 0..MAX_MDNS_INTERFACE_REFRESH_ATTEMPTS {
+        loop {
+            if wait_retries > 0 && deadline.is_expired::<T>() {
+                return None;
+            }
             let action = {
                 let mut state = cache.inner.lock();
                 // Sample while holding `cache.inner` so a concurrent
@@ -341,8 +380,10 @@ impl MdnsInterfaceCache {
                     }
                 } else {
                     state.in_flight = true;
+                    let generation = state.generation;
                     CacheAction::Refresh(MdnsRefreshGuard {
                         owner: Arc::downgrade(owner),
+                        generation,
                         started_at,
                         completed: false,
                     })
@@ -353,6 +394,12 @@ impl MdnsInterfaceCache {
                 CacheAction::Ready(snap) => return Some(snap),
                 CacheAction::Wait(listener) => {
                     deadline.race::<T, _>(listener).await?;
+                    wait_retries = wait_retries.saturating_add(1);
+                    if wait_retries >= MDNS_INTERFACE_WAIT_YIELD_THRESHOLD {
+                        // Cooperatively yield if repeated synchronous leader
+                        // cancellations wake waiters without suspending.
+                        yield_once().await;
+                    }
                     // Loop back to read the committed snapshot or promote a
                     // follower to leader if the earlier leader was cancelled
                     // before its off-executor closure started.
@@ -390,8 +437,6 @@ impl MdnsInterfaceCache {
                 }
             }
         }
-
-        Some(cache.fallback_snapshot())
     }
 }
 
@@ -1914,6 +1959,9 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
         }
         None => state.system_config.reload_if_needed(reload_now).await,
     };
+
+    state.pool.sync_generation(current.generation);
+    state.mdns_interfaces.sync_generation(current.generation);
 
     latch_snapshot_protection(&current, &mode, protected_dns.as_deref());
     let dnssec_validating = current.snapshot.config.dnssec_validating();
@@ -6315,6 +6363,7 @@ mod tests {
                 inner.in_flight = true;
                 MdnsRefreshGuard {
                     owner: Arc::downgrade(&cache2),
+                    generation: 0,
                     started_at: MonoTime::ZERO,
                     completed: false,
                 }
@@ -6322,13 +6371,80 @@ mod tests {
             let mut follower = Box::pin(MdnsInterfaceCache::get_or_refresh_with::<
                 FakeAsyncIoTransport,
                 _,
-            >(&cache2, dl, store_clock, make_loader));
+            >(
+                &cache2, dl, store_clock, make_loader.clone()
+            ));
             assert!(follower.as_mut().poll(&mut cx).is_pending());
             drop(synthetic_guard);
             let snap_promoted =
                 poll_offloaded(follower).expect("follower must promote to leader and succeed");
             assert_eq!(calls.load(Ordering::SeqCst), 4);
             assert_eq!(snap_promoted.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 4));
+
+            // 6. Cold cache survives >3 repeated leader cancellations before
+            //    deadline without degrading to an empty fallback snapshot.
+            let cache3 = Arc::new(MdnsInterfaceCache::new());
+            let mut follower3 = Box::pin(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(
+                &cache3, dl, store_clock, make_loader.clone()
+            ));
+            for _ in 0..5 {
+                let g = {
+                    let mut inner = cache3.inner.lock();
+                    inner.in_flight = true;
+                    MdnsRefreshGuard {
+                        owner: Arc::downgrade(&cache3),
+                        generation: inner.generation,
+                        started_at: MonoTime::ZERO,
+                        completed: false,
+                    }
+                };
+                assert!(follower3.as_mut().poll(&mut cx).is_pending());
+                drop(g);
+            }
+            let snap_after_5 =
+                poll_offloaded(follower3).expect("follower must succeed after >3 cancellations");
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
+            assert_eq!(snap_after_5.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 5));
+
+            // 7. `sync_generation` invalidates cached snapshot and prevents a
+            //    stale pre-generation in-flight refresh from overwriting it.
+            let stale_guard = {
+                let mut inner = cache3.inner.lock();
+                inner.in_flight = true;
+                MdnsRefreshGuard {
+                    owner: Arc::downgrade(&cache3),
+                    generation: inner.generation,
+                    started_at: MonoTime::ZERO,
+                    completed: false,
+                }
+            };
+            cache3.sync_generation(1);
+            assert!(cache3.inner.lock().snapshot.is_none());
+            let stale_snap = Arc::new(MdnsInterfaceSnapshot {
+                ipv4: vec![Ipv4Subnet {
+                    addr: Ipv4Addr::new(10, 0, 0, 99),
+                    prefix_len: 24,
+                    if_index: 1,
+                    ipv6_scope_id: 1,
+                }],
+                ipv6: Vec::new(),
+            });
+            let _ = PendingMdnsRefresh::new(stale_guard, stale_snap)
+                .finish(MonoTime::ZERO.plus(Duration::from_secs(1)));
+            assert!(
+                cache3.inner.lock().snapshot.is_none(),
+                "stale pre-generation refresh must not repopulate newer generation cache"
+            );
+            let snap_gen1 = poll_offloaded(MdnsInterfaceCache::get_or_refresh_with::<
+                FakeAsyncIoTransport,
+                _,
+            >(&cache3, dl, store_clock, make_loader))
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 6);
+            assert_eq!(snap_gen1.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 6));
         });
     }
 

@@ -75,6 +75,7 @@ struct MuxShared {
     queued: VecDeque<PendingSend>,
     driver_waker: Option<Waker>,
     orphaned_in_flight: usize,
+    retired: bool,
     closed: bool,
 }
 
@@ -91,11 +92,31 @@ impl FramedMuxHandle {
         self.id
     }
 
-    /// Returns `true` while this connection is open and has no unacknowledged
-    /// canceled/timed-out queries in flight on the wire.
+    /// Returns `true` while this connection is open, not retiring, and has no
+    /// unacknowledged canceled/timed-out queries in flight on the wire.
     pub(super) fn is_usable(&self) -> bool {
         let shared = self.shared.lock();
-        !shared.closed && shared.orphaned_in_flight == 0
+        !shared.closed && !shared.retired && shared.orphaned_in_flight == 0
+    }
+
+    /// Request graceful retirement of this persistent TCP/DoT connection (for
+    /// example after LRU eviction, pool replacement, or topology generation
+    /// rotation): stops admitting new queries, wakes the driver to fail any
+    /// unsent deferred queries as retryable, lets already-in-flight queries
+    /// finish cleanly, and exits immediately once drained.
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+    pub(super) fn retire(&self) {
+        let waker = {
+            let mut shared = self.shared.lock();
+            if shared.closed || shared.retired {
+                return;
+            }
+            shared.retired = true;
+            shared.driver_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     /// Submit one pre-framed DNS query over this persistent connection.
@@ -149,7 +170,7 @@ impl FramedMuxHandle {
 
         let driver_waker = {
             let mut shared = self.shared.lock();
-            if shared.closed || shared.orphaned_in_flight > 0 {
+            if shared.closed || shared.retired || shared.orphaned_in_flight > 0 {
                 // Mark completed before dropping `reply_rx` so the cancel hook
                 // skips re-locking `self.shared` and avoids spuriously waking
                 // the driver.
@@ -200,6 +221,7 @@ where
         queued: VecDeque::new(),
         driver_waker: None,
         orphaned_in_flight: 0,
+        retired: false,
         closed: false,
     }));
     let handle = FramedMuxHandle {
@@ -402,11 +424,27 @@ where
     fn admit_queued_queries(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
 
-        let mut incoming = {
+        let (mut incoming, retired) = {
             let mut shared = self.shared.lock();
             shared.driver_waker = Some(cx.waker().clone());
-            std::mem::take(&mut shared.queued)
+            (std::mem::take(&mut shared.queued), shared.retired)
         };
+
+        if retired {
+            while let Some(pending) = incoming.pop_front() {
+                pending.wire_state.store(QUERY_COMPLETED, Ordering::Release);
+                if !pending.reply.is_canceled() {
+                    pending.reply.send(FramedSendOutcome::Failed {
+                        error: DnsError::UnexpectedEof,
+                        retry: RetryDisposition::Retryable,
+                    });
+                }
+                progressed = true;
+            }
+            self.machine.on_retire();
+            self.drain_machine_events();
+            return progressed || self.machine.is_closed();
+        }
 
         while let Some(pending) = incoming.pop_front() {
             if pending.reply.is_canceled() {
@@ -507,6 +545,9 @@ where
                     Poll::Ready(Ok(())) => {
                         self.machine.on_flushed();
                         progressed = true;
+                        if self.finish_if_closed() {
+                            return true;
+                        }
                         break;
                     }
                     Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,

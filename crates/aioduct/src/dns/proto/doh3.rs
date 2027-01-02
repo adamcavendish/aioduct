@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method};
@@ -89,9 +89,10 @@ pub(crate) fn classify_doh3_connection_retry(
             | DnsQuicKind::Transport { .. } => RetryDisposition::Terminal,
         },
         DnsError::Http { kind, .. } => match kind {
-            // Includes graceful peer `CONNECTION_CLOSE(H3_NO_ERROR)` and
-            // RFC 9114 §8 unknown/GREASE closes racing a reused DoH3 request.
-            DnsHttpKind::Transport => RetryDisposition::Retryable,
+            // Includes graceful peer `CONNECTION_CLOSE(H3_NO_ERROR)`, HTTP
+            // transport timeouts, and RFC 9114 §8 unknown/GREASE closes racing
+            // a reused DoH3 request.
+            DnsHttpKind::TimedOut | DnsHttpKind::Transport => RetryDisposition::Retryable,
             DnsHttpKind::UnexpectedStatus { .. }
             | DnsHttpKind::InvalidContentType
             | DnsHttpKind::UnsupportedContentEncoding
@@ -528,7 +529,7 @@ enum PeerUniStreamState {
 /// rejection, and bounded unknown/GREASE ignoring).
 pub(crate) struct Doh3ConnectionState {
     uni_registry: PeerUniStreams,
-    uni_streams: HashMap<u64, PeerUniStreamState>,
+    uni_streams: BTreeMap<u64, PeerUniStreamState>,
     control: ControlStreamState,
     qpack_encoder: EncoderStreamValidator,
     qpack_decoder: DecoderStreamValidator,
@@ -546,7 +547,7 @@ impl Doh3ConnectionState {
     pub(crate) fn new() -> Self {
         Self {
             uni_registry: PeerUniStreams::default(),
-            uni_streams: HashMap::new(),
+            uni_streams: BTreeMap::new(),
             control: ControlStreamState::new(),
             qpack_encoder: EncoderStreamValidator::default(),
             qpack_decoder: DecoderStreamValidator::default(),
@@ -1342,5 +1343,28 @@ mod tests {
                 RetryDisposition::Terminal
             );
         }
+
+        let http_timeout = DnsError::Http {
+            kind: DnsHttpKind::TimedOut,
+            message: "timed out".to_owned(),
+        };
+        assert_eq!(
+            classify_doh3_connection_retry(&http_timeout, ConnReuse::Reused),
+            RetryDisposition::Retryable
+        );
+        assert_eq!(
+            classify_doh3_connection_retry(&http_timeout, ConnReuse::Fresh),
+            RetryDisposition::Terminal
+        );
+
+        // `copy_tracked_peer_uni_ids` must report stream IDs in deterministic
+        // ascending order regardless of insertion order (BTreeMap, zero RandomState).
+        let mut state = Doh3ConnectionState::new();
+        for sid in [19u64, 3, 15, 7, 11] {
+            state.on_peer_uni_opened(sid);
+        }
+        let mut ids = Vec::new();
+        state.copy_tracked_peer_uni_ids(&mut ids);
+        assert_eq!(ids, vec![3, 7, 11, 15, 19]);
     }
 }

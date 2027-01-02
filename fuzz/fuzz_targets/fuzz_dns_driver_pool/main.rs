@@ -119,13 +119,11 @@ fuzz_target!(|data: &[u8]| {
                     ms: u.int_in_range(0..=15_000).unwrap_or(100),
                     check_timeout: u.arbitrary().unwrap_or(true),
                 },
-                _ => {
-                    if u.arbitrary().unwrap_or(false) {
-                        FuzzFramedMachineOp::SaturateClock
-                    } else {
-                        FuzzFramedMachineOp::Shutdown
-                    }
-                }
+                _ => match u.int_in_range(0..=2).unwrap_or(0) {
+                    0 => FuzzFramedMachineOp::SaturateClock,
+                    1 => FuzzFramedMachineOp::Retire,
+                    _ => FuzzFramedMachineOp::Shutdown,
+                },
             };
             machine_ops.push(op);
         }

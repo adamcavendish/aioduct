@@ -395,9 +395,17 @@ fn verify_decoded_message(
         let mut canon = Vec::new();
         let canon_res = encode_canonical_rdata(rr.class, &rr.rdata, &mut canon);
         match &rr.rdata {
-            Rdata::MalformedSvcb { .. } => {
-                if canon_res.is_ok() {
-                    return Err("encode_canonical_rdata accepted MalformedSvcb".to_owned());
+            Rdata::MalformedSvcb { data, .. } => {
+                if data.len() <= usize::from(u16::MAX) {
+                    if canon_res.is_err() || canon != *data {
+                        return Err(format!(
+                            "encode_canonical_rdata must emit exact wire bytes for MalformedSvcb: {canon_res:?}"
+                        ));
+                    }
+                } else if canon_res.is_ok() {
+                    return Err(
+                        "encode_canonical_rdata accepted oversized MalformedSvcb".to_owned()
+                    );
                 }
             }
             Rdata::Unknown { rtype, .. } if is_known_typed_rtype(rr.class, *rtype) => {
