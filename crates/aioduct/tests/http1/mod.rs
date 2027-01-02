@@ -11,3 +11,5 @@ mod pool_contamination;
 mod pool_smuggling;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod te_cl_ambiguity;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+mod wire_baselines;

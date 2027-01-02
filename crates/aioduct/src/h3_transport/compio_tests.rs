@@ -1076,8 +1076,14 @@ fn compio_h3_opening_write_timeout_discards_non_send_request_without_recovery() 
         assert_eq!(polls.get(), 0);
         assert!(dropped.get(), "WriteTimeout must discard the !Send body");
         assert_eq!(h3.lifecycle.active_requests(), 1, "only raw sender remains");
+        let driver = probe.driver().clone();
         drop(pooled);
         drop(probe);
+        // Drive the Compio proactor until the connection driver submits and
+        // completes CONNECTION_CLOSE; `compio_runtime::Runtime::block_on`
+        // returns after `self.run()` without polling `io_uring`, which would
+        // leave the close SQE unsubmitted while `server_task` waits on close.
+        driver.disposed().await;
     }));
 
     peer_runtime().block_on(server_task).unwrap();

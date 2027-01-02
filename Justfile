@@ -148,6 +148,10 @@ check-ci-symmetry:
 check-sans-io-boundaries:
     cargo xtask check-sans-io-boundaries
 
+# Verify Compio backend manifest features and ratcheted hyper dependency allowlist
+check-dep-boundaries:
+    cargo xtask check-dep-boundaries
+
 # Enforce fuzz harness placement boundaries and ratchet line budgets
 check-fuzz-layout:
     cargo xtask fuzz check-layout
@@ -156,6 +160,7 @@ check-fuzz-layout:
 check-gates:
     cargo test -p xtask
     cargo xtask check-ci-symmetry
+    cargo xtask check-dep-boundaries
     cargo xtask check-docs-links
     cargo xtask check-feature-docs
     cargo xtask check-sans-io-boundaries
