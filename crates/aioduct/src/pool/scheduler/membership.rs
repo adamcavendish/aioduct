@@ -28,7 +28,7 @@ use crate::pool::{
 use crate::{AddressFamily, ClientSideLoadBalancingConfig};
 pub(super) use balance::Candidates;
 use balance::Slot;
-use isolation::Health;
+use isolation::IsolationMachine;
 pub(in crate::pool) use isolation::Recovery;
 pub(super) use isolation::{Eligibility, Failure, FailureSource};
 use observation::ObservedMember;
@@ -207,14 +207,9 @@ impl RecoveryPeers {
     }
 
     pub(super) fn contains(&self, key: &PoolKey, member: PoolMember) -> bool {
-        self.0.as_ref().is_some_and(|peers| {
-            let transport = if key.h3_endpoint.is_some() {
-                TransportKind::Quic
-            } else {
-                TransportKind::Tcp
-            };
-            peers.contains(&(member, transport))
-        })
+        self.0
+            .as_ref()
+            .is_some_and(|peers| peers.contains(&(member, key.transport())))
     }
 }
 
@@ -231,6 +226,16 @@ impl Balance {
     }
 }
 
+impl PoolKey {
+    fn transport(&self) -> TransportKind {
+        if self.h3_endpoint.is_some() {
+            TransportKind::Quic
+        } else {
+            TransportKind::Tcp
+        }
+    }
+}
+
 struct Permit {
     position: usize,
     until: Option<MonoTime>,
@@ -238,7 +243,7 @@ struct Permit {
     // can follow that result, even if they were targeting another member.
     h1_followers: Option<(ProtocolHint, WaiterId)>,
     slot: Slot,
-    health: Health,
+    health: IsolationMachine,
 }
 
 impl Permit {
@@ -335,12 +340,7 @@ impl PoolMembership {
         if self.observing
             && let Some(observation) = self.view(key).and_then(|view| view.observation.as_ref())
         {
-            let transport = if key.h3_endpoint.is_some() {
-                TransportKind::Quic
-            } else {
-                TransportKind::Tcp
-            };
-            effects.push_endpoint(observation.events.record(change(transport)));
+            effects.push_endpoint(observation.events.record(change(key.transport())));
         }
     }
 
@@ -651,7 +651,7 @@ impl<B> MemberPublisher<B> {
                     until,
                     h1_followers: None,
                     slot: Slot::default(),
-                    health: Health::default(),
+                    health: IsolationMachine::default(),
                 },
             );
         }

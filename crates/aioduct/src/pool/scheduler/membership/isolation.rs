@@ -2,7 +2,7 @@
 //! transport. DNS publication can renew an existing permit without releasing
 //! a recovery dial. No timer or background probe owns a connection slot.
 
-use std::time::Duration;
+mod machine;
 
 use super::{Permit, PoolMember, PoolMembership};
 use crate::core::time::MonoTime;
@@ -11,108 +11,33 @@ use crate::pool::scheduler::{
     AcquireRejection, CapacityKey, Effects, PhysicalId, Scheduler, State,
 };
 use crate::pool::{PoolKey, PooledConnection};
+pub(super) use machine::IsolationMachine;
+pub(in crate::pool::scheduler) use machine::{Eligibility, Failure};
+use machine::{FailureOutcome, RecoveryOutcome};
 
-const INITIAL: Duration = Duration::from_millis(250);
-const LIMIT: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct Health {
-    tcp: Passive,
-    quic: Passive,
-}
-
-#[derive(Clone, Copy, Default)]
-enum Passive {
-    #[default]
-    Healthy,
-    Suspect,
-    Isolated {
-        until: MonoTime,
-        delay: Duration,
-        owner: Option<PhysicalId>,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::pool::scheduler) enum Eligibility {
-    Ready,
-    Cooling,
-    Due(MonoTime),
-    Recovering(PhysicalId),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::pool::scheduler) enum Failure {
-    Transport,
-    #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
-    Identity,
-}
-
-impl Passive {
-    fn eligibility(self, now: MonoTime) -> Eligibility {
-        match self {
-            Self::Healthy | Self::Suspect => Eligibility::Ready,
-            Self::Isolated {
-                owner: Some(id), ..
-            } => Eligibility::Recovering(id),
-            Self::Isolated { until, .. } if now >= until => Eligibility::Due(until),
-            Self::Isolated { .. } => Eligibility::Cooling,
+impl From<Failure> for EndpointIsolationReason {
+    fn from(cause: Failure) -> Self {
+        match cause {
+            Failure::Transport => Self::Transport,
+            #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
+            Failure::Identity => Self::Identity,
         }
-    }
-
-    // Only the owner can extend a cooldown. Concurrent failures from the
-    // previous cohort must not advance backoff or steal a recovery.
-    fn failed(&mut self, cause: Failure, owner: Option<PhysicalId>, now: MonoTime) -> bool {
-        let delay = match *self {
-            Self::Healthy if cause == Failure::Transport => {
-                *self = Self::Suspect;
-                return false;
-            }
-            Self::Healthy | Self::Suspect => INITIAL,
-            Self::Isolated {
-                owner: Some(id),
-                delay,
-                ..
-            } if Some(id) == owner => (delay * 2).min(LIMIT),
-            Self::Isolated { .. } => return false,
-        };
-        *self = Self::Isolated {
-            until: now.saturating_add(delay),
-            delay,
-            owner: None,
-        };
-        true
     }
 }
 
 impl Permit {
-    fn passive(&mut self, key: &PoolKey) -> &mut Passive {
-        if key.h3_endpoint.is_some() {
-            &mut self.health.quic
-        } else {
-            &mut self.health.tcp
-        }
-    }
-
     pub(super) fn eligibility(&self, key: &PoolKey, now: MonoTime) -> Eligibility {
-        if key.h3_endpoint.is_some() {
-            self.health.quic
-        } else {
-            self.health.tcp
-        }
-        .eligibility(now)
+        self.health.eligibility(key.transport(), now)
     }
 }
 
 impl PoolMembership {
-    fn passive(&mut self, key: &PoolKey, member: PoolMember) -> Option<&mut Passive> {
-        Some(
-            self.by_origin
-                .get_mut(&key.origin)?
-                .permits
-                .get_mut(&member)?
-                .passive(key),
-        )
+    fn health_mut(&mut self, key: &PoolKey, member: PoolMember) -> Option<&mut IsolationMachine> {
+        self.by_origin
+            .get_mut(&key.origin)?
+            .permits
+            .get_mut(&member)
+            .map(|permit| &mut permit.health)
     }
 
     pub(in crate::pool::scheduler) fn eligibility(
@@ -134,10 +59,10 @@ impl PoolMembership {
         owner: Option<PhysicalId>,
     ) -> Result<Option<MonoTime>, AcquireRejection> {
         let permit = self.permit(key, member, now)?;
-        match permit.eligibility(key, now) {
-            Eligibility::Ready => Ok(permit.until),
-            Eligibility::Recovering(id) if Some(id) == owner => Ok(permit.until),
-            _ => Err(AcquireRejection::Isolated),
+        if permit.eligibility(key, now).allows_setup(owner) {
+            Ok(permit.until)
+        } else {
+            Err(AcquireRejection::Isolated)
         }
     }
 
@@ -146,30 +71,28 @@ impl PoolMembership {
         key: &PoolKey,
         member: PoolMember,
         id: PhysicalId,
-    ) {
-        if let Some(Passive::Isolated { owner, .. }) = self.passive(key, member) {
-            *owner = Some(id);
-        }
+        now: MonoTime,
+    ) -> bool {
+        self.health_mut(key, member)
+            .is_some_and(|health| health.start_recovery(key.transport(), id, now))
     }
 
-    pub(in crate::pool::scheduler) fn cancel_recovery(
+    pub(in crate::pool::scheduler) fn finish_recovery(
         &mut self,
         key: &PoolKey,
         member: PoolMember,
         id: PhysicalId,
-    ) -> bool {
-        if let Some(Passive::Isolated { owner, .. }) = self.passive(key, member)
-            && *owner == Some(id)
-        {
-            *owner = None;
-            return true;
-        }
-        false
+        winner: Option<PoolMember>,
+    ) -> RecoveryOutcome {
+        let Some(health) = self.health_mut(key, member) else {
+            return RecoveryOutcome::Ignored;
+        };
+        health.finish_recovery(key.transport(), id, winner == Some(member))
     }
 
     pub(in crate::pool::scheduler) fn connected(&mut self, key: &PoolKey, member: PoolMember) {
-        if let Some(health @ Passive::Suspect) = self.passive(key, member) {
-            *health = Passive::Healthy;
+        if let Some(health) = self.health_mut(key, member) {
+            health.connected(key.transport());
         }
     }
 }
@@ -192,21 +115,19 @@ impl<T> Scheduler<T> {
         let mut effects = Effects::default();
         {
             let mut state = self.lock_state();
-            if !state.members.cancel_recovery(key, member, id) {
-                return;
-            }
-            if winner == Some(member)
-                && let Some(health) = state.members.passive(key, member)
-            {
-                *health = Passive::Healthy;
-                state
-                    .members
-                    .observe_health(key, &mut effects, |transport| {
-                        EndpointEventKind::Recovered {
-                            endpoint: member.into(),
-                            transport,
-                        }
-                    });
+            match state.members.finish_recovery(key, member, id, winner) {
+                RecoveryOutcome::Ignored => return,
+                RecoveryOutcome::Released => {}
+                RecoveryOutcome::Recovered => {
+                    state
+                        .members
+                        .observe_health(key, &mut effects, |transport| {
+                            EndpointEventKind::Recovered {
+                                endpoint: member.into(),
+                                transport,
+                            }
+                        });
+                }
             }
             state.health_changed(key, &mut effects);
         }
@@ -249,27 +170,23 @@ impl<B> Scheduler<PooledConnection<B>> {
                 FailureSource::Member(member) => Some(member),
             };
             if let Some(member) = member
-                && state.members.setup_window(key, member, now, owner).is_ok()
-                && let Some(health) = state.members.passive(key, member)
+                && state.members.permit(key, member, now).is_ok()
+                && let Some(health) = state.members.health_mut(key, member)
             {
-                let entering = !matches!(health, Passive::Isolated { .. });
-                if !health.failed(cause, owner, now) {
-                    return;
-                }
-                if entering {
-                    state
-                        .members
-                        .observe_health(key, &mut effects, |transport| {
-                            EndpointEventKind::Isolated {
-                                endpoint: member.into(),
-                                transport,
-                                reason: match cause {
-                                    Failure::Transport => EndpointIsolationReason::Transport,
-                                    #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
-                                    Failure::Identity => EndpointIsolationReason::Identity,
-                                },
-                            }
-                        });
+                match health.failed(key.transport(), cause, owner, now) {
+                    FailureOutcome::NoAction => return,
+                    FailureOutcome::Extended => {}
+                    FailureOutcome::Isolated(reason) => {
+                        state
+                            .members
+                            .observe_health(key, &mut effects, |transport| {
+                                EndpointEventKind::Isolated {
+                                    endpoint: member.into(),
+                                    transport,
+                                    reason: reason.into(),
+                                }
+                            });
+                    }
                 }
                 // Cached senders and unclaimed offers cannot keep a healthy
                 // backup or the later recovery out of a capped route.
@@ -307,60 +224,5 @@ impl<T> State<T> {
         }
         effects.insert_changed(capacity);
         self.schedule(self.now(), effects);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn consecutive_failures_back_off_only_after_the_recovery_owner_fails() {
-        let mut now = MonoTime::ZERO;
-        let mut health = Passive::default();
-        assert!(!health.failed(Failure::Transport, None, now));
-        assert!(health.failed(Failure::Transport, None, now));
-        for delay in [250, 500, 1000, 2000, 4000, 5000, 5000] {
-            let end = now.plus(Duration::from_millis(delay));
-            assert!(matches!(
-                health.eligibility(end.minus(Duration::from_nanos(1))),
-                Eligibility::Cooling
-            ));
-            assert!(matches!(health.eligibility(end), Eligibility::Due(t) if t == end));
-            let Passive::Isolated { ref mut owner, .. } = health else {
-                panic!()
-            };
-            *owner = Some(PhysicalId(1));
-            now = end;
-            assert!(!health.failed(Failure::Transport, None, now));
-            assert!(!health.failed(Failure::Identity, Some(PhysicalId(2)), now));
-            assert!(health.failed(Failure::Transport, Some(PhysicalId(1)), now));
-        }
-    }
-
-    #[test]
-    fn cooldown_near_mono_time_max_saturates_without_immediate_bypass() {
-        let near_max = MonoTime::MAX.minus(Duration::from_millis(10));
-        let mut health = Passive::default();
-        assert!(health.failed(Failure::Identity, None, near_max));
-        // Saturated cooldown must remain Cooling until MonoTime::MAX rather
-        // than falling back to `now` and bypassing isolation immediately.
-        assert!(matches!(health.eligibility(near_max), Eligibility::Cooling));
-        assert!(matches!(
-            health.eligibility(MonoTime::MAX.minus(Duration::from_nanos(1))),
-            Eligibility::Cooling
-        ));
-        assert!(matches!(
-            health.eligibility(MonoTime::MAX),
-            Eligibility::Due(t) if t == MonoTime::MAX
-        ));
-
-        // Failing at exact MonoTime::MAX saturates without panicking.
-        let mut at_max = Passive::default();
-        assert!(at_max.failed(Failure::Identity, None, MonoTime::MAX));
-        assert!(matches!(
-            at_max.eligibility(MonoTime::MAX),
-            Eligibility::Due(t) if t == MonoTime::MAX
-        ));
     }
 }

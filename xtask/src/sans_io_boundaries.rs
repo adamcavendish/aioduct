@@ -71,6 +71,7 @@ const REGISTERED_TARGETS: &[SansIoTarget] = &[
     SansIoTarget::strict("endpoint_discovery/membership/schedule.rs"),
     SansIoTarget::strict("endpoint_discovery/service_binding.rs"),
     SansIoTarget::strict("endpoint_discovery/types.rs"),
+    SansIoTarget::strict("pool/scheduler/membership/isolation/machine.rs"),
     SansIoTarget::strict("pool/scheduler/membership/observation.rs"),
     // Forwarding, proxy planning, and Wasmtime pure policy cores
     SansIoTarget::strict("forward/dispatch_plan.rs"),

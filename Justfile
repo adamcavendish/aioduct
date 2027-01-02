@@ -288,6 +288,7 @@ miri-shard shard:
                 proxy::socks4_proto:: proxy::socks5_proto:: proxy::connect_proto:: \
                 proxy::error::tests client::proxy_connect::handshake:: \
                 client::discovery::machine:: \
+                pool::scheduler::membership::isolation::machine:: \
                 chunk_download::validator:: chunk_download::machine::
             ;;
         platform)
