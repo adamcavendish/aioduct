@@ -11,7 +11,7 @@ mod date;
 mod matching;
 mod parse;
 
-use matching::{domain_matches, is_same_site, path_matches};
+use matching::{canonicalize_host, domain_matches, is_same_site, path_matches};
 #[cfg(test)]
 use parse::parse_set_cookie;
 pub(crate) use parse::parse_set_cookie_at;
@@ -19,7 +19,7 @@ pub(crate) use parse::parse_set_cookie_at;
 #[cfg(test)]
 use date::{compute_unix_time, parse_cookie_date};
 #[cfg(test)]
-use matching::default_cookie_path;
+use matching::{default_cookie_path, is_ip_address, is_public_suffix};
 
 /// The `SameSite` attribute for cookies (RFC 6265bis).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +124,10 @@ impl CookieJar {
 
     /// Extract and store cookies from response `Set-Cookie` headers.
     ///
+    /// Enforces RFC 6265 §5.3 Step 5 public-suffix rejection using the Mozilla
+    /// Public Suffix List (both ICANN and private sections, plus unlisted
+    /// single-label domains) and keeps IP-literal cookies strictly host-only.
+    ///
     /// Standalone calls sample `std::time::SystemTime::now()` to evaluate
     /// cookie expiration; client-managed requests use the runtime wall clock.
     pub fn store_from_response(&self, domain: &str, request_path: &str, headers: &HeaderMap) {
@@ -149,14 +153,16 @@ impl CookieJar {
 
         jar.evict_expired(now);
 
+        let canonical_domain = canonicalize_host(domain);
         for value in headers.get_all(SET_COOKIE) {
             if let Ok(s) = value.to_str()
-                && let Some(mut cookie) = parse_set_cookie_at(s, domain, request_path, now)
+                && let Some(mut cookie) =
+                    parse_set_cookie_at(s, &canonical_domain, request_path, now)
             {
                 let effective_domain = cookie
                     .domain
                     .clone()
-                    .unwrap_or_else(|| domain.to_ascii_lowercase());
+                    .unwrap_or_else(|| canonical_domain.as_ref().to_owned());
 
                 if cookie.expired {
                     if let Some(cookies) = jar.by_domain.get_mut(&effective_domain) {
@@ -202,8 +208,10 @@ impl CookieJar {
     ///
     /// Note: this implementation treats ALL cross-site requests as "unsafe" — there
     /// is no concept of top-level navigation, so `SameSite=Lax` cookies are never
-    /// sent cross-site. Same-site detection uses a simplified eTLD+1 heuristic that
-    /// does not consult the public suffix list.
+    /// sent cross-site. Same-site detection compares registrable domains (eTLD+1)
+    /// using the Mozilla Public Suffix List (both ICANN and private sections),
+    /// while IP literals and bare public suffixes are only same-site with
+    /// themselves.
     ///
     /// Standalone calls sample `std::time::SystemTime::now()` to evict expired
     /// cookies; client-managed requests use the runtime wall clock.
@@ -240,7 +248,7 @@ impl CookieJar {
 
         jar.evict_expired(now);
 
-        let canonical_domain = domain.to_ascii_lowercase();
+        let canonical_domain = canonicalize_host(domain);
         let is_cross_site =
             site_for_cookies.is_some_and(|site| !is_same_site(&canonical_domain, site));
 

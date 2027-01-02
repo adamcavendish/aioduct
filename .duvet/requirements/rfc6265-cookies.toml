@@ -219,6 +219,24 @@ quote = '''
 target = "references/rfc/rfc6265.txt#section-5.3"
 level = "MUST"
 quote = '''
+5.   If the user agent is configured to reject "public suffixes" and
+     the domain-attribute is a public suffix:
+
+        If the domain-attribute is identical to the canonicalized
+        request-host:
+
+           Let the domain-attribute be the empty string.
+
+        Otherwise:
+
+           Ignore the cookie entirely and abort these steps.
+'''
+
+# Carries the MUST strength from RFC 6265 Section 5.3's storage algorithm.
+[[spec]]
+target = "references/rfc/rfc6265.txt#section-5.3"
+level = "MUST"
+quote = '''
 6.   If the domain-attribute is non-empty:
 
         If the canonicalized request-host does not domain-match the

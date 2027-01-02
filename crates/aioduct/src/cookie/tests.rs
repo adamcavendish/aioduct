@@ -1766,3 +1766,532 @@ fn pre_1970_expires_preserves_ordering_and_max_age_is_monotonic() {
         assert!(expired.expired, "{header}");
     }
 }
+
+//= references/rfc/rfc6265.txt#section-5.3
+//= type=test
+//# 5.   If the user agent is configured to reject "public suffixes" and
+//#      the domain-attribute is a public suffix:
+//#
+//#         If the domain-attribute is identical to the canonicalized
+//#         request-host:
+//#
+//#            Let the domain-attribute be the empty string.
+//#
+//#         Otherwise:
+//#
+//#            Ignore the cookie entirely and abort these steps.
+#[test]
+fn public_suffix_icann_and_single_label_domains_rejected() {
+    let rejected_cases = [
+        ("evil.com", "sid=1; Domain=com"),
+        ("evil.com", "sid=1; Domain=COM"),
+        ("evil.com", "sid=1; Domain=.com"),
+        ("evil.com", "sid=1; Domain=com."),
+        ("evil.org", "sid=1; Domain=org"),
+        ("evil.co.uk", "sid=1; Domain=co.uk"),
+        ("evil.co.uk", "sid=1; Domain=CO.UK"),
+        ("evil.co.uk", "sid=1; Domain=.co.uk"),
+        ("evil.co.uk", "sid=1; Domain=.CO.UK"),
+        ("evil.co.uk", "sid=1; Domain=co.uk."),
+        ("evil.co.uk", "sid=1; Domain=co.uk.."),
+        ("evil.co.uk.", "sid=1; Domain=co.uk."),
+        ("evil.co.uk..", "sid=1; Domain=co.uk.."),
+        ("evil.com.au", "sid=1; Domain=com.au"),
+        ("sub.internal", "sid=1; Domain=internal"),
+        ("sub.localhost", "sid=1; Domain=localhost"),
+        ("sub.corp", "sid=1; Domain=corp"),
+        ("sub.example.com", "sid=1; Domain=example.com; Domain=com"),
+        ("sub.example.com", "sid=1; Domain=com; Domain="),
+    ];
+
+    for (host, header) in rejected_cases {
+        assert!(
+            parse_set_cookie(header, host, "/").is_none(),
+            "public-suffix supercookie must be rejected for host={host:?}, header={header:?}"
+        );
+    }
+
+    // End-to-end jar check: sibling domains under the same TLD/PSL never receive supercookies.
+    let jar = CookieJar::new();
+    jar.store_from_response("evil.com", "/", &headers_with_cookies(&["a=1; Domain=com"]));
+    jar.store_from_response(
+        "evil.co.uk",
+        "/",
+        &headers_with_cookies(&["b=2; Domain=CO.UK", "c=3; Domain=.co.uk"]),
+    );
+    assert!(jar.cookies().is_empty());
+
+    let mut bank_com = HeaderMap::new();
+    jar.apply_to_request("bank.com", true, "/", None, &mut bank_com);
+    assert!(bank_com.get(COOKIE).is_none());
+
+    let mut bank_co_uk = HeaderMap::new();
+    jar.apply_to_request("bank.co.uk", true, "/", None, &mut bank_co_uk);
+    assert!(bank_co_uk.get(COOKIE).is_none());
+
+    // RFC 6265 §5.3 Step 4: last valid Domain attribute wins before Step 5 runs.
+    let valid_last = parse_set_cookie(
+        "sid=1; Domain=com; Domain=example.com",
+        "sub.example.com",
+        "/",
+    )
+    .expect("last non-public-suffix Domain attribute should be accepted");
+    assert_eq!(valid_last.domain(), Some("example.com"));
+    assert!(!valid_last.host_only);
+
+    // Non-public-suffix two-label domain under an unlisted TLD remains allowed.
+    let internal = parse_set_cookie("sid=1; Domain=app.internal", "api.app.internal", "/")
+        .expect("registrable domain under unlisted TLD should be allowed");
+    assert_eq!(internal.domain(), Some("app.internal"));
+    assert!(!internal.host_only);
+}
+
+#[test]
+fn public_suffix_private_wildcard_exception_and_idn_rules() {
+    // Private PSL entries must reject supercookies from tenant subdomains.
+    for (host, domain_attr) in [
+        ("evil.github.io", "github.io"),
+        ("evil.github.io", "GITHUB.IO"),
+        ("evil.s3.amazonaws.com", "s3.amazonaws.com"),
+        ("evil.cloudfront.net", "cloudfront.net"),
+        ("evil.githubusercontent.com", "githubusercontent.com"),
+    ] {
+        let header = format!("sid=1; Domain={domain_attr}");
+        assert!(
+            parse_set_cookie(&header, host, "/").is_none(),
+            "private PSL supercookie must be rejected: host={host:?}, domain={domain_attr:?}"
+        );
+    }
+
+    // Tenant registrable domains under a private PSL entry remain valid.
+    let tenant = parse_set_cookie("sid=1; Domain=myapp.github.io", "docs.myapp.github.io", "/")
+        .expect("registrable tenant domain under private PSL should be accepted");
+    assert_eq!(tenant.domain(), Some("myapp.github.io"));
+    assert!(!tenant.host_only);
+
+    // Wildcard PSL rules (`*.ck`, `*.kawasaki.jp`) reject matching suffixes,
+    // while exception rules (`!www.ck`, `!city.kawasaki.jp`) remain registrable.
+    assert!(is_public_suffix("foo.ck"));
+    assert!(parse_set_cookie("sid=1; Domain=foo.ck", "bar.foo.ck", "/").is_none());
+    let wildcard_registrable = parse_set_cookie("sid=1; Domain=bar.foo.ck", "sub.bar.foo.ck", "/")
+        .expect("registrable domain under wildcard PSL rule should be accepted");
+    assert_eq!(wildcard_registrable.domain(), Some("bar.foo.ck"));
+    assert!(!wildcard_registrable.host_only);
+
+    assert!(!is_public_suffix("www.ck"));
+    let ck_exception = parse_set_cookie("sid=1; Domain=www.ck", "sub.www.ck", "/")
+        .expect("PSL exception `!www.ck` must be registrable");
+    assert_eq!(ck_exception.domain(), Some("www.ck"));
+    assert!(!ck_exception.host_only);
+
+    assert!(is_public_suffix("foo.kawasaki.jp"));
+    assert!(
+        parse_set_cookie("sid=1; Domain=foo.kawasaki.jp", "bar.foo.kawasaki.jp", "/").is_none()
+    );
+    assert!(!is_public_suffix("city.kawasaki.jp"));
+    let jp_exception = parse_set_cookie(
+        "sid=1; Domain=city.kawasaki.jp",
+        "sub.city.kawasaki.jp",
+        "/",
+    )
+    .expect("PSL exception `!city.kawasaki.jp` must be registrable");
+    assert_eq!(jp_exception.domain(), Some("city.kawasaki.jp"));
+    assert!(!jp_exception.host_only);
+
+    // IDN public suffixes (both Punycode and Unicode, including mixed case and ideographic dots).
+    for (host, domain_attr) in [
+        ("evil.xn--90ae", "xn--90ae"),
+        ("evil.xn--90ae", "XN--90AE"),
+        ("evil.xn--90ae", "xn--90ae."),
+        ("evil.бг", "бг"),
+        ("evil.бг", "БГ"),
+        ("evil.vermögensberater", "VERMÖGENSBERATER"),
+        ("evil.co.uk", "co\u{3002}uk"),
+    ] {
+        let header = format!("sid=1; Domain={domain_attr}");
+        assert!(
+            parse_set_cookie(&header, host, "/").is_none(),
+            "IDN public suffix must be rejected: host={host:?}, domain={domain_attr:?}"
+        );
+    }
+
+    let idn_registrable = parse_set_cookie(
+        "sid=1; Domain=example.xn--90ae",
+        "sub.example.xn--90ae",
+        "/",
+    )
+    .expect("registrable Punycode domain under IDN TLD should be accepted");
+    assert_eq!(idn_registrable.domain(), Some("example.xn--90ae"));
+    assert!(!idn_registrable.host_only);
+
+    // Empty / malformed inputs do not panic or report as public suffixes.
+    assert!(!is_public_suffix(""));
+    assert!(!is_public_suffix("."));
+    assert!(!is_public_suffix(".com"));
+    assert!(!is_public_suffix("a..com"));
+    assert!(!is_public_suffix("127.0.0.1"));
+    assert!(!is_public_suffix("[::1]"));
+}
+
+//= references/rfc/rfc6265.txt#section-5.3
+//= type=test
+//# 5.   If the user agent is configured to reject "public suffixes" and
+//#      the domain-attribute is a public suffix:
+//#
+//#         If the domain-attribute is identical to the canonicalized
+//#         request-host:
+//#
+//#            Let the domain-attribute be the empty string.
+//#
+//#         Otherwise:
+//#
+//#            Ignore the cookie entirely and abort these steps.
+#[test]
+fn public_suffix_exact_match_downgrades_to_host_only_and_rejects_host_prefix() {
+    for (host, domain_attr, sibling) in [
+        ("localhost", "localhost", "sub.localhost"),
+        ("co.uk", "CO.UK", "bank.co.uk"),
+        ("co.uk.", "co.uk.", "bank.co.uk."),
+        ("github.io", "github.io", "victim.github.io"),
+        ("foo.ck", "foo.ck", "bar.foo.ck"),
+    ] {
+        let header = format!("sid=1; Domain={domain_attr}");
+        let cookie = parse_set_cookie(&header, host, "/")
+            .unwrap_or_else(|| panic!("exact public-suffix host {host} should downgrade"));
+        assert!(
+            cookie.host_only,
+            "exact public-suffix Domain on {host} must become host-only"
+        );
+        assert_eq!(cookie.domain(), Some(host));
+
+        let jar = CookieJar::new();
+        jar.store_from_response(host, "/", &headers_with_cookies(&[&header]));
+
+        let mut own_req = HeaderMap::new();
+        jar.apply_to_request(host, false, "/", None, &mut own_req);
+        assert_eq!(own_req.get(COOKIE).unwrap(), "sid=1");
+
+        let mut sibling_req = HeaderMap::new();
+        jar.apply_to_request(sibling, false, "/", None, &mut sibling_req);
+        assert!(
+            sibling_req.get(COOKIE).is_none(),
+            "host-only cookie on {host} must never be sent to {sibling}"
+        );
+    }
+
+    // Trailing-dot mismatch on a public suffix is rejected rather than downgraded.
+    assert!(parse_set_cookie("sid=1; Domain=co.uk.", "co.uk", "/").is_none());
+    assert!(parse_set_cookie("sid=1; Domain=co.uk", "co.uk.", "/").is_none());
+
+    // `__Host-` must reject any explicit `Domain` attribute (including empty
+    // `Domain=` or bare `Domain`) even when Step 5 or IP isolation would
+    // otherwise downgrade the cookie to host-only.
+    for (host, domain_part) in [
+        ("localhost", "Domain=localhost"),
+        ("co.uk", "Domain=co.uk"),
+        ("127.0.0.1", "Domain=127.0.0.1"),
+        ("[::1]", "Domain=[::1]"),
+        ("example.com", "Domain=."),
+        ("example.com", "Domain="),
+        ("example.com", "Domain"),
+    ] {
+        let header = format!("__Host-id=1; Secure; Path=/; {domain_part}");
+        assert!(
+            parse_set_cookie(&header, host, "/").is_none(),
+            "__Host- cookie must reject explicit {domain_part:?} on {host:?}"
+        );
+    }
+    assert!(parse_set_cookie("__Host-id=1; Secure; Path=/", "localhost", "/").is_some());
+    assert!(parse_set_cookie("__Host-id=1; Secure; Path=/", "127.0.0.1", "/").is_some());
+}
+
+#[test]
+fn ip_literal_domain_attribute_is_host_only_and_isolated_from_hostname_suffix() {
+    // Exact IPv4 Domain= attribute must remain host-only and never match `evil.127.0.0.1`.
+    let v4 = parse_set_cookie("sid=v4; Domain=127.0.0.1", "127.0.0.1", "/")
+        .expect("exact IPv4 Domain should parse as host-only");
+    assert!(v4.host_only);
+    assert_eq!(v4.domain(), Some("127.0.0.1"));
+
+    let jar = CookieJar::new();
+    jar.store_from_response(
+        "127.0.0.1",
+        "/",
+        &headers_with_cookies(&["sid=v4; Domain=127.0.0.1"]),
+    );
+
+    let mut exact_req = HeaderMap::new();
+    jar.apply_to_request("127.0.0.1", false, "/", None, &mut exact_req);
+    assert_eq!(exact_req.get(COOKIE).unwrap(), "sid=v4");
+
+    let mut spoofed_req = HeaderMap::new();
+    jar.apply_to_request("evil.127.0.0.1", false, "/", None, &mut spoofed_req);
+    assert!(
+        spoofed_req.get(COOKIE).is_none(),
+        "IP-origin cookie must never leak to non-IP hostname suffix evil.127.0.0.1"
+    );
+
+    // Direct `domain_matches` guard on `cookie_domain` as well as `request_domain`.
+    assert!(!domain_matches("evil.127.0.0.1", "127.0.0.1"));
+    assert!(!domain_matches("evil.[::1]", "[::1]"));
+    assert!(!domain_matches("evil.127.1", "127.1"));
+    assert!(parse_set_cookie("sid=bad; Domain=127.0.0.1", "evil.127.0.0.1", "/").is_none());
+
+    // Exact IPv6 Domain= attribute (including case-insensitive hex) must also be host-only.
+    let v6 = parse_set_cookie("sid=v6; Domain=[::1]", "[::1]", "/")
+        .expect("exact IPv6 Domain should parse as host-only");
+    assert!(v6.host_only);
+    assert_eq!(v6.domain(), Some("[::1]"));
+
+    let v6_upper = parse_set_cookie("sid=v6u; Domain=[2001:DB8::1]", "[2001:db8::1]", "/")
+        .expect("case-insensitive IPv6 Domain should parse as host-only");
+    assert!(v6_upper.host_only);
+    assert_eq!(v6_upper.domain(), Some("[2001:db8::1]"));
+
+    // Unbracketed IPv6 Domain does not match bracketed IPv6 request-host.
+    assert!(parse_set_cookie("sid=bad; Domain=::1", "[::1]", "/").is_none());
+
+    // Shorthand, hex, integer, fullwidth IPv4, and IPv6 zone-ID detection.
+    assert!(is_ip_address("127.1"));
+    assert!(is_ip_address("0x7f000001"));
+    assert!(is_ip_address("2130706433"));
+    assert!(is_ip_address(
+        "\u{ff11}\u{ff12}\u{ff17}.\u{ff10}.\u{ff10}.\u{ff11}"
+    ));
+    assert!(is_ip_address("[fe80::1%25en0]"));
+    assert!(!is_ip_address("127.0.0.1%zone"));
+    assert!(!is_ip_address("evil.127.0.0.1"));
+}
+
+#[test]
+fn is_same_site_uses_public_suffix_list() {
+    // ICANN multi-label public suffixes.
+    assert!(!is_same_site("a.co.uk", "b.co.uk"));
+    assert!(!is_same_site("a.CO.UK", "b.co.uk"));
+    assert!(is_same_site("x.a.co.uk", "y.a.co.uk"));
+    assert!(is_same_site("x.a.CO.UK", "y.a.co.uk"));
+    assert!(is_same_site("a.co.uk", "sub.a.co.uk"));
+
+    // Private public suffixes.
+    assert!(!is_same_site("alice.github.io", "bob.github.io"));
+    assert!(is_same_site("docs.alice.github.io", "alice.github.io"));
+    assert!(!is_same_site("a.cloudfront.net", "b.cloudfront.net"));
+
+    // Wildcard & exception PSL rules.
+    assert!(!is_same_site("a.foo.ck", "b.foo.ck"));
+    assert!(is_same_site("x.a.foo.ck", "y.a.foo.ck"));
+    assert!(is_same_site("a.www.ck", "b.www.ck"));
+
+    // Bare public suffixes and single-label hosts are only same-site with themselves.
+    assert!(is_same_site("localhost", "localhost"));
+    assert!(!is_same_site("localhost", "sub.localhost"));
+    assert!(!is_same_site("a.localhost", "b.localhost"));
+    assert!(is_same_site("co.uk", "co.uk"));
+    assert!(!is_same_site("co.uk", "a.co.uk"));
+
+    // Trailing-dot FQDNs stay isolated from non-trailing-dot hosts.
+    assert!(!is_same_site("a.co.uk.", "b.co.uk."));
+    assert!(is_same_site("x.a.co.uk.", "y.a.co.uk."));
+    assert!(!is_same_site("a.co.uk.", "a.co.uk"));
+
+    // IDN Unicode / Punycode consistency and IP/empty isolation.
+    assert!(!is_same_site("a.бг", "b.бг"));
+    assert!(is_same_site("x.a.бг", "y.a.xn--90ae"));
+    assert!(!is_same_site("127.0.0.1", "evil.127.0.0.1"));
+    assert!(is_same_site("[::1]", "[::1]"));
+    assert!(!is_same_site("", ""));
+
+    // End-to-end SameSite enforcement through CookieJar across multi-label & private PSLs.
+    let jar = CookieJar::new();
+    jar.store_from_response(
+        "a.co.uk",
+        "/",
+        &headers_with_cookies(&["uk_strict=1; SameSite=Strict; Domain=a.co.uk"]),
+    );
+    jar.store_from_response(
+        "alice.github.io",
+        "/",
+        &headers_with_cookies(&["gh_lax=2; SameSite=Lax; Domain=alice.github.io"]),
+    );
+
+    let mut cross_uk = HeaderMap::new();
+    jar.apply_to_request("a.co.uk", true, "/", Some("b.co.uk"), &mut cross_uk);
+    assert!(cross_uk.get(COOKIE).is_none());
+
+    let mut same_uk = HeaderMap::new();
+    jar.apply_to_request("sub.a.co.uk", true, "/", Some("a.co.uk"), &mut same_uk);
+    assert_eq!(same_uk.get(COOKIE).unwrap(), "uk_strict=1");
+
+    let mut cross_gh = HeaderMap::new();
+    jar.apply_to_request(
+        "alice.github.io",
+        true,
+        "/",
+        Some("bob.github.io"),
+        &mut cross_gh,
+    );
+    assert!(cross_gh.get(COOKIE).is_none());
+
+    let mut same_gh = HeaderMap::new();
+    jar.apply_to_request(
+        "docs.alice.github.io",
+        true,
+        "/",
+        Some("alice.github.io"),
+        &mut same_gh,
+    );
+    assert_eq!(same_gh.get(COOKIE).unwrap(), "gh_lax=2");
+}
+
+#[test]
+fn percent_encoded_hosts_cannot_bypass_ip_or_psl_isolation() {
+    // Percent-encoded IP literals must be recognized as IPs and canonicalized.
+    for ip_encoded in [
+        "127.0.0.%31",
+        "0.%31",
+        "127.%31",
+        "%30x7f000001",
+        "127.0.0.1%2e",
+    ] {
+        assert!(
+            is_ip_address(ip_encoded),
+            "percent-encoded IP must be detected: {ip_encoded:?}"
+        );
+    }
+
+    // Partial percent-encoded IP suffix must be rejected.
+    assert!(parse_set_cookie("sid=1; Domain=0.%31", "127.0.0.%31", "/").is_none());
+    assert!(!domain_matches("evil.127.0.0.%31", "127.0.0.%31"));
+    assert!(!is_same_site("127.0.0.%31", "10.0.0.%31"));
+
+    // Exact percent-encoded IPv4 Domain= downgrades to canonical host-only `127.0.0.1`.
+    let exact_pct = parse_set_cookie("sid=1; Domain=127.0.0.%31", "127.0.0.%31", "/")
+        .expect("exact percent-encoded IPv4 should normalize to host-only");
+    assert!(exact_pct.host_only);
+    assert_eq!(exact_pct.domain(), Some("127.0.0.1"));
+
+    let ip_jar = CookieJar::new();
+    ip_jar.store_from_response(
+        "127.0.0.%31",
+        "/",
+        &headers_with_cookies(&["sid=1; Domain=127.0.0.%31"]),
+    );
+    let mut spoofed = HeaderMap::new();
+    ip_jar.apply_to_request("evil.127.0.0.%31", false, "/", None, &mut spoofed);
+    assert!(spoofed.get(COOKIE).is_none());
+    let mut spoofed_plain = HeaderMap::new();
+    ip_jar.apply_to_request("evil.127.0.0.1", false, "/", None, &mut spoofed_plain);
+    assert!(spoofed_plain.get(COOKIE).is_none());
+
+    // Percent-encoded public suffixes must be rejected and treated as cross-site.
+    for (host, domain_attr) in [
+        ("evil.co.%75k", "co.%75k"),
+        ("evil.%63o.uk", "%63o.uk"),
+        ("evil.github.%69o", "github.%69o"),
+        ("bar.foo.%63k", "foo.%63k"),
+        ("evil.co.uk.", "co.uk%2e"),
+        ("evil.example.com", "%2eexample.com"),
+    ] {
+        let header = format!("sid=1; Domain={domain_attr}");
+        assert!(
+            parse_set_cookie(&header, host, "/").is_none(),
+            "percent-encoded domain bypass must be rejected: host={host:?}, domain={domain_attr:?}"
+        );
+    }
+    assert!(is_public_suffix("co.%75k"));
+    assert!(is_public_suffix("%63o.uk"));
+    assert!(is_public_suffix("github.%69o"));
+    assert!(is_public_suffix("foo.%63k"));
+    assert!(is_public_suffix("co.uk%2e"));
+    assert!(!is_same_site("a.co.%75k", "b.co.%75k"));
+    assert!(!is_same_site("a.%63o.uk", "b.%63o.uk"));
+    assert!(!is_same_site("alice.github.%69o", "bob.github.%69o"));
+}
+
+#[test]
+fn host_canonicalization_aligns_idna_ipv6_shorthand_ipv4_and_edge_cases() {
+    // RFC 6265 §5.1.2: Unicode and Punycode representations canonicalize identically
+    // across Step 5 downgrade, Step 6 domain matching, Step 11 dedup, and §5.4 lookup.
+    for (host, domain_attr, expected) in [
+        ("бг", "xn--90ae", "xn--90ae"),
+        ("xn--90ae", "бг", "xn--90ae"),
+        ("бг", "БГ", "xn--90ae"),
+        ("co.uk", "co\u{3002}uk", "co.uk"),
+    ] {
+        let c = parse_set_cookie(&format!("sid=1; Domain={domain_attr}"), host, "/")
+            .unwrap_or_else(|| {
+                panic!("canonical public-suffix match should downgrade: host={host:?}, domain={domain_attr:?}")
+            });
+        assert!(c.host_only);
+        assert_eq!(c.domain(), Some(expected));
+    }
+
+    let sub_idn = parse_set_cookie("sid=1; Domain=example.xn--90ae", "sub.example.бг", "/")
+        .expect("Unicode subdomain must domain-match Punycode parent");
+    assert!(!sub_idn.host_only);
+    assert_eq!(sub_idn.domain(), Some("example.xn--90ae"));
+
+    let idn_jar = CookieJar::new();
+    idn_jar.store_from_response("example.бг", "/", &headers_with_cookies(&["k=v1"]));
+    idn_jar.store_from_response("EXAMPLE.БГ", "/", &headers_with_cookies(&["k=v2"]));
+    assert_eq!(
+        idn_jar.cookies().len(),
+        1,
+        "IDN case variants must deduplicate"
+    );
+    let mut puny_req = HeaderMap::new();
+    idn_jar.apply_to_request(
+        "example.xn--90ae",
+        false,
+        "/",
+        Some("example.бг"),
+        &mut puny_req,
+    );
+    assert_eq!(puny_req.get(COOKIE).unwrap(), "k=v2");
+
+    // Non-canonical IPv6 and shorthand IPv4 canonicalize consistently across same-origin redirects.
+    assert!(is_same_site("[2001:0db8::1]", "[2001:db8::1]"));
+    assert!(is_same_site("127.1", "127.0.0.1"));
+
+    let ip_jar = CookieJar::new();
+    ip_jar.store_from_response(
+        "[2001:0db8::1]",
+        "/",
+        &headers_with_cookies(&["v6=ok; SameSite=Strict"]),
+    );
+    let mut v6_req = HeaderMap::new();
+    ip_jar.apply_to_request(
+        "[2001:db8::1]",
+        false,
+        "/",
+        Some("[2001:0db8::1]"),
+        &mut v6_req,
+    );
+    assert_eq!(v6_req.get(COOKIE).unwrap(), "v6=ok");
+
+    ip_jar.store_from_response(
+        "127.1",
+        "/",
+        &headers_with_cookies(&["v4=ok; SameSite=Strict"]),
+    );
+    let mut v4_req = HeaderMap::new();
+    ip_jar.apply_to_request("127.0.0.1", false, "/", Some("127.1"), &mut v4_req);
+    assert_eq!(v4_req.get(COOKIE).unwrap(), "v4=ok");
+
+    // Bracketed IPv6 with trailing dot outside brackets is isolated as an IP literal.
+    assert!(is_ip_address("[::ffff:127.0.0.1]."));
+    assert!(!domain_matches(
+        "evil.[::ffff:127.0.0.1].",
+        "[::ffff:127.0.0.1]."
+    ));
+    let v6_dot = parse_set_cookie(
+        "sid=1; Domain=[::ffff:127.0.0.1].",
+        "[::ffff:127.0.0.1].",
+        "/",
+    )
+    .expect("exact bracketed IPv6 with trailing dot should downgrade to host-only");
+    assert!(v6_dot.host_only);
+
+    // Invalid-IDNA BiDi label paired with an ideographic dot still matches wildcard PSL.
+    assert!(is_public_suffix("\u{0627}a.kawasaki\u{3002}jp"));
+}

@@ -863,6 +863,13 @@ SPECIFICATION: references/rfc/rfc6265.txt
     TEXT[!MUST,implementation,test]:            Set the cookie's expiry-time to attribute-value of the last
     TEXT[!MUST,implementation,test]:            attribute in the cookie-attribute-list with an attribute-name
     TEXT[!MUST,implementation,test]:            of "Expires".
+    TEXT[!MUST,implementation,test]:    5.   If the user agent is configured to reject "public suffixes" and
+    TEXT[!MUST,implementation,test]:         the domain-attribute is a public suffix:
+    TEXT[!MUST,implementation,test]:            If the domain-attribute is identical to the canonicalized
+    TEXT[!MUST,implementation,test]:            request-host:
+    TEXT[!MUST,implementation,test]:               Let the domain-attribute be the empty string.
+    TEXT[!MUST,implementation,test]:            Otherwise:
+    TEXT[!MUST,implementation,test]:               Ignore the cookie entirely and abort these steps.
     TEXT[!MUST,implementation,test]:    6.   If the domain-attribute is non-empty:
     TEXT[!MUST,implementation,test]:            If the canonicalized request-host does not domain-match the
     TEXT[!MUST,implementation,test]:            domain-attribute:

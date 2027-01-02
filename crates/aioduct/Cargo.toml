@@ -71,6 +71,7 @@ hyper = { workspace = true, features = ["client", "http1"] }
 memchr.workspace = true
 percent-encoding.workspace = true
 pin-project-lite.workspace = true
+psl2.workspace = true
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
