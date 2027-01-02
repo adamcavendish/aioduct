@@ -319,8 +319,12 @@ impl<D> HstsStore<D> {
 }
 
 fn canonical_host(host: &str) -> Option<String> {
-    let mut host = host.trim();
-    if host.is_empty() {
+    let mut host = host;
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return None;
     }
 
@@ -350,13 +354,23 @@ fn canonical_host(host: &str) -> Option<String> {
         return None;
     }
 
-    let host = host.strip_suffix('.').unwrap_or(host);
-    if host.is_empty() || host.split('.').any(str::is_empty) {
+    // Apply UTS #46 / IDNA normalization identically to `url::Url` and TLS SNI
+    // parsing so Unicode, Punycode, and non-ASCII dot separators (U+3002,
+    // U+FF0E, U+FF61) resolve to the same ASCII domain and fullwidth/shorthand
+    // IPv4 literals are rejected per RFC 6797 §8.1.1.
+    let mut domain = match url::Host::parse(host) {
+        Ok(url::Host::Domain(domain)) => domain,
+        _ => return None,
+    };
+
+    if domain.ends_with('.') {
+        domain.pop();
+    }
+    if domain.is_empty() || domain.split('.').any(str::is_empty) {
         return None;
     }
 
-    let host = host.to_ascii_lowercase();
-    host.parse::<IpAddr>().is_err().then_some(host)
+    domain.parse::<IpAddr>().is_err().then_some(domain)
 }
 
 fn parse_hsts(value: &HeaderValue) -> Option<(Duration, bool)> {
@@ -527,10 +541,17 @@ mod tests {
     fn ip_literals_never_store_or_inherit_hsts() {
         let store = HstsStore::new();
         let headers = hsts_headers("max-age=31536000; includeSubDomains");
-        store.store_from_response("0.0.1", &headers);
         for host in [
             "127.0.0.1",
             "127.0.0.1:443",
+            "127.0.0.1.",
+            "0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "127.0.0.%31",
+            "１２７.０.０.１",
+            "１２７。０。０。１",
             "::1",
             "[::1]",
             "[::1]:443",
@@ -539,7 +560,110 @@ mod tests {
             store.store_from_response(host, &headers);
             assert!(!store.should_upgrade(host), "{host}");
         }
-        assert_eq!(store.inner.state.lock().unwrap().entries.len(), 1);
+        assert!(store.inner.state.lock().unwrap().entries.is_empty());
+
+        // Even if a suffix matching the tail of an IPv4 address were inserted
+        // directly, IP-literal lookups must never inherit includeSubDomains.
+        store.inner.state.lock().unwrap().entries.insert(
+            "0.0.1".to_owned(),
+            HstsEntry {
+                include_subdomains: true,
+                expires_at: store
+                    .inner
+                    .clock
+                    .now()
+                    .saturating_add(Duration::from_secs(3600)),
+            },
+        );
+        assert!(!store.should_upgrade("127.0.0.1"));
+        assert!(!store.should_upgrade("１２７.０.０.１"));
+    }
+
+    #[test]
+    fn idn_and_ideographic_dot_canonicalization_matches_uts46() {
+        let store = HstsStore::new();
+        let headers = hsts_headers("max-age=3600; includeSubDomains");
+
+        // Store Unicode IDN and match across Punycode, non-ASCII uppercase,
+        // non-ASCII dot equivalents (U+3002, U+FF0E, U+FF61), ports, and subdomains.
+        store.store_from_response("bücher.example", &headers);
+        for equivalent in [
+            "bücher.example",
+            "BÜCHER.EXAMPLE",
+            "xn--bcher-kva.example",
+            "XN--BCHER-KVA.EXAMPLE:80",
+            "bücher。example",
+            "bücher．example",
+            "bücher｡example",
+            "bücher.example.",
+            "bücher。example。",
+            "sub.bücher.example",
+            "sub。xn--bcher-kva．example｡",
+        ] {
+            assert!(
+                store.should_upgrade(equivalent),
+                "expected HSTS match for {equivalent}"
+            );
+        }
+
+        // Reverse direction: store Punycode, match Unicode & uppercase, then evict via Unicode.
+        let store2 = HstsStore::new();
+        store2.store_from_response("xn--mnchen-3ya.de", &hsts_headers("max-age=3600"));
+        assert!(store2.should_upgrade("münchen.de"));
+        assert!(store2.should_upgrade("MÜNCHEN.DE"));
+        assert!(store2.should_upgrade("MÜNCHEN。DE。"));
+        store2.store_from_response("MÜNCHEN。DE", &hsts_headers("max-age=0"));
+        assert!(!store2.should_upgrade("xn--mnchen-3ya.de"));
+        assert!(!store2.should_upgrade("münchen.de"));
+
+        // Invalid IDN / double or leading ideographic dots / control chars are rejected.
+        let fresh = HstsStore::new();
+        for invalid in [
+            "。example.com",
+            "example.com。。",
+            "sub。。example.com",
+            "example.com.。",
+            "xn--invalid---.example",
+            "ex\r\nample.com",
+            "ex ample.com",
+            "example.com\r\n",
+            "\r\nexample.com",
+            "\texample.com\n",
+            " example.com ",
+            "１２７.０.０.１:443",
+        ] {
+            fresh.store_from_response(invalid, &headers);
+            assert!(!fresh.should_upgrade(invalid), "should reject {invalid:?}");
+        }
+        assert!(fresh.inner.state.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn exact_host_trailing_dot_symmetry_and_max_age_zero_eviction() {
+        let store = HstsStore::new();
+
+        // Store without trailing dot (no includeSubDomains) -> matches trailing dot.
+        store.store_from_response("exact-a.example", &hsts_headers("max-age=3600"));
+        assert!(store.should_upgrade("exact-a.example"));
+        assert!(store.should_upgrade("exact-a.example."));
+        assert!(store.should_upgrade("exact-a.example.:80"));
+        assert!(store.should_upgrade("exact-a.example。"));
+        assert!(!store.should_upgrade("sub.exact-a.example"));
+        assert!(!store.should_upgrade("sub.exact-a.example."));
+
+        // Evict via max-age=0 using the opposite (trailing-dot) spelling.
+        store.store_from_response("exact-a.example.", &hsts_headers("max-age=0"));
+        assert!(!store.should_upgrade("exact-a.example"));
+        assert!(!store.should_upgrade("exact-a.example."));
+
+        // Store WITH trailing dot -> matches without trailing dot, evicted without trailing dot.
+        store.store_from_response("exact-b.example.", &hsts_headers("max-age=3600"));
+        assert!(store.should_upgrade("exact-b.example"));
+        assert!(store.should_upgrade("exact-b.example."));
+        assert!(store.should_upgrade("EXACT-B.EXAMPLE:80"));
+        store.store_from_response("exact-b.example", &hsts_headers("max-age=0"));
+        assert!(!store.should_upgrade("exact-b.example."));
+        assert!(!store.should_upgrade("exact-b.example"));
     }
 
     //= references/rfc/rfc6797.txt#section-8.1

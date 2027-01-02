@@ -816,6 +816,14 @@ pub(crate) fn resolve_request_url(
     base: Option<&url::Url>,
     input: &str,
 ) -> Result<(Uri, Option<String>), AioductError> {
+    // Reject raw ASCII control characters (including CR, LF, HTAB, NUL, DEL)
+    // before invoking `url::Url`, which otherwise silently strips `\r`, `\n`,
+    // and `\t` per WHATWG URL parsing.
+    if input.bytes().any(|b| b.is_ascii_control()) {
+        return Err(AioductError::InvalidUrl(
+            "request URL must not contain ASCII control characters".into(),
+        ));
+    }
     match base {
         Some(base) => {
             let resolved = base

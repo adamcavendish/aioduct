@@ -34,17 +34,21 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     ///
     /// Returns an error if the base URL cannot be parsed, is not `http`/`https`,
     /// or has no authority (host).
-    pub fn base_url(mut self, base: &str) -> Result<Self, crate::error::AioductError> {
-        let parsed = url::Url::parse(base)
-            .map_err(|e| crate::error::AioductError::InvalidUrl(format!("{e}")))?;
+    pub fn base_url(mut self, base: &str) -> Result<Self, AioductError> {
+        if base.bytes().any(|b| b.is_ascii_control()) {
+            return Err(AioductError::InvalidUrl(
+                "base_url must not contain ASCII control characters".into(),
+            ));
+        }
+        let parsed = url::Url::parse(base).map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(crate::error::AioductError::InvalidUrl(format!(
+            return Err(AioductError::InvalidUrl(format!(
                 "base_url scheme must be http or https, got `{}`",
                 parsed.scheme()
             )));
         }
         if parsed.host_str().is_none_or(|h| h.is_empty()) {
-            return Err(crate::error::AioductError::InvalidUrl(
+            return Err(AioductError::InvalidUrl(
                 "base_url must include a host".into(),
             ));
         }

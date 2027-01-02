@@ -121,39 +121,71 @@ fn percent_decode(s: &str) -> Result<String, ()> {
     String::from_utf8(result).map_err(|_| ())
 }
 
-pub fn from_url(url: &str) -> String {
-    let path = url
+fn is_valid_uri_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn url_filename_segment(url: &str) -> Option<&str> {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
         .split('?')
         .next()
-        .unwrap_or(url)
-        .split('#')
+        .unwrap_or(without_fragment);
+    let path = if let Some(after_slashes) = without_query.strip_prefix("//") {
+        let (_, path_part) = after_slashes.split_once('/')?;
+        path_part
+    } else if let Some((scheme, after_scheme)) = without_query.split_once("://")
+        && is_valid_uri_scheme(scheme)
+    {
+        let (_, path_part) = after_scheme.split_once('/')?;
+        path_part
+    } else {
+        without_query
+    };
+    path.rsplit('/')
         .next()
-        .unwrap_or(url);
+        .filter(|segment| !segment.is_empty())
+}
 
-    let name = path.rsplit('/').next().unwrap_or("download");
-    sanitize_file_name(name)
+pub(crate) fn from_url_with_fallback(url: &str, fallback: &str) -> String {
+    match url_filename_segment(url) {
+        Some(segment) => sanitize_file_name_with_fallback(segment, fallback),
+        None => fallback.to_string(),
+    }
+}
+
+pub fn from_url(url: &str) -> String {
+    from_url_with_fallback(url, "download")
 }
 
 pub fn sanitize_file_name(name: &str) -> String {
+    sanitize_file_name_with_fallback(name, "download")
+}
+
+fn sanitize_file_name_with_fallback(name: &str, fallback: &str) -> String {
     let normalized = name.replace('\\', "/");
     let name = normalized
         .rsplit('/')
         .next()
-        .unwrap_or("download")
+        .unwrap_or(fallback)
         .trim_matches(|c: char| c.is_whitespace() || c == '\0');
 
     if name.is_empty() || name == "." || name == ".." {
-        return "download".to_string();
+        return fallback.to_string();
     }
 
     let sanitized: String = name
         .chars()
         .map(|c| if is_windows_invalid_char(c) { '_' } else { c })
         .collect();
-    let sanitized = sanitized.trim_end_matches(['.', ' ']).to_string();
+    let sanitized = sanitized
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
 
     if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
-        "download".to_string()
+        fallback.to_string()
     } else if is_windows_reserved_name(&sanitized) {
         format!("_{sanitized}")
     } else {
@@ -170,7 +202,7 @@ fn is_windows_reserved_name(name: &str) -> bool {
         .split('.')
         .next()
         .unwrap_or(name)
-        .trim_end_matches(['.', ' ']);
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON"
@@ -343,5 +375,70 @@ mod tests {
             Ok("hello world".to_string())
         );
         assert_eq!(percent_decode("%+1"), Ok("%+1".to_string()));
+    }
+
+    #[test]
+    fn authority_only_urls_use_fallback() {
+        assert_eq!(from_url("https://example.com"), "download");
+        assert_eq!(from_url("https://example.com:8080"), "download");
+        assert_eq!(from_url("https://example.com:8080?v=1#frag"), "download");
+        assert_eq!(from_url("https://example.com/dir/"), "download");
+        assert_eq!(from_url("//example.com:8080"), "download");
+        assert_eq!(from_url("//example.com:8080/report.pdf"), "report.pdf");
+        assert_eq!(from_url("dir/foo://bar"), "bar");
+    }
+
+    #[test]
+    fn unicode_whitespace_and_dot_trimming_is_idempotent() {
+        for (raw, expected) in [
+            ("foo\u{00a0}.", "foo"),
+            ("CON\u{00a0}.", "_CON"),
+            ("CON\u{00a0}.txt", "_CON\u{00a0}.txt"),
+            ("..\u{00a0}.", "download"),
+        ] {
+            let once = sanitize_file_name(raw);
+            assert_eq!(once, expected, "{raw:?}");
+            assert_eq!(
+                sanitize_file_name(&once),
+                once,
+                "sanitize_file_name must be idempotent for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_disposition_rfc5987_percent_encoded_traversal_colons_and_reserved_names_sanitized() {
+        for (cd, expected) in [
+            (
+                "attachment; filename*=UTF-8''..%2F..%2Fevil.txt",
+                "evil.txt",
+            ),
+            (
+                "attachment; filename*=UTF-8''..%5C..%5Cevil.txt",
+                "evil.txt",
+            ),
+            ("attachment; filename*=UTF-8''C%3Aevil.txt", "C_evil.txt"),
+            (
+                "attachment; filename*=UTF-8''C%3A%5CWindows%5Cevil.exe",
+                "evil.exe",
+            ),
+            ("attachment; filename*=UTF-8''%2e%2e", "download"),
+            ("attachment; filename*=UTF-8''CON%2Etxt", "_CON.txt"),
+            (
+                "attachment; filename*=UTF-8''bad%00name%0D%0A.txt",
+                "bad_name__.txt",
+            ),
+        ] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                "content-disposition",
+                http::HeaderValue::from_str(cd).unwrap(),
+            );
+            assert_eq!(
+                from_url_and_headers("https://example.com/fallback", &headers),
+                expected,
+                "{cd}"
+            );
+        }
     }
 }
