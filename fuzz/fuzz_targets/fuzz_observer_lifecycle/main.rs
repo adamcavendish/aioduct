@@ -1,12 +1,18 @@
 #![no_main]
 
-use aioduct::__fuzz::observer::{
-    FuzzConnectionOp, FuzzContinuationOp, FuzzHostOp, FuzzValueHelperInput,
-    check_observer_value_helpers, run_connection_owner_sequence, run_continuation_sequence,
-    run_host_observation_sequence,
-};
+mod connection_and_host;
+mod continuation;
+mod types_and_recorders;
+
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
+
+use connection_and_host::{
+    FuzzValueHelperInput, check_observer_value_helpers, run_connection_owner_sequence,
+    run_host_observation_sequence,
+};
+use continuation::run_continuation_sequence;
+use types_and_recorders::{FuzzConnectionOp, FuzzContinuationOp, FuzzHostOp};
 
 const MAX_INPUT_LEN: usize = 8192;
 

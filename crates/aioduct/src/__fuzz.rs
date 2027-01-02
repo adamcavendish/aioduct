@@ -378,17 +378,14 @@ pub mod multipart {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod observer {
-    pub use crate::observer::fuzz_harness::{
-        FuzzConnectionOp, FuzzContinuationOp, FuzzHostOp, FuzzValueHelperInput,
-        check_observer_value_helpers, run_connection_owner_sequence, run_continuation_sequence,
-        run_host_observation_sequence,
-    };
-    pub use crate::observer::fuzz_shim::{ConnectAttemptObserver, ConnectAttemptScope};
+    pub use crate::observer::fuzz_shim::*;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pool {
-    pub use crate::pool::fuzz_shim::{FuzzConnectionMetrics, FuzzH2PermitProbe};
+    pub use crate::pool::fuzz_shim::{
+        FuzzActiveStreamPermit, FuzzConnectionMetrics, FuzzH2PermitProbe,
+    };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -482,7 +479,9 @@ pub mod retry_machine {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runtime {
-    pub use crate::runtime::fuzz_shim::{DialTicket, DisposalReceipt, FuzzTaskGroup, connect_send};
+    pub use crate::runtime::fuzz_shim::{
+        DialTicket, DisposalReceipt, FuzzCloseOnDrop, FuzzTaskGroup, connect_send,
+    };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -541,12 +540,7 @@ pub mod timeout {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod upgrade {
-    pub use crate::upgrade::fuzz_harness::{
-        FuzzChannelOp, FuzzDriverOp, FuzzDriverScenario, FuzzH2ConnectScenario, FuzzHandoffOp,
-        FuzzHandoffSpec, FuzzLocalHandoffScenario, FuzzMockIoConfig, FuzzObservationScenario,
-        FuzzStreamOp, run_driver_and_drop_order_sequence, run_h2_extended_connect_sequence,
-        run_local_handoff_sequence, run_observation_sequence,
-    };
+    pub use crate::upgrade::fuzz_shim::*;
 }
 
 #[cfg(not(target_arch = "wasm32"))]

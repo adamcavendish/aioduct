@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -257,7 +259,7 @@ pub(crate) async fn on_upgrade(
 
 // ── LocalMode (RuntimeLocal) ─────────────────────────────────────────────────
 
-pub(crate) struct LocalBufferedIo {
+pub struct LocalBufferedIo {
     io: DynIoLocal,
     read_buf: Bytes,
 }

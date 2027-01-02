@@ -1,13 +1,19 @@
 #![no_main]
 
-use aioduct::__fuzz::upgrade::{
-    FuzzChannelOp, FuzzDriverOp, FuzzDriverScenario, FuzzH2ConnectScenario, FuzzHandoffOp,
-    FuzzHandoffSpec, FuzzLocalHandoffScenario, FuzzMockIoConfig, FuzzObservationScenario,
-    FuzzStreamOp, run_driver_and_drop_order_sequence, run_h2_extended_connect_sequence,
-    run_local_handoff_sequence, run_observation_sequence,
-};
+mod h2_and_observation;
+mod handoff_and_driver;
+mod types_and_mocks;
+
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
+
+use h2_and_observation::{run_h2_extended_connect_sequence, run_observation_sequence};
+use handoff_and_driver::{run_driver_and_drop_order_sequence, run_local_handoff_sequence};
+use types_and_mocks::{
+    FuzzChannelOp, FuzzDriverOp, FuzzDriverScenario, FuzzH2ConnectScenario, FuzzHandoffOp,
+    FuzzHandoffSpec, FuzzLocalHandoffScenario, FuzzMockIoConfig, FuzzObservationScenario,
+    FuzzStreamOp,
+};
 
 const MAX_INPUT_LEN: usize = 8192;
 

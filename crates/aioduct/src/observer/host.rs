@@ -3,6 +3,8 @@
 //! These clients can observe the request, selected response headers, and the
 //! lifecycle of the body/SSE carrier. They cannot observe the host's DNS,
 //! connection, negotiated protocol, or wire DATA boundaries, so those facts
+
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 //! are deliberately not synthesized here.
 
 use std::cell::{Cell, RefCell};
@@ -19,7 +21,7 @@ use super::{
 };
 use crate::error::AioductError;
 
-pub(crate) struct HostRequestObservation {
+pub struct HostRequestObservation {
     inner: Rc<HostObservationInner>,
 }
 
@@ -45,7 +47,7 @@ impl HostObservationInner {
 
 impl HostRequestObservation {
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn begin<O>(
+    pub fn begin<O>(
         observer: &O,
         method: &Method,
         uri: &Uri,
@@ -108,13 +110,13 @@ impl HostRequestObservation {
     /// Mark the one host-managed HTTP attempt immediately before invoking the
     /// host request API.  A request-builder failure before that point is not
     /// an attempted HTTP exchange.
-    pub(crate) fn attempt_started(&self) {
+    pub fn attempt_started(&self) {
         self.inner
             .attempt_count
             .set(self.inner.attempt_count.get().saturating_add(1));
     }
 
-    pub(crate) fn observe_headers(&self, status: StatusCode) {
+    pub fn observe_headers(&self, status: StatusCode) {
         if self.inner.response.get().is_some() {
             return;
         }
@@ -134,7 +136,7 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn execution_failed(&self, error: &AioductError) {
+    pub fn execution_failed(&self, error: &AioductError) {
         if self.inner.response.get().is_some() {
             self.body_failed(error);
         } else {
@@ -142,7 +144,7 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn body_ended(&self) {
+    pub fn body_ended(&self) {
         if self.inner.body_finished.replace(true) {
             return;
         }
@@ -159,7 +161,7 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn body_failed(&self, error: &AioductError) {
+    pub fn body_failed(&self, error: &AioductError) {
         if self.inner.body_finished.replace(true) {
             return;
         }
@@ -177,7 +179,7 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn body_abandoned(&self) {
+    pub fn body_abandoned(&self) {
         if self.inner.body_finished.replace(true) {
             return;
         }
@@ -201,7 +203,7 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn sse_started(&self) {
+    pub fn sse_started(&self) {
         if self.inner.sse_started.replace(true)
             || !self.inner.interest.contains(Interest::SSE_LIFECYCLE)
         {
@@ -212,7 +214,7 @@ impl HostRequestObservation {
             .on_response_sse(ResponseSseEvent::Started);
     }
 
-    pub(crate) fn sse_error(&self, error: &AioductError) {
+    pub fn sse_error(&self, error: &AioductError) {
         if !self.inner.sse_started.get() || self.inner.sse_finished.get() {
             return;
         }
@@ -227,7 +229,7 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn sse_failed(&self, error: &AioductError) {
+    pub fn sse_failed(&self, error: &AioductError) {
         let emit_sse = self.inner.sse_started.get() && !self.inner.sse_finished.replace(true);
         self.body_failed(error);
         if emit_sse && self.inner.interest.contains(Interest::SSE_LIFECYCLE) {
@@ -241,7 +243,7 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn sse_event_delivered(&self, event: &crate::sse::SseEvent) {
+    pub fn sse_event_delivered(&self, event: &crate::sse::SseEvent) {
         if !matches!(event, crate::sse::SseEvent::Message(_)) {
             return;
         }
@@ -250,14 +252,14 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn sse_buffered(&self, bytes: usize) {
+    pub fn sse_buffered(&self, bytes: usize) {
         if let Some(statistics) = self.inner.statistics.borrow_mut().as_mut() {
             statistics.buffered_input_bytes = bytes;
             statistics.peak_buffered_input_bytes = statistics.peak_buffered_input_bytes.max(bytes);
         }
     }
 
-    pub(crate) fn sse_ended(&self) {
+    pub fn sse_ended(&self) {
         if !self.inner.sse_started.get() || self.inner.sse_finished.replace(true) {
             return;
         }
@@ -272,7 +274,7 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn sse_abandoned(&self) {
+    pub fn sse_abandoned(&self) {
         if !self.inner.sse_started.get() || self.inner.sse_finished.replace(true) {
             return;
         }
