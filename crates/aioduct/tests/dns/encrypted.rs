@@ -5075,29 +5075,46 @@ mod blocking_encrypted {
         };
     }
 
-    #[cfg(feature = "tokio")]
-    blocking_encrypted_test!(
-        tokio_blocking_encrypted_dns_sessions_and_cancellation,
-        TokioClient,
-        BlockingTokioClient,
-        true
-    );
+    mod contract {
+        #[cfg(feature = "tokio")]
+        mod tokio {
+            mod blocking {
+                use super::super::super::*;
+                blocking_encrypted_test!(
+                    sessions_and_cancellation,
+                    TokioClient,
+                    BlockingTokioClient,
+                    true
+                );
+            }
+        }
 
-    #[cfg(feature = "smol")]
-    blocking_encrypted_test!(
-        smol_blocking_encrypted_dns_sessions_and_cancellation,
-        SmolClient,
-        BlockingSmolClient,
-        false
-    );
+        #[cfg(feature = "smol")]
+        mod smol {
+            mod blocking {
+                use super::super::super::*;
+                blocking_encrypted_test!(
+                    sessions_and_cancellation,
+                    SmolClient,
+                    BlockingSmolClient,
+                    false
+                );
+            }
+        }
 
-    #[cfg(feature = "compio")]
-    blocking_encrypted_test!(
-        compio_blocking_encrypted_dns_sessions_and_cancellation,
-        CompioClient,
-        BlockingCompioClient,
-        true
-    );
+        #[cfg(feature = "compio")]
+        mod compio {
+            mod blocking {
+                use super::super::super::*;
+                blocking_encrypted_test!(
+                    sessions_and_cancellation,
+                    CompioClient,
+                    BlockingCompioClient,
+                    true
+                );
+            }
+        }
+    }
 }
 
 mod custom_runtime_encrypted {

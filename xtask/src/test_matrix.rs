@@ -61,16 +61,14 @@ const TOKIO_EXCLUSIVE_TEST_BUDGET: &[(&str, usize)] = &[
     ("aioduct (lib)::upgrade", 5),
     ("aioduct (lib)::wasmtime", 4),
     ("aioduct::basic_requests", 105),
-    ("aioduct::cache", 16),
+    ("aioduct::cache", 3),
     ("aioduct::conn_lifecycle", 40),
     ("aioduct::decompression", 31),
-    ("aioduct::dns", 6),
     ("aioduct::forwarding", 170),
     // Includes the 11 HTTP/3 0-RTT integration tests merged in `aafc865f8`
     // pending cross-runtime `h3_integration` contract migration.
     ("aioduct::h3_integration", 177),
     ("aioduct::headers", 61),
-    ("aioduct::http1", 13),
     ("aioduct::observability", 71),
     ("aioduct::protocol_semantics", 39),
     ("aioduct::proxy", 70),

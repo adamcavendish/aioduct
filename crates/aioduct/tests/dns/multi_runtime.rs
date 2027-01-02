@@ -2521,26 +2521,43 @@ mod blocking_dns {
         };
     }
 
-    #[cfg(feature = "tokio")]
-    blocking_dns_test!(
-        tokio_blocking_dns_sequential_and_discovery_sessions,
-        TokioClient,
-        BlockingTokioClient
-    );
+    mod contract {
+        #[cfg(feature = "tokio")]
+        mod tokio {
+            mod blocking {
+                use super::super::super::*;
+                blocking_dns_test!(
+                    sequential_and_discovery_sessions,
+                    TokioClient,
+                    BlockingTokioClient
+                );
+            }
+        }
 
-    #[cfg(feature = "smol")]
-    blocking_dns_test!(
-        smol_blocking_dns_sequential_and_discovery_sessions,
-        SmolClient,
-        BlockingSmolClient
-    );
+        #[cfg(feature = "smol")]
+        mod smol {
+            mod blocking {
+                use super::super::super::*;
+                blocking_dns_test!(
+                    sequential_and_discovery_sessions,
+                    SmolClient,
+                    BlockingSmolClient
+                );
+            }
+        }
 
-    #[cfg(feature = "compio")]
-    blocking_dns_test!(
-        compio_blocking_dns_sequential_and_discovery_sessions,
-        CompioClient,
-        BlockingCompioClient
-    );
+        #[cfg(feature = "compio")]
+        mod compio {
+            mod blocking {
+                use super::super::super::*;
+                blocking_dns_test!(
+                    sequential_and_discovery_sessions,
+                    CompioClient,
+                    BlockingCompioClient
+                );
+            }
+        }
+    }
 }
 
 mod custom_runtime_async_io {
