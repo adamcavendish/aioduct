@@ -24,16 +24,21 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use aioduct::body::StreamingBody;
+use aioduct::observer::{
+    EndpointEvent, EndpointEventKind, Interest, NoopConnectionObservation, NoopRequestObservation,
+    Observer, RequestInfo,
+};
 use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime};
 use aioduct::{
-    AioductError, ChunkDownloadError, ChunkSink, ConnectorSend, Http2Config, HttpEngine,
-    StaticResolver,
+    AioductError, ChunkDownloadError, ChunkSink, ClientSideLoadBalancingConfig, ConnectorSend,
+    Http2Config, HttpEngine, RequestBuilderExt, StaticResolver,
 };
 use aioduct_dpdk::{
-    AioductDpdkError, DpdkClientBuilder, DpdkEalConfig, DpdkPort, DpdkPortConfig, DpdkRuntime,
-    DpdkTcpStream, DpdkWorker, EcmpRehashConfig, HybridTcpConnector, Ipv4Cidr, MemoryMode,
-    OffloadOverrides, PollMode, PortOwnershipMode, TokioDpdkClient, WorkStealingRetry,
-    balanced_port_spread_for_dst, pin_current_thread, read_linux_proc_arp, split_port_range,
+    AioductDpdkError, DpdkClient, DpdkClientBuilder, DpdkEalConfig, DpdkEndpoint,
+    DpdkEndpointDirectory, DpdkPort, DpdkPortConfig, DpdkRuntime, DpdkTcpStream, DpdkWorker,
+    EcmpRehashConfig, HybridTcpConnector, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode,
+    PortOwnershipMode, TokioDpdkClient, WorkStealingRetry, balanced_port_spread_for_dst,
+    pin_current_thread, read_linux_proc_arp, split_port_range,
 };
 use aioduct_dpdk_net::{
     ArpTable, Cubic, DctcpConfig, EcnMode, MacAddr, NetConfig, OffloadCaps, PacketDevice, RxPacket,
@@ -47,6 +52,7 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::rt::{Read as HyperRead, ReadBuf as HyperReadBuf, ReadBufCursor, Write as HyperWrite};
 use hyper::service::service_fn;
 use hyper::upgrade;
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf as TokioReadBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,6 +98,7 @@ enum Workload {
     Upload,
     WsUpload,
     ChunkDownload,
+    DiscoveryDrain,
 }
 
 impl Workload {
@@ -100,6 +107,7 @@ impl Workload {
             Self::Upload => "upload",
             Self::WsUpload => "ws-upload",
             Self::ChunkDownload => "chunk-download",
+            Self::DiscoveryDrain => "discovery-drain",
         }
     }
 }
@@ -847,7 +855,7 @@ fn parse_args() -> Result<Args, String> {
     if raw.is_empty() {
         return Err(
             "usage: dpdk-tcp-probe <server|client|kernel-server|kernel-client> \
-             [--proto http1|https1|http2|ws] [--workload upload|ws-upload|chunk-download] \
+             [--proto http1|https1|http2|ws] [--workload upload|ws-upload|chunk-download|discovery-drain] \
              [--download-mode vec|chunks|sink] [--mode vf|bifurcated] [--huge|--no-huge] \
              [--workers N] [--local-ip IP] [--chunk-mb N] [--object-host HOST] \
              [--server-delay-q0-ms MS] [--cc cubic|dctcp|swift] \
@@ -1129,9 +1137,10 @@ fn parse_args() -> Result<Args, String> {
                     "upload" => Workload::Upload,
                     "ws-upload" => Workload::WsUpload,
                     "chunk-download" => Workload::ChunkDownload,
+                    "discovery-drain" => Workload::DiscoveryDrain,
                     other => {
                         return Err(format!(
-                            "expected --workload upload|ws-upload|chunk-download, got `{other}`"
+                            "expected --workload upload|ws-upload|chunk-download|discovery-drain, got `{other}`"
                         ));
                     }
                 };
@@ -1482,6 +1491,7 @@ struct ServerHandlerCtx {
     expected_total: Option<u64>,
     done: Arc<AtomicBool>,
     path_tag: &'static str,
+    listen_port: u16,
     object_bytes: u64,
     delay: Duration,
 }
@@ -1502,6 +1512,7 @@ impl ServerHandlerCtx {
             expected_total: args.server_expected_reqs,
             done,
             path_tag,
+            listen_port: args.base_port.saturating_add(worker_idx as u16),
             object_bytes: args.size_mb * 1024 * 1024,
             delay: if worker_idx == 0 {
                 Duration::from_millis(args.server_delay_q0_ms)
@@ -1591,6 +1602,7 @@ async fn handle_request(
         let resp = Response::builder()
             .status(StatusCode::OK)
             .header("x-path", ctx.path_tag)
+            .header("x-listen-port", ctx.listen_port.to_string())
             .body(ProbeRespBody::Full(Full::new(Bytes::from_static(
                 b"kernel-ok",
             ))))
@@ -1767,6 +1779,7 @@ async fn handle_request(
     let resp = Response::builder()
         .status(status)
         .header("x-path", ctx.path_tag)
+        .header("x-listen-port", ctx.listen_port.to_string())
         .body(ProbeRespBody::Full(Full::new(Bytes::from(summary))))
         .unwrap_or_else(|_| {
             Response::new(ProbeRespBody::Full(Full::new(Bytes::from_static(b"err"))))
@@ -2449,7 +2462,7 @@ fn print_client_summary(
     );
 }
 
-struct WorkStealingClientEnv<'a> {
+struct DpdkClientRunEnv<'a> {
     args: &'a Args,
     peer_ip: Ipv4Addr,
     port: &'a Arc<DpdkPort>,
@@ -2736,7 +2749,443 @@ async fn execute_chunk_download(
     Ok(())
 }
 
-fn run_work_stealing_client(env: WorkStealingClientEnv<'_>) -> Result<(), String> {
+#[derive(Clone, Default)]
+struct DiscoveryObserver {
+    events: Arc<Mutex<Vec<EndpointEventKind>>>,
+}
+
+impl DiscoveryObserver {
+    fn added_count(&self, addr: SocketAddr) -> usize {
+        self.events
+            .lock()
+            .iter()
+            .filter(|k| matches!(k, EndpointEventKind::MemberAdded(id) if id.address == addr))
+            .count()
+    }
+
+    fn removed_count(&self, addr: SocketAddr) -> usize {
+        self.events
+            .lock()
+            .iter()
+            .filter(|k| matches!(k, EndpointEventKind::MemberRemoved(id) if id.address == addr))
+            .count()
+    }
+
+    fn count(&self) -> usize {
+        self.events.lock().len()
+    }
+}
+
+impl Observer for DiscoveryObserver {
+    type Context = ();
+    type Observation = NoopRequestObservation;
+    type ConnectionObservation = NoopConnectionObservation;
+
+    fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
+        (Interest::EMPTY, NoopRequestObservation)
+    }
+
+    fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+        (Interest::EMPTY, NoopConnectionObservation)
+    }
+
+    fn endpoint_interest(&self) -> Interest {
+        Interest::ENDPOINT_DISCOVERY
+    }
+
+    fn on_endpoint_event(&self, event: &EndpointEvent<'_>) {
+        self.events.lock().push(event.kind);
+    }
+}
+
+fn run_discovery_drain_client(env: DpdkClientRunEnv<'_>) -> Result<(), String> {
+    let args = env.args;
+    if args.workers < 2 {
+        return Err(
+            "discovery-drain requires --workers >= 2 (pod-a on base_port, pod-b on base_port + 1)"
+                .to_owned(),
+        );
+    }
+    let pod_b_port = args
+        .base_port
+        .checked_add(1)
+        .ok_or_else(|| "discovery-drain requires --base-port < 65535".to_owned())?;
+    let peer_ip = env.peer_ip;
+    let slices = split_port_range(args.client_port_start..=args.client_port_end, args.workers)
+        .map_err(|e| e.to_string())?;
+    let total_bytes = args.size_mb * 1024 * 1024;
+    let pattern_chunk = build_pattern_chunk(args.chunk_kb * 1024);
+    let scheme = if args.proto.uses_tls() {
+        "https"
+    } else {
+        "http"
+    };
+
+    let impair_counters = Arc::new(ImpairmentCounters::default());
+    let mut workers = Vec::with_capacity(args.workers);
+    for (w, slice) in slices.into_iter().enumerate() {
+        let q = w as u16;
+        let target_port = args.base_port.saturating_add(q);
+        let mut net_cfg = NetConfig::new(args.local_ip, args.prefix_len, args.gateway);
+        net_cfg.tcp = apply_tcp_cc_and_ecn(net_cfg.tcp, args.cc, args.ecn);
+        if args.port_spread {
+            let (offset, stride) = balanced_port_spread_for_dst(slice.clone(), w, target_port);
+            net_cfg.tcp = net_cfg.tcp.with_ephemeral_port_spread(offset, stride);
+        }
+        net_cfg.ephemeral_ports = slice;
+        net_cfg.static_neighbors = env.neighbors.to_vec();
+        net_cfg.rx_ring_capacity = 4096;
+        net_cfg.tx_ring_capacity = 4096;
+        let pmd_core = args.worker_cores.get(w * 2).copied();
+        let worker = spawn_dpdk_worker(DpdkWorkerSpec {
+            name: format!("dpdk-disc-cli-pmd-{w}"),
+            port: env.port,
+            queue_id: q,
+            net_cfg,
+            poll_mode: env.poll_mode,
+            pmd_core,
+            impairment: args.impairment,
+            impair_counters: &impair_counters,
+        })?;
+        workers.push(worker);
+    }
+
+    let pod_a = SocketAddr::from((peer_ip, args.base_port));
+    let pod_b = SocketAddr::from((peer_ip, pod_b_port));
+    let service_host = args.object_host.clone();
+    let directory = DpdkEndpointDirectory::new();
+    directory
+        .replace_service_with_ttl(
+            &service_host,
+            [DpdkEndpoint::dpdk(pod_a)],
+            Some(Duration::from_millis(50)),
+        )
+        .map_err(|e| format!("register pod-a: {e}"))?;
+
+    let observer = DiscoveryObserver::default();
+    let proto = args.proto;
+    let tls_for_builder = env.client_tls;
+    let dpdk_client: DpdkClient<TokioRuntime, TokioTcpConnector, DiscoveryObserver> =
+        DpdkClientBuilder::from_workers(workers, TokioTcpConnector)
+            .endpoint_directory(directory.clone())
+            .client_side_load_balancing(
+                ClientSideLoadBalancingConfig::default()
+                    .refresh_interval(Duration::from_millis(50))
+                    .min_refresh_interval(Duration::from_millis(50)),
+            )
+            .ecmp_rehash(EcmpRehashConfig::default().with_enabled(false))
+            .observer(observer.clone())
+            .configure_engine(move |mut b| {
+                b = b.timeout(Duration::from_secs(30));
+                if let Some(tls) = tls_for_builder.clone() {
+                    b = b.tls(tls);
+                }
+                if proto == Proto::Http2 {
+                    b = b.http2(
+                        Http2Config::new()
+                            .initial_stream_window_size(16 * 1024 * 1024)
+                            .initial_connection_window_size(32 * 1024 * 1024),
+                    );
+                }
+                b
+            })
+            .build()
+            .map_err(|e| format!("build discovery DpdkClient: {e}"))?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(args.workers.max(2))
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio rt: {e}"))?;
+
+    let kernel_addr = match args.hybrid_kernel_url.as_deref() {
+        Some(url) => Some(parse_http_url_socket_addr(url).ok_or_else(|| {
+            format!("invalid --hybrid-kernel-url `{url}`: expected http://IP:PORT/...")
+        })?),
+        None => None,
+    };
+    let result = rt.block_on(async {
+        let ping_url = format!("{scheme}://{service_host}:{}/ping", args.base_port);
+        let upload_url = format!("{scheme}://{service_host}:{}/upload", args.base_port);
+
+        let shard_count = dpdk_client.shard_count();
+
+        // 1. Warmup every shard explicitly on Pod A so every shard starts discovery independently.
+        for shard_idx in 0..shard_count {
+            let lease = dpdk_client
+                .checkout_shard(shard_idx)
+                .map_err(|e| format!("warmup shard {shard_idx}: {e}"))?;
+            let resp = lease
+                .get(&ping_url)
+                .map_err(|e| format!("warmup req: {e}"))?
+                .send()
+                .await
+                .map_err(|e| format!("warmup send: {e}"))?;
+            let port_hdr = resp
+                .headers()
+                .get("x-listen-port")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let _ = resp.bytes().await.map_err(|e| format!("warmup body: {e}"))?;
+            if port_hdr != pod_a.port().to_string() {
+                return Err(format!(
+                    "expected warmup on pod-a ({}), got x-listen-port={port_hdr}",
+                    pod_a.port()
+                ));
+            }
+        }
+        if observer.added_count(pod_a) < shard_count {
+            return Err(format!(
+                "observer recorded {} MemberAdded events for pod-a, expected >= {shard_count}",
+                observer.added_count(pod_a)
+            ));
+        }
+
+        // 2. Launch in-flight large upload to Pod A, then roll service to Pod B concurrently.
+        let upload_client = dpdk_client.clone();
+        let upload_pat = pattern_chunk.clone();
+        let upload_url_clone = upload_url.clone();
+        let upload_started = Arc::new(tokio::sync::Notify::new());
+        let upload_started_notify = Arc::clone(&upload_started);
+        let upload_done = Arc::new(AtomicBool::new(false));
+        let upload_done_flag = Arc::clone(&upload_done);
+        let in_flight_upload = tokio::spawn(async move {
+            let lease = upload_client
+                .checkout()
+                .map_err(|e| format!("checkout for upload: {e}"))?;
+            let body = StreamingBody::new(PatternBody::new(total_bytes, upload_pat));
+            upload_started_notify.notify_one();
+            let resp = lease
+                .post(&upload_url_clone)
+                .map_err(|e| format!("upload req: {e}"))?
+                .body_stream(body)
+                .send()
+                .await
+                .map_err(|e| format!("upload send: {e}"))?;
+            let status = resp.status();
+            let port_hdr = resp
+                .headers()
+                .get("x-listen-port")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let resp_body = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("upload body: {e}"))?;
+            upload_done_flag.store(true, Ordering::Release);
+            Ok::<_, String>((status, port_hdr, resp_body))
+        });
+
+        upload_started.notified().await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let rolled_while_in_flight = !upload_done.load(Ordering::Acquire);
+        if !rolled_while_in_flight {
+            return Err(
+                "upload finished before rolling update ran; increase --size-mb or --server-delay-q0-ms"
+                    .to_owned(),
+            );
+        }
+        directory
+            .replace_service_with_ttl(
+                &service_host,
+                [DpdkEndpoint::dpdk(pod_b)],
+                Some(Duration::from_millis(50)),
+            )
+            .map_err(|e| format!("roll to pod-b: {e}"))?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while observer.removed_count(pod_a) < shard_count
+            || observer.added_count(pod_b) < shard_count
+        {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for all {shard_count} shards to roll (removed={}, added={})",
+                    observer.removed_count(pod_a),
+                    observer.added_count(pod_b)
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 3. New requests after MemberRemoved must land exclusively on Pod B.
+        for _ in 0..6 {
+            let resp = dpdk_client
+                .get(&ping_url)
+                .map_err(|e| format!("post-roll req: {e}"))?
+                .send()
+                .await
+                .map_err(|e| format!("post-roll send: {e}"))?;
+            let port_hdr = resp
+                .headers()
+                .get("x-listen-port")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let _ = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("post-roll body: {e}"))?;
+            if port_hdr != pod_b.port().to_string() {
+                return Err(format!(
+                    "expected post-roll traffic on pod-b ({}), got x-listen-port={port_hdr}",
+                    pod_b.port()
+                ));
+            }
+        }
+
+        // 4. Verify in-flight large upload on Pod A drained with 200 OK and verified payload.
+        let (up_status, up_port, up_body) = in_flight_upload
+            .await
+            .map_err(|e| format!("join in-flight upload: {e}"))??;
+        let expected_summary = format!("ok=true bytes={total_bytes}");
+        if up_status != StatusCode::OK
+            || up_port != pod_a.port().to_string()
+            || up_body.as_ref() != expected_summary.as_bytes()
+        {
+            return Err(format!(
+                "in-flight upload drain failed: status={up_status} port={up_port} expected_port={} body={}",
+                pod_a.port(),
+                String::from_utf8_lossy(&up_body)
+            ));
+        }
+
+        // 5. Optional mixed DPDK + kernel service and kill-switch graceful rotation.
+        let mut mixed_dpdk = 0usize;
+        let mut mixed_kernel = 0usize;
+        let mut rotated_shards = 0usize;
+        if let Some(kaddr) = kernel_addr {
+            directory
+                .replace_service_with_ttl(
+                    &service_host,
+                    [DpdkEndpoint::dpdk(pod_b), DpdkEndpoint::kernel(kaddr)],
+                    Some(Duration::from_millis(50)),
+                )
+                .map_err(|e| format!("set mixed endpoints: {e}"))?;
+            let mix_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while (mixed_dpdk == 0 || mixed_kernel == 0)
+                && tokio::time::Instant::now() < mix_deadline
+            {
+                let resp = dpdk_client
+                    .get(&ping_url)
+                    .map_err(|e| format!("mixed req: {e}"))?
+                    .send()
+                    .await
+                    .map_err(|e| format!("mixed send: {e}"))?;
+                let path = resp
+                    .headers()
+                    .get("x-path")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let _ = resp.bytes().await.map_err(|e| format!("mixed body: {e}"))?;
+                if path == "dpdk-tcp" {
+                    mixed_dpdk += 1;
+                } else if path == "kernel-tcp" {
+                    mixed_kernel += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            if mixed_dpdk == 0 || mixed_kernel == 0 {
+                return Err(format!(
+                    "mixed service did not balance both paths: dpdk={mixed_dpdk} kernel={mixed_kernel}"
+                ));
+            }
+
+            // Keep `kaddr` explicitly tagged as `EndpointTransport::Dpdk` so this proves
+            // `set_dpdk_enabled(false)` itself overrides DPDK routing onto the OS kernel path.
+            directory.set_dpdk_enabled(false);
+            directory
+                .replace_service_with_ttl(
+                    &service_host,
+                    [DpdkEndpoint::dpdk(kaddr)],
+                    Some(Duration::from_millis(50)),
+                )
+                .map_err(|e| format!("kill-switch endpoint update: {e}"))?;
+            let rotate_client = dpdk_client.clone();
+            rotated_shards = tokio::task::spawn_blocking(move || rotate_client.rotate_all_shards())
+                .await
+                .map_err(|e| format!("join rotate_all_shards: {e}"))?
+                .map_err(|e| format!("rotate_all_shards: {e}"))?;
+            if rotated_shards != shard_count {
+                return Err(format!(
+                    "expected rotate_all_shards to rotate {shard_count} shards, got {rotated_shards}"
+                ));
+            }
+            let resp = dpdk_client
+                .get(&ping_url)
+                .map_err(|e| format!("kill-switch req: {e}"))?
+                .send()
+                .await
+                .map_err(|e| format!("kill-switch send: {e}"))?;
+            let path = resp
+                .headers()
+                .get("x-path")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let _ = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("kill-switch body: {e}"))?;
+            if path != "kernel-tcp" {
+                return Err(format!(
+                    "expected kernel-tcp after kill-switch rotation, got x-path={path}"
+                ));
+            }
+        }
+
+        let st = dpdk_client.stats();
+        eprintln!(
+            "DISCOVERY_DRAIN_SUMMARY proto={} workers={} in_flight_upload_mb={} in_flight_port={} \
+             rolled_while_in_flight={} mixed_dpdk={} mixed_kernel={} rotated_shards={} \
+             observer_events={} dpdk_connects={} kernel_connects={} rehashes={}",
+            args.proto.as_str(),
+            args.workers,
+            args.size_mb,
+            up_port,
+            rolled_while_in_flight,
+            mixed_dpdk,
+            mixed_kernel,
+            rotated_shards,
+            observer.count(),
+            st.total_dpdk_connects,
+            st.total_kernel_connects,
+            st.total_rehashes,
+        );
+        Ok::<(), String>(())
+    });
+
+    drop(rt);
+    dpdk_client.shutdown();
+
+    let active_flows = env.port.active_flow_count();
+    if let Ok(stats) = env.port.stats() {
+        eprintln!(
+            "CLIENT_STATS rx_pkts={} tx_pkts={} rx_bytes={} tx_bytes={} \
+             imissed={} ierrors={} oerrors={} rx_nombuf={} active_flows={}",
+            stats.ipackets,
+            stats.opackets,
+            stats.ibytes,
+            stats.obytes,
+            stats.imissed,
+            stats.ierrors,
+            stats.oerrors,
+            stats.rx_nombuf,
+            active_flows
+        );
+    }
+    if active_flows != 0 {
+        return Err(format!(
+            "rte_flow leak detected after discovery-drain shutdown: active_flows={active_flows}"
+        ));
+    }
+
+    result
+}
+
+fn run_work_stealing_client(env: DpdkClientRunEnv<'_>) -> Result<(), String> {
     let args = env.args;
     let peer_ip = env.peer_ip;
     let slices = split_port_range(args.client_port_start..=args.client_port_end, args.workers)
@@ -2840,7 +3289,9 @@ fn run_work_stealing_client(env: WorkStealingClientEnv<'_>) -> Result<(), String
         match args.workload {
             Workload::WsUpload => execute_ws_upload(&params, &dpdk_client).await,
             Workload::ChunkDownload => execute_chunk_download(&params, &dpdk_client).await,
-            Workload::Upload => Err("unexpected upload workload in work-stealing runner".into()),
+            Workload::Upload | Workload::DiscoveryDrain => {
+                Err("unexpected workload in work-stealing runner".into())
+            }
         }
     });
 
@@ -2872,7 +3323,7 @@ fn run_work_stealing_client(env: WorkStealingClientEnv<'_>) -> Result<(), String
 fn run_client(args: Args) -> Result<(), String> {
     if args.workload != Workload::Upload && args.proto == Proto::Ws {
         return Err(
-            "--proto ws is not supported with --workload ws-upload or chunk-download".into(),
+            "--proto ws is not supported with --workload ws-upload, chunk-download, or discovery-drain".into(),
         );
     }
     if args.workload == Workload::Upload
@@ -2897,8 +3348,19 @@ fn run_client(args: Args) -> Result<(), String> {
         PollMode::default()
     };
 
+    if args.workload == Workload::DiscoveryDrain {
+        return run_discovery_drain_client(DpdkClientRunEnv {
+            args: &args,
+            peer_ip,
+            port: &port,
+            neighbors: &neighbors,
+            client_tls,
+            dpdk_cidr,
+            poll_mode,
+        });
+    }
     if args.workload != Workload::Upload {
-        return run_work_stealing_client(WorkStealingClientEnv {
+        return run_work_stealing_client(DpdkClientRunEnv {
             args: &args,
             peer_ip,
             port: &port,
@@ -3152,7 +3614,7 @@ fn run_client(args: Args) -> Result<(), String> {
 fn run_kernel_client(args: Args) -> Result<(), String> {
     if args.workload != Workload::Upload {
         return Err(
-            "--workload ws-upload and chunk-download are supported only with the `client` role"
+            "--workload ws-upload, chunk-download, and discovery-drain are supported only with the `client` role"
                 .to_owned(),
         );
     }

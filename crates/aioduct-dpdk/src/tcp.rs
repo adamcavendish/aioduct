@@ -14,18 +14,9 @@ use aioduct_dpdk_net::{DpdkTcpStream, TcpConnStats};
 use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::config::Ipv4Cidr;
-use crate::hybrid::matches_dpdk_target;
+use crate::discovery::{DpdkEndpointDirectory, to_ipv4_socket_addr};
+use crate::hybrid::RouteMatcher;
 use crate::worker::{ConnectTcpReply, TcpConnId, WorkerHandle};
-
-fn to_ipv4_socket_addr(addr: SocketAddr) -> Option<SocketAddrV4> {
-    match addr {
-        SocketAddr::V4(v4) => Some(v4),
-        SocketAddr::V6(v6) => v6
-            .ip()
-            .to_ipv4_mapped()
-            .map(|ip4| SocketAddrV4::new(ip4, v6.port())),
-    }
-}
 
 /// Connected DPDK user-space TCP stream paired with its [`TransportLifetime`] disposal authority.
 ///
@@ -458,18 +449,15 @@ impl<K: SocketConfig> SocketConfig for HybridTcpStream<K> {
     }
 }
 
-pub(crate) type RoutePredicate = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
-
 struct HybridTcpShared {
-    dpdk_cidrs: Box<[Ipv4Cidr]>,
-    route_predicate: Option<RoutePredicate>,
+    route: RouteMatcher,
     dpdk_connects: AtomicUsize,
     kernel_connects: AtomicUsize,
 }
 
-/// Dual-path TCP connector routing matching IPv4 CIDRs (or a custom endpoint predicate) through
-/// DPDK and transparently falling back to a kernel connector `K` for all other destinations
-/// (including IPv6, loopback, and DNS).
+/// Dual-path TCP connector routing matching IPv4 CIDRs, a [`DpdkEndpointDirectory`], or a custom
+/// endpoint predicate through DPDK and transparently falling back to a kernel connector `K` for
+/// all other destinations (including IPv6, loopback, and DNS).
 ///
 /// Implements [`ConnectorSend`] when `K: ConnectorSend` and [`ConnectorLocal`] when `K: ConnectorLocal`,
 /// enabling a single [`aioduct::HttpEngine`] to serve both DPDK data-plane pods and standard OS
@@ -485,8 +473,7 @@ impl<K> fmt::Debug for HybridTcpConnector<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HybridTcpConnector")
             .field("dpdk", &self.dpdk)
-            .field("dpdk_cidrs", &self.shared.dpdk_cidrs)
-            .field("has_predicate", &self.shared.route_predicate.is_some())
+            .field("route", &self.shared.route)
             .field("dpdk_connects", &self.dpdk_connects())
             .field("kernel_connects", &self.kernel_connects())
             .finish()
@@ -497,16 +484,7 @@ impl<K> HybridTcpConnector<K> {
     /// Create a hybrid TCP connector pairing `worker` (for `dpdk_cidrs`) with `kernel` fallback.
     #[must_use]
     pub fn new(worker: WorkerHandle, kernel: K, dpdk_cidrs: Vec<Ipv4Cidr>) -> Self {
-        Self {
-            dpdk: DpdkTcpConnector::new(worker),
-            kernel,
-            shared: Arc::new(HybridTcpShared {
-                dpdk_cidrs: dpdk_cidrs.into_boxed_slice(),
-                route_predicate: None,
-                dpdk_connects: AtomicUsize::new(0),
-                kernel_connects: AtomicUsize::new(0),
-            }),
-        }
+        Self::with_route_matcher(worker, kernel, RouteMatcher::Cidrs(Arc::from(dpdk_cidrs)))
     }
 
     /// Create a hybrid TCP connector using a per-endpoint `predicate` (for example from dynamic
@@ -517,20 +495,25 @@ impl<K> HybridTcpConnector<K> {
     where
         F: Fn(SocketAddr) -> bool + Send + Sync + 'static,
     {
-        Self::with_shared_predicate(worker, kernel, Arc::new(predicate))
+        Self::with_route_matcher(worker, kernel, RouteMatcher::Predicate(Arc::new(predicate)))
     }
 
-    pub(crate) fn with_shared_predicate(
+    /// Create a hybrid TCP connector backed by a live [`DpdkEndpointDirectory`].
+    #[must_use]
+    pub fn with_directory(
         worker: WorkerHandle,
         kernel: K,
-        predicate: RoutePredicate,
+        directory: DpdkEndpointDirectory,
     ) -> Self {
+        Self::with_route_matcher(worker, kernel, RouteMatcher::Directory(directory))
+    }
+
+    pub(crate) fn with_route_matcher(worker: WorkerHandle, kernel: K, route: RouteMatcher) -> Self {
         Self {
             dpdk: DpdkTcpConnector::new(worker),
             kernel,
             shared: Arc::new(HybridTcpShared {
-                dpdk_cidrs: Box::default(),
-                route_predicate: Some(predicate),
+                route,
                 dpdk_connects: AtomicUsize::new(0),
                 kernel_connects: AtomicUsize::new(0),
             }),
@@ -538,11 +521,7 @@ impl<K> HybridTcpConnector<K> {
     }
 
     fn should_use_dpdk(&self, addr: SocketAddr) -> bool {
-        if let Some(predicate) = &self.shared.route_predicate {
-            to_ipv4_socket_addr(addr).is_some() && predicate(addr)
-        } else {
-            matches_dpdk_target(addr, &self.shared.dpdk_cidrs)
-        }
+        self.shared.route.matches(addr)
     }
 
     /// Return the total number of connection attempts routed to the DPDK TCP path.
