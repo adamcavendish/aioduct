@@ -7,7 +7,7 @@ use super::DEFAULT_FUZZ_DIR;
 /// Root export facades (`crates/<crate>/src/__fuzz.rs`) are tracked separately
 /// so adding thin `pub use` re-exports does not trip the per-shim limit.
 const EXPORT_ROOT_MAX_LINES: usize = 600;
-const EXPORT_ROOT_FILES: &[&str] = &[
+pub(super) const EXPORT_ROOT_FILES: &[&str] = &[
     "crates/aioduct/src/__fuzz.rs",
     "crates/aioduct-cli/src/__fuzz.rs",
 ];
@@ -212,7 +212,11 @@ pub(crate) fn run_check_layout(cli: CheckLayoutArgs) -> Result<(), String> {
         print_budget_report(&measured, &DEFAULT_BUDGETS);
     }
 
-    let violations = validate_layout(&measured, &DEFAULT_BUDGETS);
+    let mut violations = validate_layout(&measured, &DEFAULT_BUDGETS);
+    violations.extend(super::visibility::verify_fuzz_visibility(
+        &repo_root,
+        DEFAULT_BUDGETS.export_root_files,
+    )?);
     if !violations.is_empty() {
         return Err(format!(
             "fuzz layout check failed ({} issue(s)):\n{}",
@@ -484,7 +488,7 @@ fn print_budget_report(measured: &MeasuredLayout, budgets: &LayoutBudgets<'_>) {
     println!("];");
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(super) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries =
         fs::read_dir(dir).map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
     for entry in entries {
@@ -500,7 +504,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-fn rel_path_string(repo_root: &Path, path: &Path) -> Result<String, String> {
+pub(super) fn rel_path_string(repo_root: &Path, path: &Path) -> Result<String, String> {
     let rel = if repo_root == Path::new(".") {
         path.strip_prefix(".").unwrap_or(path)
     } else {

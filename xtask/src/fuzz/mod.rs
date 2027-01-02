@@ -2,6 +2,7 @@ mod coverage;
 mod issue;
 mod layout;
 mod report;
+mod visibility;
 mod workflow_paths;
 
 use std::collections::{BTreeMap, BTreeSet};
