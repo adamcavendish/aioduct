@@ -8,15 +8,15 @@
 //!   keep-alive, RFC 8484 over RFC 9114 multiplexed DoH3 connection reuse,
 //!   RFC 9250 §4.2 / §4.4 multiplexed DoQ connection reuse, and RFC 7766
 //!   §6.2 / §7 & RFC 7858 §3.4 pipelined DoT and TCP connection reuse.
-//!   - `TokioRuntime` buckets are scoped by `tokio::runtime::Id` with a
+//!   - `TokioRuntime` buckets are scoped by `TokioRuntimeId` with a
 //!     per-runtime drop sentinel so distinct `BlockingTokioClient` sessions or
 //!     Tokio runtimes never cross-pollinate or hang.
 //!   - `SmolRuntime` uses a resolver-owned `Send + Sync` bucket torn down
 //!     immediately via [`ShutdownSignal`] when [`DnsConnPool`] drops.
 //!   - `CompioRuntime` (`!Send`) uses a thread-local bucket keyed by
-//!     `(resolver_id, runtime_waker)` with a per-runtime drop sentinel so
-//!     `!Send` sockets stay strictly on their owning `compio_runtime::Runtime`
-//!     and drop synchronously when that runtime drops.
+//!     `(resolver_id, CompioRuntimeScope)` with a per-runtime drop sentinel so
+//!     `!Send` sockets stay strictly on their owning Compio runtime and drop
+//!     synchronously when that runtime drops.
 //! - **Custom `RuntimeCompletion` runtimes (`AsyncIoTransport<R>`)**:
 //!   zero-background-task idle keep-alive reuse for TCP, DoT, DoH HTTP/1.1,
 //!   and inline DoH HTTP/2 keyed by `TypeId::of::<R>()` with idle expiration
@@ -67,8 +67,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(feature = "tokio")]
 use std::sync::Weak;
-#[cfg(feature = "compio")]
-use std::task::Waker;
 use std::time::{Duration, Instant};
 
 #[cfg(all(
@@ -104,7 +102,7 @@ use self::doh3::{Doh3MuxDriver, Doh3MuxHandle, Doh3SendOutcome, connect_doh3, ne
 ))]
 use self::doq::{DoqMuxDriver, DoqMuxHandle, DoqSendOutcome, connect_doq, new_doq_mux};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-use self::framed::new_framed_mux;
+use self::framed::{FramedMuxDriver, new_framed_mux};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 use self::framed::{FramedMuxHandle, FramedSendOutcome};
 #[cfg(feature = "compio")]
@@ -222,6 +220,12 @@ use crate::dns::proto::pool::{
 };
 use crate::dns::proto::pool::{IdlePoolBucket, InlineKeepAliveAttemptPolicy, RetryAction};
 use crate::runtime::RuntimeCompletion;
+#[cfg(feature = "compio")]
+use crate::runtime::compio_rt::CompioRuntimeScope;
+#[cfg(feature = "tokio")]
+use crate::runtime::tokio_rt::{TokioRuntimeId, TokioRuntimeScope};
+#[cfg(feature = "smol")]
+use crate::runtime::{RuntimePoll, SmolRuntime};
 #[cfg(any(feature = "dot", feature = "doh"))]
 use crate::tls::TlsStream;
 
@@ -278,12 +282,11 @@ impl Doh3ServerKey {
 }
 
 #[cfg(feature = "tokio")]
-type TokioStream = crate::runtime::tokio_rt::TokioIo<tokio::net::TcpStream>;
+type TokioStream = <super::transport::TokioTransport as DnsTransport>::TcpStream;
 #[cfg(feature = "smol")]
-type SmolStream = crate::runtime::smol_rt::SmolIo<smol::net::TcpStream>;
+type SmolStream = <super::transport::SmolTransport as DnsTransport>::TcpStream;
 #[cfg(feature = "compio")]
-type CompioStream =
-    crate::runtime::compio_rt::CompioIo<compio_runtime::fd::PollFd<compio_net::SocketWithState>>;
+type CompioStream = <super::transport::CompioTransport as DnsTransport>::TcpStream;
 
 // ── Per-runtime connection bucket (shared by Tokio, Smol, and Compio) ────────
 
@@ -643,12 +646,18 @@ where
 }
 
 /// Target upstream server address, SNI, and TLS configuration for a pooled
-/// RFC 9250 DoQ exchange.
-#[cfg(all(
-    feature = "doq",
-    any(feature = "tokio", feature = "smol", feature = "compio", test)
+/// DoT or RFC 9250 DoQ exchange.
+#[cfg(any(
+    all(
+        feature = "dot",
+        any(feature = "tokio", feature = "smol", feature = "compio")
+    ),
+    all(
+        feature = "doq",
+        any(feature = "tokio", feature = "smol", feature = "compio", test)
+    )
 ))]
-struct DoqPoolTarget<'a> {
+struct TlsPoolTarget<'a> {
     server: SocketAddr,
     tls_server_name: &'a ValidatedTlsServerName,
     tls_config: &'a DnsTlsConfig,
@@ -664,7 +673,7 @@ struct DoqPoolTarget<'a> {
 ))]
 async fn execute_pooled_doq<BucketStream, T, Spawner>(
     bucket: &Spawner::Bucket,
-    target: DoqPoolTarget<'_>,
+    target: TlsPoolTarget<'_>,
     framed_query: Bytes,
     config: DnsPoolConfig,
     shutdown: &Arc<ShutdownSignal>,
@@ -947,7 +956,7 @@ where
 // ── Per-resolver DnsConnPool (Send + Sync + 'static) ─────────────────────────
 
 #[cfg(feature = "tokio")]
-type TokioBucketsMap = HashMap<tokio::runtime::Id, Arc<Mutex<RuntimeBucket<TokioStream>>>>;
+type TokioBucketsMap = HashMap<TokioRuntimeId, Arc<Mutex<RuntimeBucket<TokioStream>>>>;
 
 /// Resolver-owned connection pool shared across lookups on [`DnsResolver`].
 ///
@@ -989,14 +998,9 @@ impl DnsConnPool {
     }
 
     #[cfg(feature = "tokio")]
-    fn tokio_bucket(
-        &self,
-    ) -> Option<(
-        tokio::runtime::Handle,
-        Arc<Mutex<RuntimeBucket<TokioStream>>>,
-    )> {
-        let handle = tokio::runtime::Handle::try_current().ok()?;
-        let rt_id = handle.id();
+    fn tokio_bucket(&self) -> Option<(TokioRuntimeScope, Arc<Mutex<RuntimeBucket<TokioStream>>>)> {
+        let scope = TokioRuntimeScope::try_current()?;
+        let rt_id = scope.id();
         let (bucket, is_new) = {
             let mut map = self.tokio_buckets.lock();
             if let Some(existing) = map.get(&rt_id) {
@@ -1016,7 +1020,7 @@ impl DnsConnPool {
             // before its first poll.
             struct TokioBucketSentinel {
                 weak_map: Weak<Mutex<TokioBucketsMap>>,
-                rt_id: tokio::runtime::Id,
+                rt_id: TokioRuntimeId,
             }
             impl Drop for TokioBucketSentinel {
                 fn drop(&mut self) {
@@ -1032,7 +1036,7 @@ impl DnsConnPool {
                 rt_id,
             };
             let sub = sync::ShutdownSubscription::new(Arc::clone(&self.shutdown));
-            handle.spawn(async move {
+            scope.spawn(async move {
                 let _sentinel = sentinel;
                 std::future::poll_fn(|cx| {
                     if sub.poll_triggered(cx) {
@@ -1044,7 +1048,7 @@ impl DnsConnPool {
                 .await;
             });
         }
-        Some((handle, bucket))
+        Some((scope, bucket))
     }
 
     fn async_io_bucket<R: 'static>(&self) -> Arc<Mutex<InlineKeepAliveBucket<AsyncIoTcpStream>>> {
@@ -1079,11 +1083,14 @@ impl Drop for DnsConnPool {
 // ── Compio thread-local !Send pool ───────────────────────────────────────────
 
 #[cfg(feature = "compio")]
+type CompioBucket = Rc<RefCell<RuntimeBucket<CompioStream>>>;
+
+#[cfg(feature = "compio")]
 struct CompioPoolEntry {
     resolver_id: u64,
     shutdown: Arc<ShutdownSignal>,
-    runtime_waker: Waker,
-    bucket: Rc<RefCell<RuntimeBucket<CompioStream>>>,
+    runtime_scope: CompioRuntimeScope,
+    bucket: CompioBucket,
 }
 
 #[cfg(feature = "compio")]
@@ -1092,8 +1099,8 @@ thread_local! {
 }
 
 #[cfg(feature = "compio")]
-fn compio_bucket(pool: &DnsConnPool) -> Option<Rc<RefCell<RuntimeBucket<CompioStream>>>> {
-    let current_waker = compio_runtime::Runtime::try_with_current(|rt| rt.waker()).ok()?;
+fn compio_bucket(pool: &DnsConnPool) -> Option<(CompioRuntimeScope, CompioBucket)> {
+    let current_scope = CompioRuntimeScope::try_current()?;
     let resolver_id = pool.resolver_id;
 
     let (bucket, is_new, pruned) = COMPIO_POOLS.with(|cell| {
@@ -1107,17 +1114,16 @@ fn compio_bucket(pool: &DnsConnPool) -> Option<Rc<RefCell<RuntimeBucket<CompioSt
                 idx += 1;
             }
         }
-        if let Some(found) = entries
-            .iter()
-            .find(|e| e.resolver_id == resolver_id && e.runtime_waker.will_wake(&current_waker))
-        {
+        if let Some(found) = entries.iter().find(|e| {
+            e.resolver_id == resolver_id && e.runtime_scope.is_same_runtime(&current_scope)
+        }) {
             return (Rc::clone(&found.bucket), false, pruned);
         }
         let fresh = Rc::new(RefCell::new(RuntimeBucket::new()));
         entries.push(CompioPoolEntry {
             resolver_id,
             shutdown: Arc::clone(&pool.shutdown),
-            runtime_waker: current_waker.clone(),
+            runtime_scope: current_scope.clone(),
             bucket: Rc::clone(&fresh),
         });
         (fresh, true, pruned)
@@ -1126,15 +1132,16 @@ fn compio_bucket(pool: &DnsConnPool) -> Option<Rc<RefCell<RuntimeBucket<CompioSt
 
     if is_new {
         // Spawn one lightweight sentinel on the current Compio runtime.
-        // Because neither `CompioPoolEntry` nor this sentinel holds a
-        // `compio_runtime::Runtime` clone, `Runtime::drop` clears the executor
-        // synchronously and drops this sentinel on this exact thread, removing
-        // all buckets and sockets belonging to this runtime immediately.
-        // Construct `CompioBucketSentinel` outside `async move` so it lives in
-        // State 0 and runs `Drop` even if the spawned task is dropped unpolled.
+        // Because `CompioRuntimeScope` holds only a runtime `Waker` (never a
+        // cloned runtime handle), dropping the owning runtime clears its
+        // executor synchronously and drops this sentinel on this exact thread,
+        // removing all buckets and sockets belonging to this runtime
+        // immediately. Construct `CompioBucketSentinel` outside `async move`
+        // so it lives in State 0 and runs `Drop` even if the spawned task is
+        // dropped unpolled.
         struct CompioBucketSentinel {
             resolver_id: u64,
-            runtime_waker: Waker,
+            runtime_scope: CompioRuntimeScope,
         }
         impl Drop for CompioBucketSentinel {
             fn drop(&mut self) {
@@ -1145,7 +1152,7 @@ fn compio_bucket(pool: &DnsConnPool) -> Option<Rc<RefCell<RuntimeBucket<CompioSt
                         };
                         let pos = entries.iter().position(|e| {
                             e.resolver_id == self.resolver_id
-                                && e.runtime_waker.will_wake(&self.runtime_waker)
+                                && e.runtime_scope.is_same_runtime(&self.runtime_scope)
                         })?;
                         Some(entries.swap_remove(pos))
                     })
@@ -1156,10 +1163,10 @@ fn compio_bucket(pool: &DnsConnPool) -> Option<Rc<RefCell<RuntimeBucket<CompioSt
         }
         let sentinel = CompioBucketSentinel {
             resolver_id,
-            runtime_waker: current_waker,
+            runtime_scope: current_scope.clone(),
         };
         let sub = sync::ShutdownSubscription::new(Arc::clone(&pool.shutdown));
-        compio_runtime::spawn(async move {
+        current_scope.spawn_local(async move {
             let _sentinel = sentinel;
             std::future::poll_fn(|cx| {
                 if sub.poll_triggered(cx) {
@@ -1169,11 +1176,10 @@ fn compio_bucket(pool: &DnsConnPool) -> Option<Rc<RefCell<RuntimeBucket<CompioSt
                 }
             })
             .await;
-        })
-        .detach();
+        });
     }
 
-    Some(bucket)
+    Some((current_scope, bucket))
 }
 
 // ── Shared framed TCP/DoT helpers (deduplicated across Tokio/Smol/Compio) ───
@@ -1656,17 +1662,122 @@ where
     }
 }
 
-// ── Per-runtime Spawner adapters & public-internal entrypoints ───────────────
+// ── Runtime-isolated Spawner adapters & pooled protocol entrypoints ─────────
 
-#[cfg(feature = "tokio")]
-struct TokioFramedSpawner(tokio::runtime::Handle);
-
-#[cfg(feature = "tokio")]
-impl<S> FramedMuxSpawner<TokioStream, S, super::transport::TokioTransport> for TokioFramedSpawner
+/// Pair a new [`FramedMuxHandle`] + [`FramedMuxDriver`] with bucket eviction
+/// wiring and install the handle into `bucket` BEFORE the caller spawns
+/// `driver.run()`.
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+fn create_and_install_framed_mux<BucketStream, S, T, B>(
+    stream: S,
+    bucket: &B,
+    key: &FramedServerKey,
+    idle_timeout: Duration,
+    config: DnsPoolConfig,
+    shutdown: Arc<ShutdownSignal>,
+) -> (
+    FramedMuxHandle,
+    FramedMuxDriver<S, T, impl FnOnce(u64) + 'static>,
+)
 where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    T: DnsTransport,
+    B: BucketAccess<BucketStream>,
+{
+    let evict_bucket = bucket.clone_access();
+    let evict_key = key.clone();
+    let (handle, driver) = new_framed_mux::<S, T, _>(
+        stream,
+        idle_timeout,
+        config.max_in_flight_per_conn,
+        shutdown,
+        move |conn_id| evict_framed_id(&evict_bucket, &evict_key, conn_id),
+    );
+    install_framed_handle(bucket, key, handle.clone(), config);
+    (handle, driver)
+}
+
+/// Complete the HTTP/2 client handshake, claim the initial stream guard, wire
+/// bucket eviction, and install the [`PooledH2Handle`] into `bucket` BEFORE the
+/// caller spawns the returned background driver future.
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
+async fn handshake_and_install_doh_h2<T, B>(
+    tls_stream: TlsStream<T::TcpStream>,
+    bucket: &B,
+    key: &DohServerKey,
+    config: DnsPoolConfig,
+    shutdown: Arc<ShutdownSignal>,
+) -> Result<
+    (
+        PooledH2Handle,
+        ActiveStreamGuard<T>,
+        impl Future<Output = ()> + 'static,
+    ),
+    DnsError,
+>
+where
+    T: DnsTransport,
+    B: BucketAccess<T::TcpStream>,
+{
+    let evict_bucket = bucket.clone_access();
+    let evict_key = key.clone();
+    let (h2, driver) = handshake_pooled_h2::<_, T, _>(
+        tls_stream,
+        config.encrypted_idle_timeout,
+        shutdown,
+        move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
+    )
+    .await?;
+    let active = h2.enter_initial_stream::<T>();
+    install_h2_handle::<_, T, _>(bucket, key, h2.clone(), config);
+    Ok((h2, active, driver))
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+trait SendRuntimeSpawner {
+    type Transport: DnsTransport<TcpStream: Send, Sleep: Send>;
+
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F);
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+type SendStream<Sp> = <<Sp as SendRuntimeSpawner>::Transport as DnsTransport>::TcpStream;
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+type SendBucket<Sp> = Arc<Mutex<RuntimeBucket<SendStream<Sp>>>>;
+
+#[cfg(feature = "tokio")]
+impl SendRuntimeSpawner for TokioRuntimeScope {
+    type Transport = super::transport::TokioTransport;
+
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F) {
+        TokioRuntimeScope::spawn(self, future);
+    }
+}
+
+#[cfg(feature = "smol")]
+impl SendRuntimeSpawner for SmolRuntime {
+    type Transport = super::transport::SmolTransport;
+
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F) {
+        <SmolRuntime as RuntimePoll>::spawn_send(future);
+    }
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+struct SendPoolSpawner<Sp: SendRuntimeSpawner>(Sp);
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+impl<Sp, S> FramedMuxSpawner<SendStream<Sp>, S, Sp::Transport> for SendPoolSpawner<Sp>
+where
+    Sp: SendRuntimeSpawner,
     S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
-    type Bucket = Arc<Mutex<RuntimeBucket<TokioStream>>>;
+    type Bucket = SendBucket<Sp>;
 
     fn install_and_spawn(
         &mut self,
@@ -1677,31 +1788,125 @@ where
         config: DnsPoolConfig,
         shutdown: Arc<ShutdownSignal>,
     ) -> FramedMuxHandle {
-        let evict_bucket = Arc::clone(bucket);
-        let evict_key = key.clone();
-        let (handle, driver) = new_framed_mux::<S, super::transport::TokioTransport, _>(
+        let (handle, driver) = create_and_install_framed_mux::<_, _, Sp::Transport, _>(
             stream,
+            bucket,
+            key,
             idle_timeout,
-            config.max_in_flight_per_conn,
+            config,
             shutdown,
-            move |conn_id| evict_framed_id(&evict_bucket, &evict_key, conn_id),
         );
-        install_framed_handle(bucket, key, handle.clone(), config);
         self.0.spawn(driver.run());
         handle
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "doh"))]
-struct TokioDohSpawner(tokio::runtime::Handle);
-
-#[cfg(all(feature = "tokio", feature = "doh"))]
-impl DohH2Spawner<super::transport::TokioTransport> for TokioDohSpawner {
-    type Bucket = Arc<Mutex<RuntimeBucket<TokioStream>>>;
+#[cfg(all(any(feature = "tokio", feature = "smol"), feature = "doh"))]
+impl<Sp: SendRuntimeSpawner> DohH2Spawner<Sp::Transport> for SendPoolSpawner<Sp> {
+    type Bucket = SendBucket<Sp>;
 
     async fn handshake_install_and_spawn(
         &self,
-        tls_stream: TlsStream<TokioStream>,
+        tls_stream: TlsStream<SendStream<Sp>>,
+        bucket: &Self::Bucket,
+        key: &DohServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> Result<(PooledH2Handle, ActiveStreamGuard<Sp::Transport>), DnsError> {
+        let (h2, active, driver) = handshake_and_install_doh_h2::<Sp::Transport, _>(
+            tls_stream, bucket, key, config, shutdown,
+        )
+        .await?;
+        self.0.spawn(driver);
+        Ok((h2, active))
+    }
+}
+
+// `DnsTransport::udp_send` and `udp_recv` intentionally omit `+ Send` on their
+// RPITIT futures so `!Send` `CompioTransport` implements the same trait.
+// Rust cannot prove `DoqMuxDriver::run()` / `Doh3MuxDriver::run()` is `Send`
+// for a generic `T: DnsTransport`, so `QuicMuxSpawner` is monomorphized per
+// concrete `Send` runtime spawner here.
+#[cfg(all(
+    any(feature = "tokio", feature = "smol"),
+    any(feature = "doq", feature = "doh3")
+))]
+macro_rules! impl_send_quic_spawner {
+    ($spawner:ty, $key:ty, $create_fn:ident) => {
+        impl QuicMuxSpawner<SendStream<$spawner>, <$spawner as SendRuntimeSpawner>::Transport, $key>
+            for SendPoolSpawner<$spawner>
+        {
+            type Bucket = SendBucket<$spawner>;
+
+            fn install_and_spawn(
+                &mut self,
+                established: EstablishedDnsQuic<<$spawner as SendRuntimeSpawner>::Transport>,
+                bucket: &Self::Bucket,
+                key: &$key,
+                config: DnsPoolConfig,
+                shutdown: Arc<ShutdownSignal>,
+            ) -> <$key as QuicPoolKey<SendStream<$spawner>>>::Handle {
+                let (handle, driver) = $create_fn(established, bucket, key, config, shutdown);
+                self.0.spawn(driver.run());
+                handle
+            }
+        }
+    };
+}
+
+#[cfg(all(feature = "tokio", feature = "doq"))]
+impl_send_quic_spawner!(TokioRuntimeScope, DoqServerKey, create_and_install_doq_mux);
+
+#[cfg(all(feature = "tokio", feature = "doh3"))]
+impl_send_quic_spawner!(
+    TokioRuntimeScope,
+    Doh3ServerKey,
+    create_and_install_doh3_mux
+);
+
+#[cfg(all(feature = "smol", feature = "doq"))]
+impl_send_quic_spawner!(SmolRuntime, DoqServerKey, create_and_install_doq_mux);
+
+#[cfg(all(feature = "smol", feature = "doh3"))]
+impl_send_quic_spawner!(SmolRuntime, Doh3ServerKey, create_and_install_doh3_mux);
+
+#[cfg(feature = "compio")]
+struct CompioPoolSpawner(CompioRuntimeScope);
+
+#[cfg(feature = "compio")]
+impl<S> FramedMuxSpawner<CompioStream, S, super::transport::CompioTransport> for CompioPoolSpawner
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    type Bucket = CompioBucket;
+
+    fn install_and_spawn(
+        &mut self,
+        stream: S,
+        bucket: &Self::Bucket,
+        key: &FramedServerKey,
+        idle_timeout: Duration,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> FramedMuxHandle {
+        let (handle, driver) = create_and_install_framed_mux::<
+            _,
+            _,
+            super::transport::CompioTransport,
+            _,
+        >(stream, bucket, key, idle_timeout, config, shutdown);
+        self.0.spawn_local(driver.run());
+        handle
+    }
+}
+
+#[cfg(all(feature = "compio", feature = "doh"))]
+impl DohH2Spawner<super::transport::CompioTransport> for CompioPoolSpawner {
+    type Bucket = CompioBucket;
+
+    async fn handshake_install_and_spawn(
+        &self,
+        tls_stream: TlsStream<CompioStream>,
         bucket: &Self::Bucket,
         key: &DohServerKey,
         config: DnsPoolConfig,
@@ -1709,29 +1914,130 @@ impl DohH2Spawner<super::transport::TokioTransport> for TokioDohSpawner {
     ) -> Result<
         (
             PooledH2Handle,
-            ActiveStreamGuard<super::transport::TokioTransport>,
+            ActiveStreamGuard<super::transport::CompioTransport>,
         ),
         DnsError,
     > {
-        let evict_bucket = Arc::clone(bucket);
-        let evict_key = key.clone();
-        let (h2, driver) = handshake_pooled_h2::<_, super::transport::TokioTransport, _>(
-            tls_stream,
-            config.encrypted_idle_timeout,
-            shutdown,
-            move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
-        )
+        let (h2, active, driver) = handshake_and_install_doh_h2::<
+            super::transport::CompioTransport,
+            _,
+        >(tls_stream, bucket, key, config, shutdown)
         .await?;
-        let active = h2.enter_initial_stream::<super::transport::TokioTransport>();
-        install_h2_handle::<_, super::transport::TokioTransport, _>(
-            bucket,
-            key,
-            h2.clone(),
-            config,
-        );
-        self.0.spawn(driver);
+        self.0.spawn_local(driver);
         Ok((h2, active))
     }
+}
+
+#[cfg(all(feature = "compio", feature = "doq"))]
+impl QuicMuxSpawner<CompioStream, super::transport::CompioTransport, DoqServerKey>
+    for CompioPoolSpawner
+{
+    type Bucket = CompioBucket;
+
+    fn install_and_spawn(
+        &mut self,
+        established: EstablishedDnsQuic<super::transport::CompioTransport>,
+        bucket: &Self::Bucket,
+        key: &DoqServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> DoqMuxHandle {
+        let (handle, driver) =
+            create_and_install_doq_mux(established, bucket, key, config, shutdown);
+        self.0.spawn_local(driver.run());
+        handle
+    }
+}
+
+#[cfg(all(feature = "compio", feature = "doh3"))]
+impl QuicMuxSpawner<CompioStream, super::transport::CompioTransport, Doh3ServerKey>
+    for CompioPoolSpawner
+{
+    type Bucket = CompioBucket;
+
+    fn install_and_spawn(
+        &mut self,
+        established: EstablishedDnsQuic<super::transport::CompioTransport>,
+        bucket: &Self::Bucket,
+        key: &Doh3ServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> Doh3MuxHandle {
+        let (handle, driver) =
+            create_and_install_doh3_mux(established, bucket, key, config, shutdown);
+        self.0.spawn_local(driver.run());
+        handle
+    }
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+async fn pooled_tcp_exchange<T, Spawner>(
+    pool: &DnsConnPool,
+    bucket: &Spawner::Bucket,
+    server: SocketAddr,
+    query: FramedDnsQuery,
+    spawner: Spawner,
+) -> Result<Vec<u8>, DnsError>
+where
+    T: DnsTransport,
+    Spawner: FramedMuxSpawner<T::TcpStream, T::TcpStream, T>,
+{
+    let key = FramedServerKey {
+        addr: server,
+        tls_server_name: None,
+    };
+    execute_pooled_framed::<T::TcpStream, T::TcpStream, T, _, _, _>(
+        bucket,
+        key,
+        query,
+        pool.config.tcp_idle_timeout,
+        pool.config,
+        &pool.shutdown,
+        || async move { T::tcp_connect(server).await.map_err(map_connect_error) },
+        spawner,
+    )
+    .await
+}
+
+#[cfg(all(
+    feature = "dot",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
+async fn pooled_dot_exchange<T, Spawner>(
+    pool: &DnsConnPool,
+    bucket: &Spawner::Bucket,
+    target: TlsPoolTarget<'_>,
+    query: FramedDnsQuery,
+    spawner: Spawner,
+) -> Result<Vec<u8>, DnsError>
+where
+    T: DnsTransport,
+    Spawner: FramedMuxSpawner<T::TcpStream, TlsStream<T::TcpStream>, T>,
+{
+    let key = FramedServerKey {
+        addr: target.server,
+        tls_server_name: Some(Arc::from(target.tls_server_name.as_str())),
+    };
+    execute_pooled_framed::<T::TcpStream, TlsStream<T::TcpStream>, T, _, _, _>(
+        bucket,
+        key,
+        query,
+        pool.config.encrypted_idle_timeout,
+        pool.config,
+        &pool.shutdown,
+        || async move {
+            let stream = connect_dns_tls::<T>(
+                target.server,
+                target.tls_server_name.to_pki_server_name(),
+                target.tls_config.dot_client_config(),
+            )
+            .await?;
+            verify_dot_alpn(stream.tls_connection().alpn_protocol())?;
+            Ok(stream)
+        },
+        spawner,
+    )
+    .await
 }
 
 #[cfg(feature = "tokio")]
@@ -1740,26 +2046,15 @@ pub(super) async fn tokio_tcp_exchange(
     server: SocketAddr,
     query: FramedDnsQuery,
 ) -> Result<Vec<u8>, DnsError> {
-    let Some((handle, bucket)) = pool.tokio_bucket() else {
+    let Some((scope, bucket)) = pool.tokio_bucket() else {
         return super::transport::TokioTransport::tcp_exchange(server, query).await;
     };
-    let key = FramedServerKey {
-        addr: server,
-        tls_server_name: None,
-    };
-    execute_pooled_framed::<TokioStream, TokioStream, super::transport::TokioTransport, _, _, _>(
+    pooled_tcp_exchange::<super::transport::TokioTransport, _>(
+        pool,
         &bucket,
-        key,
+        server,
         query,
-        pool.config.tcp_idle_timeout,
-        pool.config,
-        &pool.shutdown,
-        || async move {
-            super::transport::TokioTransport::tcp_connect(server)
-                .await
-                .map_err(map_connect_error)
-        },
-        TokioFramedSpawner(handle),
+        SendPoolSpawner(scope),
     )
     .await
 }
@@ -1774,7 +2069,7 @@ pub(super) async fn tokio_dot_exchange(
 ) -> Result<Vec<u8>, DnsError> {
     validate_dot_port(server)?;
     let query = FramedDnsQuery::encode(packet)?;
-    let Some((handle, bucket)) = pool.tokio_bucket() else {
+    let Some((scope, bucket)) = pool.tokio_bucket() else {
         return super::dot::exchange_dot::<super::transport::TokioTransport>(
             server,
             tls_server_name,
@@ -1783,35 +2078,16 @@ pub(super) async fn tokio_dot_exchange(
         )
         .await;
     };
-    let key = FramedServerKey {
-        addr: server,
-        tls_server_name: Some(Arc::from(tls_server_name.as_str())),
-    };
-    execute_pooled_framed::<
-        TokioStream,
-        TlsStream<TokioStream>,
-        super::transport::TokioTransport,
-        _,
-        _,
-        _,
-    >(
+    pooled_dot_exchange::<super::transport::TokioTransport, _>(
+        pool,
         &bucket,
-        key,
-        query,
-        pool.config.encrypted_idle_timeout,
-        pool.config,
-        &pool.shutdown,
-        || async move {
-            let stream = connect_dns_tls::<super::transport::TokioTransport>(
-                server,
-                tls_server_name.to_pki_server_name(),
-                tls_config.dot_client_config(),
-            )
-            .await?;
-            verify_dot_alpn(stream.tls_connection().alpn_protocol())?;
-            Ok(stream)
+        TlsPoolTarget {
+            server,
+            tls_server_name,
+            tls_config,
         },
-        TokioFramedSpawner(handle),
+        query,
+        SendPoolSpawner(scope),
     )
     .await
 }
@@ -1825,7 +2101,7 @@ pub(super) async fn tokio_doh_exchange(
     tls_config: &DnsTlsConfig,
 ) -> Result<DohExchangeReply, DnsError> {
     validate_doh_query_packet_len(packet)?;
-    let Some((handle, bucket)) = pool.tokio_bucket() else {
+    let Some((scope, bucket)) = pool.tokio_bucket() else {
         return super::doh::exchange_doh::<super::transport::TokioTransport>(
             server, endpoint, packet, tls_config,
         )
@@ -1839,33 +2115,9 @@ pub(super) async fn tokio_doh_exchange(
         tls_config,
         pool.config,
         &pool.shutdown,
-        TokioDohSpawner(handle),
+        SendPoolSpawner(scope),
     )
     .await
-}
-
-#[cfg(all(feature = "tokio", any(feature = "doq", feature = "doh3")))]
-struct TokioQuicSpawner(tokio::runtime::Handle);
-
-#[cfg(all(feature = "tokio", feature = "doq"))]
-impl QuicMuxSpawner<TokioStream, super::transport::TokioTransport, DoqServerKey>
-    for TokioQuicSpawner
-{
-    type Bucket = Arc<Mutex<RuntimeBucket<TokioStream>>>;
-
-    fn install_and_spawn(
-        &mut self,
-        established: EstablishedDnsQuic<super::transport::TokioTransport>,
-        bucket: &Self::Bucket,
-        key: &DoqServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> DoqMuxHandle {
-        let (handle, driver) =
-            create_and_install_doq_mux(established, bucket, key, config, shutdown);
-        self.0.spawn(driver.run());
-        handle
-    }
 }
 
 #[cfg(all(feature = "tokio", feature = "doq"))]
@@ -1878,7 +2130,7 @@ pub(super) async fn tokio_doq_exchange(
 ) -> Result<Vec<u8>, DnsError> {
     validate_doq_port(server)?;
     let framed = Bytes::from(encode_doq_query_frame(packet)?);
-    let Some((handle, bucket)) = pool.tokio_bucket() else {
+    let Some((scope, bucket)) = pool.tokio_bucket() else {
         return super::doq::exchange_doq_framed::<super::transport::TokioTransport>(
             server,
             tls_server_name,
@@ -1889,7 +2141,7 @@ pub(super) async fn tokio_doq_exchange(
     };
     execute_pooled_doq::<TokioStream, super::transport::TokioTransport, _>(
         &bucket,
-        DoqPoolTarget {
+        TlsPoolTarget {
             server,
             tls_server_name,
             tls_config,
@@ -1897,30 +2149,9 @@ pub(super) async fn tokio_doq_exchange(
         framed,
         pool.config,
         &pool.shutdown,
-        TokioQuicSpawner(handle),
+        SendPoolSpawner(scope),
     )
     .await
-}
-
-#[cfg(all(feature = "tokio", feature = "doh3"))]
-impl QuicMuxSpawner<TokioStream, super::transport::TokioTransport, Doh3ServerKey>
-    for TokioQuicSpawner
-{
-    type Bucket = Arc<Mutex<RuntimeBucket<TokioStream>>>;
-
-    fn install_and_spawn(
-        &mut self,
-        established: EstablishedDnsQuic<super::transport::TokioTransport>,
-        bucket: &Self::Bucket,
-        key: &Doh3ServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> Doh3MuxHandle {
-        let (handle, driver) =
-            create_and_install_doh3_mux(established, bucket, key, config, shutdown);
-        self.0.spawn(driver.run());
-        handle
-    }
 }
 
 #[cfg(all(feature = "tokio", feature = "doh3"))]
@@ -1932,7 +2163,7 @@ pub(super) async fn tokio_doh3_exchange(
     tls_config: &DnsTlsConfig,
 ) -> Result<DohExchangeReply, DnsError> {
     validate_doh_query_packet_len(packet)?;
-    let Some((handle, bucket)) = pool.tokio_bucket() else {
+    let Some((scope, bucket)) = pool.tokio_bucket() else {
         return super::doh3::exchange_doh3::<super::transport::TokioTransport>(
             server, endpoint, packet, tls_config,
         )
@@ -1948,80 +2179,9 @@ pub(super) async fn tokio_doh3_exchange(
         Bytes::copy_from_slice(packet),
         pool.config,
         &pool.shutdown,
-        TokioQuicSpawner(handle),
+        SendPoolSpawner(scope),
     )
     .await
-}
-
-#[cfg(feature = "smol")]
-struct SmolFramedSpawner;
-
-#[cfg(feature = "smol")]
-impl<S> FramedMuxSpawner<SmolStream, S, super::transport::SmolTransport> for SmolFramedSpawner
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    type Bucket = Arc<Mutex<RuntimeBucket<SmolStream>>>;
-
-    fn install_and_spawn(
-        &mut self,
-        stream: S,
-        bucket: &Self::Bucket,
-        key: &FramedServerKey,
-        idle_timeout: Duration,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> FramedMuxHandle {
-        let evict_bucket = Arc::clone(bucket);
-        let evict_key = key.clone();
-        let (handle, driver) = new_framed_mux::<S, super::transport::SmolTransport, _>(
-            stream,
-            idle_timeout,
-            config.max_in_flight_per_conn,
-            shutdown,
-            move |conn_id| evict_framed_id(&evict_bucket, &evict_key, conn_id),
-        );
-        install_framed_handle(bucket, key, handle.clone(), config);
-        smol::spawn(driver.run()).detach();
-        handle
-    }
-}
-
-#[cfg(all(feature = "smol", feature = "doh"))]
-struct SmolDohSpawner;
-
-#[cfg(all(feature = "smol", feature = "doh"))]
-impl DohH2Spawner<super::transport::SmolTransport> for SmolDohSpawner {
-    type Bucket = Arc<Mutex<RuntimeBucket<SmolStream>>>;
-
-    async fn handshake_install_and_spawn(
-        &self,
-        tls_stream: TlsStream<SmolStream>,
-        bucket: &Self::Bucket,
-        key: &DohServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> Result<
-        (
-            PooledH2Handle,
-            ActiveStreamGuard<super::transport::SmolTransport>,
-        ),
-        DnsError,
-    > {
-        let evict_bucket = Arc::clone(bucket);
-        let evict_key = key.clone();
-        let (h2, driver) = handshake_pooled_h2::<_, super::transport::SmolTransport, _>(
-            tls_stream,
-            config.encrypted_idle_timeout,
-            shutdown,
-            move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
-        )
-        .await?;
-        let active = h2.enter_initial_stream::<super::transport::SmolTransport>();
-        install_h2_handle::<_, super::transport::SmolTransport, _>(bucket, key, h2.clone(), config);
-        smol::spawn(driver).detach();
-        Ok((h2, active))
-    }
 }
 
 #[cfg(feature = "smol")]
@@ -2030,23 +2190,12 @@ pub(super) async fn smol_tcp_exchange(
     server: SocketAddr,
     query: FramedDnsQuery,
 ) -> Result<Vec<u8>, DnsError> {
-    let key = FramedServerKey {
-        addr: server,
-        tls_server_name: None,
-    };
-    execute_pooled_framed::<SmolStream, SmolStream, super::transport::SmolTransport, _, _, _>(
+    pooled_tcp_exchange::<super::transport::SmolTransport, _>(
+        pool,
         &pool.smol_bucket,
-        key,
+        server,
         query,
-        pool.config.tcp_idle_timeout,
-        pool.config,
-        &pool.shutdown,
-        || async move {
-            super::transport::SmolTransport::tcp_connect(server)
-                .await
-                .map_err(map_connect_error)
-        },
-        SmolFramedSpawner,
+        SendPoolSpawner(SmolRuntime),
     )
     .await
 }
@@ -2061,35 +2210,16 @@ pub(super) async fn smol_dot_exchange(
 ) -> Result<Vec<u8>, DnsError> {
     validate_dot_port(server)?;
     let query = FramedDnsQuery::encode(packet)?;
-    let key = FramedServerKey {
-        addr: server,
-        tls_server_name: Some(Arc::from(tls_server_name.as_str())),
-    };
-    execute_pooled_framed::<
-        SmolStream,
-        TlsStream<SmolStream>,
-        super::transport::SmolTransport,
-        _,
-        _,
-        _,
-    >(
+    pooled_dot_exchange::<super::transport::SmolTransport, _>(
+        pool,
         &pool.smol_bucket,
-        key,
-        query,
-        pool.config.encrypted_idle_timeout,
-        pool.config,
-        &pool.shutdown,
-        || async move {
-            let stream = connect_dns_tls::<super::transport::SmolTransport>(
-                server,
-                tls_server_name.to_pki_server_name(),
-                tls_config.dot_client_config(),
-            )
-            .await?;
-            verify_dot_alpn(stream.tls_connection().alpn_protocol())?;
-            Ok(stream)
+        TlsPoolTarget {
+            server,
+            tls_server_name,
+            tls_config,
         },
-        SmolFramedSpawner,
+        query,
+        SendPoolSpawner(SmolRuntime),
     )
     .await
 }
@@ -2111,31 +2241,9 @@ pub(super) async fn smol_doh_exchange(
         tls_config,
         pool.config,
         &pool.shutdown,
-        SmolDohSpawner,
+        SendPoolSpawner(SmolRuntime),
     )
     .await
-}
-
-#[cfg(all(feature = "smol", any(feature = "doq", feature = "doh3")))]
-struct SmolQuicSpawner;
-
-#[cfg(all(feature = "smol", feature = "doq"))]
-impl QuicMuxSpawner<SmolStream, super::transport::SmolTransport, DoqServerKey> for SmolQuicSpawner {
-    type Bucket = Arc<Mutex<RuntimeBucket<SmolStream>>>;
-
-    fn install_and_spawn(
-        &mut self,
-        established: EstablishedDnsQuic<super::transport::SmolTransport>,
-        bucket: &Self::Bucket,
-        key: &DoqServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> DoqMuxHandle {
-        let (handle, driver) =
-            create_and_install_doq_mux(established, bucket, key, config, shutdown);
-        smol::spawn(driver.run()).detach();
-        handle
-    }
 }
 
 #[cfg(all(feature = "smol", feature = "doq"))]
@@ -2150,7 +2258,7 @@ pub(super) async fn smol_doq_exchange(
     let framed = Bytes::from(encode_doq_query_frame(packet)?);
     execute_pooled_doq::<SmolStream, super::transport::SmolTransport, _>(
         &pool.smol_bucket,
-        DoqPoolTarget {
+        TlsPoolTarget {
             server,
             tls_server_name,
             tls_config,
@@ -2158,30 +2266,9 @@ pub(super) async fn smol_doq_exchange(
         framed,
         pool.config,
         &pool.shutdown,
-        SmolQuicSpawner,
+        SendPoolSpawner(SmolRuntime),
     )
     .await
-}
-
-#[cfg(all(feature = "smol", feature = "doh3"))]
-impl QuicMuxSpawner<SmolStream, super::transport::SmolTransport, Doh3ServerKey>
-    for SmolQuicSpawner
-{
-    type Bucket = Arc<Mutex<RuntimeBucket<SmolStream>>>;
-
-    fn install_and_spawn(
-        &mut self,
-        established: EstablishedDnsQuic<super::transport::SmolTransport>,
-        bucket: &Self::Bucket,
-        key: &Doh3ServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> Doh3MuxHandle {
-        let (handle, driver) =
-            create_and_install_doh3_mux(established, bucket, key, config, shutdown);
-        smol::spawn(driver.run()).detach();
-        handle
-    }
 }
 
 #[cfg(all(feature = "smol", feature = "doh3"))]
@@ -2203,85 +2290,9 @@ pub(super) async fn smol_doh3_exchange(
         Bytes::copy_from_slice(packet),
         pool.config,
         &pool.shutdown,
-        SmolQuicSpawner,
+        SendPoolSpawner(SmolRuntime),
     )
     .await
-}
-
-#[cfg(feature = "compio")]
-struct CompioFramedSpawner;
-
-#[cfg(feature = "compio")]
-impl<S> FramedMuxSpawner<CompioStream, S, super::transport::CompioTransport> for CompioFramedSpawner
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-{
-    type Bucket = Rc<RefCell<RuntimeBucket<CompioStream>>>;
-
-    fn install_and_spawn(
-        &mut self,
-        stream: S,
-        bucket: &Self::Bucket,
-        key: &FramedServerKey,
-        idle_timeout: Duration,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> FramedMuxHandle {
-        let evict_bucket = Rc::clone(bucket);
-        let evict_key = key.clone();
-        let (handle, driver) = new_framed_mux::<S, super::transport::CompioTransport, _>(
-            stream,
-            idle_timeout,
-            config.max_in_flight_per_conn,
-            shutdown,
-            move |conn_id| evict_framed_id(&evict_bucket, &evict_key, conn_id),
-        );
-        install_framed_handle(bucket, key, handle.clone(), config);
-        compio_runtime::spawn(driver.run()).detach();
-        handle
-    }
-}
-
-#[cfg(all(feature = "compio", feature = "doh"))]
-struct CompioDohSpawner;
-
-#[cfg(all(feature = "compio", feature = "doh"))]
-impl DohH2Spawner<super::transport::CompioTransport> for CompioDohSpawner {
-    type Bucket = Rc<RefCell<RuntimeBucket<CompioStream>>>;
-
-    async fn handshake_install_and_spawn(
-        &self,
-        tls_stream: TlsStream<CompioStream>,
-        bucket: &Self::Bucket,
-        key: &DohServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> Result<
-        (
-            PooledH2Handle,
-            ActiveStreamGuard<super::transport::CompioTransport>,
-        ),
-        DnsError,
-    > {
-        let evict_bucket = Rc::clone(bucket);
-        let evict_key = key.clone();
-        let (h2, driver) = handshake_pooled_h2::<_, super::transport::CompioTransport, _>(
-            tls_stream,
-            config.encrypted_idle_timeout,
-            shutdown,
-            move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
-        )
-        .await?;
-        let active = h2.enter_initial_stream::<super::transport::CompioTransport>();
-        install_h2_handle::<_, super::transport::CompioTransport, _>(
-            bucket,
-            key,
-            h2.clone(),
-            config,
-        );
-        compio_runtime::spawn(driver).detach();
-        Ok((h2, active))
-    }
 }
 
 #[cfg(feature = "compio")]
@@ -2290,26 +2301,15 @@ pub(super) async fn compio_tcp_exchange(
     server: SocketAddr,
     query: FramedDnsQuery,
 ) -> Result<Vec<u8>, DnsError> {
-    let Some(bucket) = compio_bucket(pool) else {
+    let Some((scope, bucket)) = compio_bucket(pool) else {
         return super::transport::CompioTransport::tcp_exchange(server, query).await;
     };
-    let key = FramedServerKey {
-        addr: server,
-        tls_server_name: None,
-    };
-    execute_pooled_framed::<CompioStream, CompioStream, super::transport::CompioTransport, _, _, _>(
+    pooled_tcp_exchange::<super::transport::CompioTransport, _>(
+        pool,
         &bucket,
-        key,
+        server,
         query,
-        pool.config.tcp_idle_timeout,
-        pool.config,
-        &pool.shutdown,
-        || async move {
-            super::transport::CompioTransport::tcp_connect(server)
-                .await
-                .map_err(map_connect_error)
-        },
-        CompioFramedSpawner,
+        CompioPoolSpawner(scope),
     )
     .await
 }
@@ -2324,7 +2324,7 @@ pub(super) async fn compio_dot_exchange(
 ) -> Result<Vec<u8>, DnsError> {
     validate_dot_port(server)?;
     let query = FramedDnsQuery::encode(packet)?;
-    let Some(bucket) = compio_bucket(pool) else {
+    let Some((scope, bucket)) = compio_bucket(pool) else {
         return super::dot::exchange_dot::<super::transport::CompioTransport>(
             server,
             tls_server_name,
@@ -2333,35 +2333,16 @@ pub(super) async fn compio_dot_exchange(
         )
         .await;
     };
-    let key = FramedServerKey {
-        addr: server,
-        tls_server_name: Some(Arc::from(tls_server_name.as_str())),
-    };
-    execute_pooled_framed::<
-        CompioStream,
-        TlsStream<CompioStream>,
-        super::transport::CompioTransport,
-        _,
-        _,
-        _,
-    >(
+    pooled_dot_exchange::<super::transport::CompioTransport, _>(
+        pool,
         &bucket,
-        key,
-        query,
-        pool.config.encrypted_idle_timeout,
-        pool.config,
-        &pool.shutdown,
-        || async move {
-            let stream = connect_dns_tls::<super::transport::CompioTransport>(
-                server,
-                tls_server_name.to_pki_server_name(),
-                tls_config.dot_client_config(),
-            )
-            .await?;
-            verify_dot_alpn(stream.tls_connection().alpn_protocol())?;
-            Ok(stream)
+        TlsPoolTarget {
+            server,
+            tls_server_name,
+            tls_config,
         },
-        CompioFramedSpawner,
+        query,
+        CompioPoolSpawner(scope),
     )
     .await
 }
@@ -2375,7 +2356,7 @@ pub(super) async fn compio_doh_exchange(
     tls_config: &DnsTlsConfig,
 ) -> Result<DohExchangeReply, DnsError> {
     validate_doh_query_packet_len(packet)?;
-    let Some(bucket) = compio_bucket(pool) else {
+    let Some((scope, bucket)) = compio_bucket(pool) else {
         return super::doh::exchange_doh::<super::transport::CompioTransport>(
             server, endpoint, packet, tls_config,
         )
@@ -2389,33 +2370,9 @@ pub(super) async fn compio_doh_exchange(
         tls_config,
         pool.config,
         &pool.shutdown,
-        CompioDohSpawner,
+        CompioPoolSpawner(scope),
     )
     .await
-}
-
-#[cfg(all(feature = "compio", any(feature = "doq", feature = "doh3")))]
-struct CompioQuicSpawner;
-
-#[cfg(all(feature = "compio", feature = "doq"))]
-impl QuicMuxSpawner<CompioStream, super::transport::CompioTransport, DoqServerKey>
-    for CompioQuicSpawner
-{
-    type Bucket = Rc<RefCell<RuntimeBucket<CompioStream>>>;
-
-    fn install_and_spawn(
-        &mut self,
-        established: EstablishedDnsQuic<super::transport::CompioTransport>,
-        bucket: &Self::Bucket,
-        key: &DoqServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> DoqMuxHandle {
-        let (handle, driver) =
-            create_and_install_doq_mux(established, bucket, key, config, shutdown);
-        compio_runtime::spawn(driver.run()).detach();
-        handle
-    }
 }
 
 #[cfg(all(feature = "compio", feature = "doq"))]
@@ -2428,7 +2385,7 @@ pub(super) async fn compio_doq_exchange(
 ) -> Result<Vec<u8>, DnsError> {
     validate_doq_port(server)?;
     let framed = Bytes::from(encode_doq_query_frame(packet)?);
-    let Some(bucket) = compio_bucket(pool) else {
+    let Some((scope, bucket)) = compio_bucket(pool) else {
         return super::doq::exchange_doq_framed::<super::transport::CompioTransport>(
             server,
             tls_server_name,
@@ -2439,7 +2396,7 @@ pub(super) async fn compio_doq_exchange(
     };
     execute_pooled_doq::<CompioStream, super::transport::CompioTransport, _>(
         &bucket,
-        DoqPoolTarget {
+        TlsPoolTarget {
             server,
             tls_server_name,
             tls_config,
@@ -2447,30 +2404,9 @@ pub(super) async fn compio_doq_exchange(
         framed,
         pool.config,
         &pool.shutdown,
-        CompioQuicSpawner,
+        CompioPoolSpawner(scope),
     )
     .await
-}
-
-#[cfg(all(feature = "compio", feature = "doh3"))]
-impl QuicMuxSpawner<CompioStream, super::transport::CompioTransport, Doh3ServerKey>
-    for CompioQuicSpawner
-{
-    type Bucket = Rc<RefCell<RuntimeBucket<CompioStream>>>;
-
-    fn install_and_spawn(
-        &mut self,
-        established: EstablishedDnsQuic<super::transport::CompioTransport>,
-        bucket: &Self::Bucket,
-        key: &Doh3ServerKey,
-        config: DnsPoolConfig,
-        shutdown: Arc<ShutdownSignal>,
-    ) -> Doh3MuxHandle {
-        let (handle, driver) =
-            create_and_install_doh3_mux(established, bucket, key, config, shutdown);
-        compio_runtime::spawn(driver.run()).detach();
-        handle
-    }
 }
 
 #[cfg(all(feature = "compio", feature = "doh3"))]
@@ -2482,7 +2418,7 @@ pub(super) async fn compio_doh3_exchange(
     tls_config: &DnsTlsConfig,
 ) -> Result<DohExchangeReply, DnsError> {
     validate_doh_query_packet_len(packet)?;
-    let Some(bucket) = compio_bucket(pool) else {
+    let Some((scope, bucket)) = compio_bucket(pool) else {
         return super::doh3::exchange_doh3::<super::transport::CompioTransport>(
             server, endpoint, packet, tls_config,
         )
@@ -2498,7 +2434,7 @@ pub(super) async fn compio_doh3_exchange(
         Bytes::copy_from_slice(packet),
         pool.config,
         &pool.shutdown,
-        CompioQuicSpawner,
+        CompioPoolSpawner(scope),
     )
     .await
 }

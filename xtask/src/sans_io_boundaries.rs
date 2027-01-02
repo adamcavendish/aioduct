@@ -6,112 +6,172 @@ use std::path::{Component, Path, PathBuf};
 
 const AIODUCT_SRC_REL: &str = "crates/aioduct/src";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundaryMode {
+    /// Pure Sans-IO module: no `unsafe`, ambient clocks, ambient entropy, async
+    /// runtimes, OS/FFI crates, or OS I/O.
+    PureSansIo { allow_std_time_types: bool },
+    /// Runtime-isolated async driver: `#![forbid(unsafe_code)]`, no `unsafe`,
+    /// no `#[path]` / `include!`, and no direct async runtime/reactor/blocking
+    /// crate references (`tokio*`, `smol`, `compio*`, `async_io`, `async_net`,
+    /// `blocking`); all runtime hooks must route through `crate::runtime`.
+    RuntimeIsolatedDriver,
+}
+
 #[derive(Clone, Copy, Debug)]
-struct SansIoTarget {
+struct BoundaryTarget {
     /// Path relative to `crates/aioduct/src/`, either a `.rs` file or a
     /// directory module rooted at `mod.rs`.
     rel_path: &'static str,
-    /// Permit `std::time::Instant` and `std::time::SystemTime` type references
-    /// strictly for pure value conversions (`core/time.rs`). Ambient clock
-    /// reads (`::now`, `::elapsed`, `.elapsed()`) remain unconditionally
-    /// forbidden.
-    allow_std_time_types: bool,
+    mode: BoundaryMode,
 }
 
-impl SansIoTarget {
+impl BoundaryTarget {
     const fn strict(rel_path: &'static str) -> Self {
         Self {
             rel_path,
-            allow_std_time_types: false,
+            mode: BoundaryMode::PureSansIo {
+                allow_std_time_types: false,
+            },
         }
     }
 
     const fn allowing_std_time_types(rel_path: &'static str) -> Self {
         Self {
             rel_path,
-            allow_std_time_types: true,
+            mode: BoundaryMode::PureSansIo {
+                allow_std_time_types: true,
+            },
+        }
+    }
+
+    const fn runtime_isolated(rel_path: &'static str) -> Self {
+        Self {
+            rel_path,
+            mode: BoundaryMode::RuntimeIsolatedDriver,
+        }
+    }
+
+    const fn allow_std_time_types(self) -> bool {
+        matches!(
+            self.mode,
+            BoundaryMode::PureSansIo {
+                allow_std_time_types: true
+            }
+        )
+    }
+
+    const fn is_runtime_isolated_driver(self) -> bool {
+        matches!(self.mode, BoundaryMode::RuntimeIsolatedDriver)
+    }
+
+    const fn module_kind_label(self) -> &'static str {
+        match self.mode {
+            BoundaryMode::PureSansIo { .. } => "pure Sans-IO module",
+            BoundaryMode::RuntimeIsolatedDriver => "runtime-isolated driver module",
+        }
+    }
+
+    const fn registry_kind_label(self) -> &'static str {
+        match self.mode {
+            BoundaryMode::PureSansIo { .. } => "Sans-IO",
+            BoundaryMode::RuntimeIsolatedDriver => "runtime-isolated driver",
+        }
+    }
+
+    fn forbidden_crate_reason(self, name: &str) -> Option<String> {
+        match self.mode {
+            BoundaryMode::PureSansIo { .. } => forbidden_crate_reason(name),
+            BoundaryMode::RuntimeIsolatedDriver => forbidden_runtime_crate_reason(name),
         }
     }
 }
 
 /// Pure Sans-IO modules whose production code must remain free of `unsafe`,
 /// ambient clocks, ambient entropy, async runtimes, and OS I/O.
-const REGISTERED_TARGETS: &[SansIoTarget] = &[
+const PURE_SANS_IO_TARGETS: &[BoundaryTarget] = &[
     // Core deterministic time and PRNG primitives
-    SansIoTarget::allowing_std_time_types("core/time.rs"),
-    SansIoTarget::strict("core/entropy.rs"),
+    BoundaryTarget::allowing_std_time_types("core/time.rs"),
+    BoundaryTarget::strict("core/entropy.rs"),
     // DNS pure Sans-IO state machines, wire codecs, cache, DNSSEC, and config parsers
-    SansIoTarget::strict("dns/addr_select.rs"),
-    SansIoTarget::strict("dns/cache"),
-    SansIoTarget::strict("dns/config.rs"),
-    SansIoTarget::strict("dns/dnssec"),
-    SansIoTarget::strict("dns/hosts.rs"),
-    SansIoTarget::strict("dns/machine"),
-    SansIoTarget::strict("dns/mdns.rs"),
-    SansIoTarget::strict("dns/proto"),
-    SansIoTarget::strict("dns/servers.rs"),
-    SansIoTarget::strict("dns/system_conf/macos_resolver.rs"),
-    SansIoTarget::strict("dns/system_conf/nsswitch.rs"),
-    SansIoTarget::strict("dns/system_conf/resolv_conf.rs"),
-    SansIoTarget::strict("dns/system_conf/windows_parse.rs"),
-    SansIoTarget::strict("dns/wire"),
+    BoundaryTarget::strict("dns/addr_select.rs"),
+    BoundaryTarget::strict("dns/cache"),
+    BoundaryTarget::strict("dns/config.rs"),
+    BoundaryTarget::strict("dns/dnssec"),
+    BoundaryTarget::strict("dns/hosts.rs"),
+    BoundaryTarget::strict("dns/machine"),
+    BoundaryTarget::strict("dns/mdns.rs"),
+    BoundaryTarget::strict("dns/proto"),
+    BoundaryTarget::strict("dns/servers.rs"),
+    BoundaryTarget::strict("dns/system_conf/macos_resolver.rs"),
+    BoundaryTarget::strict("dns/system_conf/nsswitch.rs"),
+    BoundaryTarget::strict("dns/system_conf/resolv_conf.rs"),
+    BoundaryTarget::strict("dns/system_conf/windows_parse.rs"),
+    BoundaryTarget::strict("dns/wire"),
     // HTTP/2, HTTP/3, QUIC state, Happy Eyeballs, and SSE pure Sans-IO engines
-    SansIoTarget::strict("h2_proto"),
-    SansIoTarget::strict("h3_proto"),
-    SansIoTarget::strict("happy_eyeballs/machine.rs"),
-    SansIoTarget::strict("quic/driver_state.rs"),
-    SansIoTarget::strict("sse"),
+    BoundaryTarget::strict("h2_proto"),
+    BoundaryTarget::strict("h3_proto"),
+    BoundaryTarget::strict("happy_eyeballs/machine.rs"),
+    BoundaryTarget::strict("quic/driver_state.rs"),
+    BoundaryTarget::strict("sse"),
     // Endpoint discovery and RFC 9460 service-binding planning
-    SansIoTarget::strict("client/discovery/machine.rs"),
-    SansIoTarget::strict("client/proxy_connect/policy.rs"),
-    SansIoTarget::strict("client/service_binding.rs"),
-    SansIoTarget::strict("endpoint_discovery/evidence.rs"),
-    SansIoTarget::strict("endpoint_discovery/membership.rs"),
-    SansIoTarget::strict("endpoint_discovery/membership/refresh.rs"),
-    SansIoTarget::strict("endpoint_discovery/membership/schedule.rs"),
-    SansIoTarget::strict("endpoint_discovery/service_binding.rs"),
-    SansIoTarget::strict("endpoint_discovery/types.rs"),
-    SansIoTarget::strict("pool/scheduler/membership/isolation/machine.rs"),
-    SansIoTarget::strict("pool/scheduler/membership/machine.rs"),
-    SansIoTarget::strict("pool/scheduler/membership/observation.rs"),
+    BoundaryTarget::strict("client/discovery/machine.rs"),
+    BoundaryTarget::strict("client/proxy_connect/policy.rs"),
+    BoundaryTarget::strict("client/service_binding.rs"),
+    BoundaryTarget::strict("endpoint_discovery/evidence.rs"),
+    BoundaryTarget::strict("endpoint_discovery/membership.rs"),
+    BoundaryTarget::strict("endpoint_discovery/membership/refresh.rs"),
+    BoundaryTarget::strict("endpoint_discovery/membership/schedule.rs"),
+    BoundaryTarget::strict("endpoint_discovery/service_binding.rs"),
+    BoundaryTarget::strict("endpoint_discovery/types.rs"),
+    BoundaryTarget::strict("pool/scheduler/membership/isolation/machine.rs"),
+    BoundaryTarget::strict("pool/scheduler/membership/machine.rs"),
+    BoundaryTarget::strict("pool/scheduler/membership/observation.rs"),
     // Forwarding, proxy planning, and Wasmtime pure policy cores
-    SansIoTarget::strict("forward/dispatch_plan.rs"),
-    SansIoTarget::strict("forward/hop_by_hop.rs"),
-    SansIoTarget::strict("forward/request_target.rs"),
-    SansIoTarget::strict("forward/scheme.rs"),
-    SansIoTarget::strict("forward/trailer_policy.rs"),
-    SansIoTarget::strict("proxy/chain.rs"),
-    SansIoTarget::strict("proxy/config.rs"),
-    SansIoTarget::strict("proxy/connect_proto.rs"),
-    SansIoTarget::strict("proxy/dispatch_route.rs"),
-    SansIoTarget::strict("proxy/error.rs"),
-    SansIoTarget::strict("proxy/establishment_plan.rs"),
-    SansIoTarget::strict("proxy/socks4_proto.rs"),
-    SansIoTarget::strict("proxy/socks5_proto.rs"),
-    SansIoTarget::strict("wasmtime/policy_core.rs"),
+    BoundaryTarget::strict("forward/dispatch_plan.rs"),
+    BoundaryTarget::strict("forward/hop_by_hop.rs"),
+    BoundaryTarget::strict("forward/request_target.rs"),
+    BoundaryTarget::strict("forward/scheme.rs"),
+    BoundaryTarget::strict("forward/trailer_policy.rs"),
+    BoundaryTarget::strict("proxy/chain.rs"),
+    BoundaryTarget::strict("proxy/config.rs"),
+    BoundaryTarget::strict("proxy/connect_proto.rs"),
+    BoundaryTarget::strict("proxy/dispatch_route.rs"),
+    BoundaryTarget::strict("proxy/error.rs"),
+    BoundaryTarget::strict("proxy/establishment_plan.rs"),
+    BoundaryTarget::strict("proxy/socks4_proto.rs"),
+    BoundaryTarget::strict("proxy/socks5_proto.rs"),
+    BoundaryTarget::strict("wasmtime/policy_core.rs"),
     // Pure HTTP parsing, validation, signatures, caching, cookies, redirects, retry, and crypto
-    SansIoTarget::strict("cache/headers.rs"),
-    SansIoTarget::strict("cache/policy.rs"),
-    SansIoTarget::strict("chunk_download/machine"),
-    SansIoTarget::strict("chunk_download/validator.rs"),
-    SansIoTarget::strict("content_range.rs"),
-    SansIoTarget::strict("cookie/date.rs"),
-    SansIoTarget::strict("cookie/matching.rs"),
-    SansIoTarget::strict("cookie/parse.rs"),
-    SansIoTarget::strict("digest_fields.rs"),
-    SansIoTarget::strict("forwarded.rs"),
-    SansIoTarget::strict("h2_h3_field_policy.rs"),
-    SansIoTarget::strict("http_date.rs"),
-    SansIoTarget::strict("http_field.rs"),
-    SansIoTarget::strict("link.rs"),
-    SansIoTarget::strict("message_framing.rs"),
-    SansIoTarget::strict("message_signatures"),
-    SansIoTarget::strict("problem.rs"),
-    SansIoTarget::strict("redirect.rs"),
-    SansIoTarget::strict("retry.rs"),
-    SansIoTarget::strict("sha256.rs"),
-    SansIoTarget::strict("structured_fields"),
+    BoundaryTarget::strict("cache/headers.rs"),
+    BoundaryTarget::strict("cache/policy.rs"),
+    BoundaryTarget::strict("chunk_download/machine"),
+    BoundaryTarget::strict("chunk_download/validator.rs"),
+    BoundaryTarget::strict("content_range.rs"),
+    BoundaryTarget::strict("cookie/date.rs"),
+    BoundaryTarget::strict("cookie/matching.rs"),
+    BoundaryTarget::strict("cookie/parse.rs"),
+    BoundaryTarget::strict("digest_fields.rs"),
+    BoundaryTarget::strict("forwarded.rs"),
+    BoundaryTarget::strict("h2_h3_field_policy.rs"),
+    BoundaryTarget::strict("http_date.rs"),
+    BoundaryTarget::strict("http_field.rs"),
+    BoundaryTarget::strict("link.rs"),
+    BoundaryTarget::strict("message_framing.rs"),
+    BoundaryTarget::strict("message_signatures"),
+    BoundaryTarget::strict("problem.rs"),
+    BoundaryTarget::strict("redirect.rs"),
+    BoundaryTarget::strict("retry.rs"),
+    BoundaryTarget::strict("sha256.rs"),
+    BoundaryTarget::strict("structured_fields"),
 ];
+
+/// Async driver modules whose production code must remain
+/// `#![forbid(unsafe_code)]` and free of direct async runtime, reactor, or
+/// blocking threadpool crate imports (`tokio*`, `smol`, `compio*`, `async_io`,
+/// `async_net`, `blocking`), routing all runtime hooks through `crate::runtime`.
+const RUNTIME_ISOLATED_TARGETS: &[BoundaryTarget] =
+    &[BoundaryTarget::runtime_isolated("dns/driver/pool")];
 
 pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut root = PathBuf::from(".");
@@ -137,12 +197,24 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
         }
     }
 
-    let summary = check_repo_boundaries(&root, REGISTERED_TARGETS)?;
+    let (pure_summary, driver_summary) =
+        check_all_repo_boundaries(&root, PURE_SANS_IO_TARGETS, RUNTIME_ISOLATED_TARGETS)?;
     println!(
-        "verified {} pure Sans-IO targets ({} production files)",
-        summary.targets_checked, summary.files_checked
+        "verified {} pure Sans-IO {} ({} production {}) and {} runtime-isolated driver {} ({} production {})",
+        pure_summary.targets_checked,
+        plural(pure_summary.targets_checked, "target", "targets"),
+        pure_summary.files_checked,
+        plural(pure_summary.files_checked, "file", "files"),
+        driver_summary.targets_checked,
+        plural(driver_summary.targets_checked, "target", "targets"),
+        driver_summary.files_checked,
+        plural(driver_summary.files_checked, "file", "files"),
     );
     Ok(())
+}
+
+fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 { singular } else { plural }
 }
 
 fn print_help() {
@@ -150,14 +222,53 @@ fn print_help() {
         "\
 Usage: cargo xtask check-sans-io-boundaries [--root <PATH>]
 
-Verify that every registered pure Sans-IO module under `crates/aioduct/src/`:
-  1. Exists on disk with no duplicate or overlapping registry entries.
-  2. Explicitly declares `#![forbid(unsafe_code)]` as a leading root attribute.
-  3. Contains no `unsafe`, ambient clocks, ambient entropy, async runtimes,
-     OS/FFI crates, OS I/O, `#[path]`, `include!`, or unscanned external
-     submodules in production code (excluding `#[cfg(test)]`,
-     `#[cfg(feature = \"__fuzz\")]`, and test/fuzz files)."
+Verify registered boundary-checked modules under `crates/aioduct/src/`
+(scanning production code and excluding `#[cfg(test)]`,
+`#[cfg(feature = \"__fuzz\")]`, and test/fuzz files):
+  1. Pure Sans-IO modules: exist on disk with no duplicate or overlapping
+     registry entries, explicitly declare leading `#![forbid(unsafe_code)]`,
+     and contain no `unsafe`, ambient clocks, ambient entropy, async runtimes,
+     OS/FFI crates, OS I/O, `#[path]` / `#![path]`, `include!`, or unscanned
+     external submodules.
+  2. Runtime-isolated driver modules: exist on disk with no duplicate or
+     overlapping registry entries, explicitly declare leading
+     `#![forbid(unsafe_code)]`, and contain no `unsafe`, `#[path]` / `#![path]`,
+     `include!`, unscanned external submodules, or direct async
+     runtime/reactor/blocking crate references (`tokio*`, `smol`, `compio*`,
+     `async_io`, `async_net`, `blocking`)."
     );
+}
+
+fn format_violations(mut violations: Vec<String>) -> String {
+    violations.sort();
+    violations.dedup();
+    format!(
+        "Boundary check failed with {} violation(s):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    )
+}
+
+fn check_all_repo_boundaries(
+    root: &Path,
+    pure_targets: &[BoundaryTarget],
+    driver_targets: &[BoundaryTarget],
+) -> Result<(BoundaryCheckSummary, BoundaryCheckSummary), String> {
+    let mut combined = Vec::with_capacity(pure_targets.len() + driver_targets.len());
+    combined.extend_from_slice(pure_targets);
+    combined.extend_from_slice(driver_targets);
+
+    let mut violations = Vec::new();
+    validate_target_registry(&combined, &mut violations);
+
+    let pure_summary = scan_target_group(root, pure_targets, &mut violations)?;
+    let driver_summary = scan_target_group(root, driver_targets, &mut violations)?;
+
+    if violations.is_empty() {
+        Ok((pure_summary, driver_summary))
+    } else {
+        Err(format_violations(violations))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -167,25 +278,37 @@ struct BoundaryCheckSummary {
 }
 
 struct ResolvedTarget {
-    target: SansIoTarget,
+    target: BoundaryTarget,
     root_file: PathBuf,
     files: Vec<PathBuf>,
 }
 
+#[cfg(test)]
 fn check_repo_boundaries(
     root: &Path,
-    targets: &[SansIoTarget],
+    targets: &[BoundaryTarget],
+) -> Result<BoundaryCheckSummary, String> {
+    let mut violations = Vec::new();
+    validate_target_registry(targets, &mut violations);
+    let summary = scan_target_group(root, targets, &mut violations)?;
+    if violations.is_empty() {
+        Ok(summary)
+    } else {
+        Err(format_violations(violations))
+    }
+}
+
+fn scan_target_group(
+    root: &Path,
+    targets: &[BoundaryTarget],
+    violations: &mut Vec<String>,
 ) -> Result<BoundaryCheckSummary, String> {
     let src_root = root.join(AIODUCT_SRC_REL);
-    let mut violations = Vec::new();
-
-    validate_target_registry(targets, &mut violations);
-
     let mut resolved_targets = Vec::with_capacity(targets.len());
     let mut all_scanned_files = BTreeSet::new();
 
     for &target in targets {
-        if let Some(resolved) = resolve_target(&src_root, target, &mut violations)? {
+        if let Some(resolved) = resolve_target(&src_root, target, violations)? {
             for file in &resolved.files {
                 all_scanned_files.insert(file.clone());
             }
@@ -221,27 +344,17 @@ fn check_repo_boundaries(
                 target: resolved.target,
                 scanned_files: &all_scanned_files,
             };
-            scan_production_tokens(&ctx, &file_mod_path, &prod_tokens, &mut violations);
+            scan_production_tokens(&ctx, &file_mod_path, &prod_tokens, violations);
         }
     }
 
-    if violations.is_empty() {
-        Ok(BoundaryCheckSummary {
-            targets_checked: targets.len(),
-            files_checked,
-        })
-    } else {
-        violations.sort();
-        violations.dedup();
-        Err(format!(
-            "Sans-IO boundary check failed with {} violation(s):\n  - {}",
-            violations.len(),
-            violations.join("\n  - ")
-        ))
-    }
+    Ok(BoundaryCheckSummary {
+        targets_checked: targets.len(),
+        files_checked,
+    })
 }
 
-fn validate_target_registry(targets: &[SansIoTarget], violations: &mut Vec<String>) {
+fn validate_target_registry(targets: &[BoundaryTarget], violations: &mut Vec<String>) {
     let mut normalized: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut dir_prefixes: Vec<String> = Vec::new();
 
@@ -260,7 +373,7 @@ fn validate_target_registry(targets: &[SansIoTarget], violations: &mut Vec<Strin
         }
         if normalized.insert(rel.to_owned(), target.rel_path).is_some() {
             violations.push(format!(
-                "{AIODUCT_SRC_REL}/{rel}:1: duplicate registered Sans-IO target"
+                "{AIODUCT_SRC_REL}/{rel}:1: duplicate registered boundary target"
             ));
             continue;
         }
@@ -274,7 +387,7 @@ fn validate_target_registry(targets: &[SansIoTarget], violations: &mut Vec<Strin
         for other in normalized.keys() {
             if other != dir && other.starts_with(&prefix) {
                 violations.push(format!(
-                    "{AIODUCT_SRC_REL}/{other}:1: registered Sans-IO target overlaps directory target `{dir}`"
+                    "{AIODUCT_SRC_REL}/{other}:1: registered boundary target overlaps directory target `{dir}`"
                 ));
             }
         }
@@ -283,16 +396,17 @@ fn validate_target_registry(targets: &[SansIoTarget], violations: &mut Vec<Strin
 
 fn resolve_target(
     src_root: &Path,
-    target: SansIoTarget,
+    target: BoundaryTarget,
     violations: &mut Vec<String>,
 ) -> Result<Option<ResolvedTarget>, String> {
     let target_path = src_root.join(target.rel_path);
     let display_target = format!("{AIODUCT_SRC_REL}/{}", target.rel_path);
+    let kind = target.registry_kind_label();
 
     if target.rel_path.ends_with(".rs") {
         if !target_path.is_file() {
             violations.push(format!(
-                "{display_target}:1: registered Sans-IO file does not exist"
+                "{display_target}:1: registered {kind} file does not exist"
             ));
             return Ok(None);
         }
@@ -305,14 +419,14 @@ fn resolve_target(
 
     if !target_path.is_dir() {
         violations.push(format!(
-            "{display_target}:1: registered Sans-IO directory does not exist"
+            "{display_target}:1: registered {kind} directory does not exist"
         ));
         return Ok(None);
     }
     let mod_rs = target_path.join("mod.rs");
     if !mod_rs.is_file() {
         violations.push(format!(
-            "{display_target}/mod.rs:1: registered Sans-IO directory is missing `mod.rs`"
+            "{display_target}/mod.rs:1: registered {kind} directory is missing `mod.rs`"
         ));
         return Ok(None);
     }
@@ -1106,6 +1220,16 @@ fn skip_annotated_construct(tokens: &[Token], mut i: usize, end: usize) -> usize
         SkipKind::MemberOrStmt
     };
 
+    // Control-flow statements (`if a < b {}`, `while a < b {}`, etc.) never
+    // carry top-level type generic argument lists; disabling `try_skip_type_generics`
+    // prevents `< ... >` spans across statements from swallowing production blocks.
+    let allow_type_generics = head < end
+        && !matches!(
+            tokens[head].ident_text(),
+            Some("if" | "while" | "match" | "for" | "return" | "break" | "loop")
+                if !matches!(tokens[head].kind, TokenKind::Ident { raw: true, .. })
+        );
+
     // Generic angle-bracket depth is tracked only for `BlockOrSemicolonItem`,
     // where `<...>` before the item body is unambiguously generic syntax.
     let mut angle_depth = 0usize;
@@ -1135,7 +1259,9 @@ fn skip_annotated_construct(tokens: &[Token], mut i: usize, end: usize) -> usize
                     i += 1;
                 }
                 SkipKind::MemberOrStmt => {
-                    if let Some(after_generics) = try_skip_type_generics(tokens, i, end) {
+                    if allow_type_generics
+                        && let Some(after_generics) = try_skip_type_generics(tokens, i, end)
+                    {
                         i = after_generics;
                     } else {
                         i += 1;
@@ -1204,6 +1330,19 @@ fn skip_annotated_construct(tokens: &[Token], mut i: usize, end: usize) -> usize
     end
 }
 
+#[derive(Clone, Copy)]
+enum GroupSemicolonPolicy {
+    Allow,
+    Forbid,
+}
+
+fn is_callable_type_ident(ident: &str) -> bool {
+    matches!(
+        ident,
+        "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce" | "fn"
+    )
+}
+
 /// Bounded lookahead for generic argument lists `<...>` inside `MemberOrStmt`
 /// (e.g., `HashMap<String, Instant>` or `Box<dyn Fn(u8) -> Instant>`).
 ///
@@ -1268,16 +1407,27 @@ fn try_skip_type_generics(tokens: &[Token], start: usize, end: usize) -> Option<
         }
 
         if tok.is_punct('(') {
-            // Allow tuple types and `Fn`/`FnMut`/`FnOnce`/`fn` signatures, but
-            // reject ordinary function calls `ident(...)` like `a < foo(1)`.
-            if cursor > start + 1
-                && let Some(prev_ident) = tokens[cursor - 1].ident_text()
-                && !matches!(prev_ident, "Fn" | "FnMut" | "FnOnce" | "fn")
-            {
-                return None;
+            // Allow tuple types and callable trait/fn signatures, but reject
+            // ordinary calls `ident(...)` and parenthesized calls `)(` / `](` / `}(`.
+            if cursor > start + 1 {
+                let prev = &tokens[cursor - 1];
+                if prev.is_punct(')') || prev.is_punct(']') || prev.is_punct('}') {
+                    return None;
+                }
+                if let Some(prev_ident) = prev.ident_text()
+                    && !is_callable_type_ident(prev_ident)
+                {
+                    return None;
+                }
             }
             let next = skip_balanced(tokens, cursor, end, '(', ')');
-            if next <= cursor + 1 || !tokens[next - 1].is_punct(')') {
+            if next <= cursor + 1
+                || !tokens[next - 1].is_punct(')')
+                || !is_safe_type_generic_group(
+                    &tokens[cursor + 1..next - 1],
+                    GroupSemicolonPolicy::Forbid,
+                )
+            {
                 return None;
             }
             cursor = next;
@@ -1286,7 +1436,13 @@ fn try_skip_type_generics(tokens: &[Token], start: usize, end: usize) -> Option<
 
         if tok.is_punct('[') {
             let next = skip_balanced(tokens, cursor, end, '[', ']');
-            if next <= cursor + 1 || !tokens[next - 1].is_punct(']') {
+            if next <= cursor + 1
+                || !tokens[next - 1].is_punct(']')
+                || !is_safe_type_generic_group(
+                    &tokens[cursor + 1..next - 1],
+                    GroupSemicolonPolicy::Allow,
+                )
+            {
                 return None;
             }
             cursor = next;
@@ -1294,8 +1450,23 @@ fn try_skip_type_generics(tokens: &[Token], start: usize, end: usize) -> Option<
         }
 
         if tok.is_punct('{') {
+            // Const-generic blocks inside `<...>` only appear directly after
+            // `<`, `,`, or `=`.
+            let prev_is_arg_delim = cursor > start
+                && (tokens[cursor - 1].is_punct('<')
+                    || tokens[cursor - 1].is_punct(',')
+                    || tokens[cursor - 1].is_punct('='));
+            if !prev_is_arg_delim {
+                return None;
+            }
             let next = skip_balanced(tokens, cursor, end, '{', '}');
-            if next <= cursor + 1 || !tokens[next - 1].is_punct('}') {
+            if next <= cursor + 1
+                || !tokens[next - 1].is_punct('}')
+                || !is_safe_type_generic_group(
+                    &tokens[cursor + 1..next - 1],
+                    GroupSemicolonPolicy::Forbid,
+                )
+            {
                 return None;
             }
             cursor = next;
@@ -1321,22 +1492,74 @@ fn try_skip_type_generics(tokens: &[Token], start: usize, end: usize) -> Option<
         return None;
     }
 
-    // Reject comparison tails like `a < b, c > d` or `a < b, c > 0` where the
-    // closing `>` is immediately followed by an expression operand rather than
-    // a delimiter or type continuation.
+    // Require the token immediately following the outermost `>` to be a valid
+    // type-generic continuation or delimiter (rejecting comparison and shift
+    // tails such as `a > -1`, `a > !0`, `a >> 1`, `a >>= 1`, `a > ::core::...`,
+    // `a > d`, or `a > 0`).
     if let Some(after) = tokens.get(cursor) {
-        let is_value_operand = matches!(
+        let is_valid_type_follow = matches!(
             after.kind,
-            TokenKind::Number | TokenKind::Str(_) | TokenKind::Char | TokenKind::Punct('(')
-        ) || (after.ident_text().is_some()
-            && !after.is_keyword("as")
-            && !after.is_keyword("where"));
-        if is_value_operand {
+            TokenKind::Punct(',' | ';' | ')' | ']' | '}' | '+' | '=' | '?')
+        ) || (after.is_punct('-')
+            && tokens.get(cursor + 1).is_some_and(|t| t.is_punct('>')))
+            || after.is_keyword("as")
+            || after.is_keyword("where");
+        if !is_valid_type_follow {
             return None;
         }
     }
 
     Some(cursor)
+}
+
+/// Rejects expression statements, control flow, macro invocations, and ordinary
+/// or parenthesized calls inside nested `(...)`, `[...]`, or `{...}` groups
+/// scanned by `try_skip_type_generics`, ensuring comparison expressions like
+/// `(#[cfg(test)] a < b, { tokio::spawn(...) }, a > -1)` cannot be swallowed.
+fn is_safe_type_generic_group(inner: &[Token], semicolons: GroupSemicolonPolicy) -> bool {
+    for (idx, tok) in inner.iter().enumerate() {
+        if (matches!(semicolons, GroupSemicolonPolicy::Forbid) && tok.is_punct(';'))
+            || tok.is_punct('!')
+        {
+            return false;
+        }
+        if !matches!(tok.kind, TokenKind::Ident { raw: true, .. })
+            && matches!(
+                tok.ident_text(),
+                Some(
+                    "if" | "else"
+                        | "match"
+                        | "loop"
+                        | "while"
+                        | "for"
+                        | "return"
+                        | "break"
+                        | "continue"
+                        | "let"
+                        | "async"
+                        | "await"
+                        | "unsafe"
+                        | "mod"
+                        | "use"
+                        | "extern"
+                )
+            )
+        {
+            return false;
+        }
+        if tok.is_punct('(') && idx > 0 {
+            let prev = &inner[idx - 1];
+            if prev.is_punct(')') || prev.is_punct(']') || prev.is_punct('}') {
+                return false;
+            }
+            if let Some(prev_ident) = prev.ident_text()
+                && !is_callable_type_ident(prev_ident)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn skip_balanced(tokens: &[Token], start: usize, end: usize, open: char, close: char) -> usize {
@@ -1398,7 +1621,7 @@ fn is_forbid_unsafe_code_attr(attr_tokens: &[Token]) -> bool {
 struct ScanContext<'a> {
     src_root: &'a Path,
     display_file: &'a str,
-    target: SansIoTarget,
+    target: BoundaryTarget,
     scanned_files: &'a BTreeSet<PathBuf>,
 }
 
@@ -1445,26 +1668,21 @@ fn scan_production_tokens(
             continue;
         }
 
-        // Check outer attributes for `#[path = ...]` / `#[cfg_attr(..., path = ...)]`
-        // and Rust 2024 `#[unsafe(...)]` attributes.
+        // Check outer attributes for `#[path = ...]` / `#[cfg_attr(..., path = ...)]`,
+        // Rust 2024 `#[unsafe(...)]`, `include!(...)`, and forbidden crate attribute
+        // paths (e.g. `#[tokio::main]`, `#[compio::main]`, `#[cfg_attr(..., tokio::main)]`).
         if tokens[i].is_punct('#') && i + 1 < len && tokens[i + 1].is_punct('[') {
             let attr_end = skip_balanced(tokens, i + 1, len, '[', ']');
             if attr_end > i + 2 && tokens[attr_end - 1].is_punct(']') {
                 let inner = &tokens[i + 2..attr_end - 1];
                 if attr_contains_path_override(inner) {
                     violations.push(format!(
-                        "{display_file}:{}: forbidden `#[path]` attribute in pure Sans-IO module",
-                        tokens[i].line
+                        "{display_file}:{}: forbidden `#[path]` attribute in {}",
+                        tokens[i].line,
+                        target.module_kind_label()
                     ));
                 }
-                for tok in inner {
-                    if tok.is_keyword("unsafe") {
-                        violations.push(format!(
-                            "{display_file}:{}: forbidden `unsafe` in pure Sans-IO module",
-                            tok.line
-                        ));
-                    }
-                }
+                scan_attr_tokens(display_file, inner, target, violations);
                 i = attr_end;
                 continue;
             }
@@ -1472,7 +1690,8 @@ fn scan_production_tokens(
             continue;
         }
 
-        // Check inner `#![...]` attributes for `unsafe(...)` before skipping.
+        // Check inner `#![...]` attributes for `#![path = ...]`, `unsafe(...)`,
+        // `include!(...)`, and forbidden crate attribute paths before skipping.
         if tokens[i].is_punct('#')
             && i + 2 < len
             && tokens[i + 1].is_punct('!')
@@ -1480,14 +1699,15 @@ fn scan_production_tokens(
         {
             let attr_end = skip_balanced(tokens, i + 2, len, '[', ']');
             if attr_end > i + 3 && tokens[attr_end - 1].is_punct(']') {
-                for tok in &tokens[i + 3..attr_end - 1] {
-                    if tok.is_keyword("unsafe") {
-                        violations.push(format!(
-                            "{display_file}:{}: forbidden `unsafe` in pure Sans-IO module",
-                            tok.line
-                        ));
-                    }
+                let inner = &tokens[i + 3..attr_end - 1];
+                if attr_contains_path_override(inner) {
+                    violations.push(format!(
+                        "{display_file}:{}: forbidden `#![path]` attribute in {}",
+                        tokens[i].line,
+                        target.module_kind_label()
+                    ));
                 }
+                scan_attr_tokens(display_file, inner, target, violations);
                 i = attr_end;
                 continue;
             }
@@ -1540,12 +1760,15 @@ fn scan_production_tokens(
             && let Some(crate_tok) = tokens.get(i + 2)
             && let Some(name) = crate_tok.ident_text()
         {
-            if name == "std" {
+            if matches!(name, "std" | "core")
+                || (name == "self" && !target.is_runtime_isolated_driver())
+            {
                 violations.push(format!(
-                    "{display_file}:{}: forbidden `extern crate std` in pure Sans-IO module",
-                    crate_tok.line
+                    "{display_file}:{}: forbidden `extern crate {name}` in {}",
+                    crate_tok.line,
+                    target.module_kind_label()
                 ));
-            } else if let Some(reason) = forbidden_crate_reason(name) {
+            } else if let Some(reason) = target.forbidden_crate_reason(name) {
                 violations.push(format!("{display_file}:{}: {reason}", crate_tok.line));
             }
             i += 3;
@@ -1555,8 +1778,9 @@ fn scan_production_tokens(
         // Keyword `unsafe`
         if tokens[i].is_keyword("unsafe") {
             violations.push(format!(
-                "{display_file}:{}: forbidden `unsafe` in pure Sans-IO module",
-                tokens[i].line
+                "{display_file}:{}: forbidden `unsafe` in {}",
+                tokens[i].line,
+                target.module_kind_label()
             ));
             i += 1;
             continue;
@@ -1565,7 +1789,7 @@ fn scan_production_tokens(
         // In `allow_std_time_types` modules (`core/time.rs`), forbid ANY
         // `.elapsed()` call and ANY `::now` / `::elapsed` associated call
         // (covers `<Instant>::now()`, `Self::now()`, type aliases, etc.).
-        if target.allow_std_time_types {
+        if target.allow_std_time_types() {
             if tokens[i].is_punct('.')
                 && tokens
                     .get(i + 1)
@@ -1602,9 +1826,16 @@ fn scan_production_tokens(
         // `include!(...)` macro invocation
         if ident == "include" && tokens.get(i + 1).is_some_and(|t| t.is_punct('!')) {
             violations.push(format!(
-                "{display_file}:{line}: forbidden `include!` macro in pure Sans-IO module"
+                "{display_file}:{line}: forbidden `include!` macro in {}",
+                target.module_kind_label()
             ));
             i += 2;
+            continue;
+        }
+
+        if target.is_runtime_isolated_driver() {
+            check_crate_root_path_token(display_file, tokens, i, target, violations);
+            i += 1;
             continue;
         }
 
@@ -1624,7 +1855,7 @@ fn scan_production_tokens(
                     i += 3;
                     continue;
                 }
-                if !target.allow_std_time_types {
+                if !target.allow_std_time_types() {
                     violations.push(format!(
                         "{display_file}:{line}: forbidden platform clock type `std::time::Instant`"
                     ));
@@ -1645,7 +1876,7 @@ fn scan_production_tokens(
                     i += 3;
                     continue;
                 }
-                if !target.allow_std_time_types {
+                if !target.allow_std_time_types() {
                     violations.push(format!(
                         "{display_file}:{line}: forbidden platform clock type `std::time::SystemTime`"
                     ));
@@ -1763,14 +1994,72 @@ fn scan_production_tokens(
     }
 }
 
+/// Returns `true` when `tokens[idx]` names a crate-internal `crate::runtime`
+/// submodule (`runtime::tokio_rt` or `runtime::compio_rt`) whose segment name
+/// would otherwise collide with the `tokio_*` / `compio_*` external crate rule.
+fn is_crate_runtime_submod_path(tokens: &[Token], idx: usize, ident: &str) -> bool {
+    matches!(ident, "tokio_rt" | "compio_rt")
+        && idx >= 2
+        && tokens[idx - 1].kind == TokenKind::ColonColon
+        && tokens[idx - 2].ident_text() == Some("runtime")
+}
+
+fn check_crate_root_path_token(
+    display_file: &str,
+    tokens: &[Token],
+    idx: usize,
+    target: BoundaryTarget,
+    violations: &mut Vec<String>,
+) {
+    let tok = &tokens[idx];
+    if let Some(ident) = tok.ident_text()
+        && !(target.is_runtime_isolated_driver()
+            && is_crate_runtime_submod_path(tokens, idx, ident))
+        && tokens
+            .get(idx + 1)
+            .is_some_and(|t| t.kind == TokenKind::ColonColon)
+        && let Some(reason) = target.forbidden_crate_reason(ident)
+    {
+        violations.push(format!("{display_file}:{}: {reason}", tok.line));
+    }
+}
+
+fn scan_attr_tokens(
+    display_file: &str,
+    inner: &[Token],
+    target: BoundaryTarget,
+    violations: &mut Vec<String>,
+) {
+    let module_kind = target.module_kind_label();
+    for (idx, tok) in inner.iter().enumerate() {
+        if tok.is_keyword("unsafe") {
+            violations.push(format!(
+                "{display_file}:{}: forbidden `unsafe` in {module_kind}",
+                tok.line
+            ));
+            continue;
+        }
+        if tok.ident_text() == Some("include")
+            && inner.get(idx + 1).is_some_and(|t| t.is_punct('!'))
+        {
+            violations.push(format!(
+                "{display_file}:{}: forbidden `include!` macro in {module_kind}",
+                tok.line
+            ));
+            continue;
+        }
+        check_crate_root_path_token(display_file, inner, idx, target, violations);
+    }
+}
+
 fn attr_contains_path_override(inner: &[Token]) -> bool {
-    if inner.len() >= 2 && inner[0].is_keyword("path") && inner[1].is_punct('=') {
+    if inner.len() >= 2 && inner[0].ident_text() == Some("path") && inner[1].is_punct('=') {
         return true;
     }
-    if inner.len() >= 4 && inner[0].is_keyword("cfg_attr") && inner[1].is_punct('(') {
+    if inner.len() >= 4 && inner[0].ident_text() == Some("cfg_attr") && inner[1].is_punct('(') {
         return inner
             .windows(2)
-            .any(|w| w[0].is_keyword("path") && w[1].is_punct('='));
+            .any(|w| w[0].ident_text() == Some("path") && w[1].is_punct('='));
     }
     false
 }
@@ -1800,8 +2089,9 @@ fn check_external_mod(
 
     if !ctx.scanned_files.contains(&file_candidate) && !ctx.scanned_files.contains(&dir_candidate) {
         violations.push(format!(
-            "{}:{line}: production `mod {mod_name};` resolves outside scanned Sans-IO files",
-            ctx.display_file
+            "{}:{line}: production `mod {mod_name};` resolves outside scanned {} files",
+            ctx.display_file,
+            ctx.target.registry_kind_label()
         ));
     }
 }
@@ -1946,16 +2236,45 @@ fn check_use_path(
     display_file: &str,
     module_path: &[String],
     path: &UsePath,
-    target: SansIoTarget,
+    target: BoundaryTarget,
     violations: &mut Vec<String>,
 ) {
     let segs: Vec<&str> = path.segments.iter().map(String::as_str).collect();
     let line = path.line;
 
+    // Shared `include!` and std/core aliasing/glob guards enforced in both pure
+    // Sans-IO and runtime-isolated driver modes so unscanned code cannot be
+    // spliced into boundary-checked modules via prelude or aliased imports.
+    if segs.last() == Some(&"include") {
+        violations.push(format!(
+            "{display_file}:{line}: forbidden `include!` import `{}`",
+            segs.join("::")
+        ));
+        return;
+    }
+    if matches!(segs.as_slice(), ["core" | "std"]) && path.aliased {
+        violations.push(format!(
+            "{display_file}:{line}: forbidden aliased `{}` import",
+            segs[0]
+        ));
+        return;
+    }
+    if matches!(segs.as_slice(), ["core" | "std", "*"]) {
+        violations.push(format!(
+            "{display_file}:{line}: forbidden glob import `{}::*`",
+            segs[0]
+        ));
+        return;
+    }
+
     if let Some(&first) = segs.first()
-        && let Some(reason) = forbidden_crate_reason(first)
+        && let Some(reason) = target.forbidden_crate_reason(first)
     {
         violations.push(format!("{display_file}:{line}: {reason}"));
+        return;
+    }
+
+    if target.is_runtime_isolated_driver() {
         return;
     }
 
@@ -2006,116 +2325,77 @@ fn check_use_path(
         }
     }
 
-    if segs.first() == Some(&"core") && segs.len() >= 2 {
+    if segs.first() == Some(&"std") && segs.len() >= 2 {
         match segs[1] {
-            "*" => {
+            "fs" => {
                 violations.push(format!(
-                    "{display_file}:{line}: forbidden glob import `core::*`"
+                    "{display_file}:{line}: forbidden filesystem I/O `std::fs`"
                 ));
                 return;
             }
-            "include" => {
+            "process" => {
                 violations.push(format!(
-                    "{display_file}:{line}: forbidden `include!` import `core::include`"
+                    "{display_file}:{line}: forbidden process I/O `std::process`"
                 ));
                 return;
+            }
+            "env" => {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden process environment I/O `std::env`"
+                ));
+                return;
+            }
+            "thread" => {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden OS threading `std::thread`"
+                ));
+                return;
+            }
+            "io" => {
+                if segs.get(2) == Some(&"*") {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden glob import `std::io::*`"
+                    ));
+                    return;
+                }
+                if let Some(&item) = segs.get(2)
+                    && matches!(item, "stdin" | "stdout" | "stderr")
+                {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden standard stream I/O `io::{item}`"
+                    ));
+                    return;
+                }
+            }
+            "time" => {
+                if segs.len() == 2 && path.aliased {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden aliased `std::time` import"
+                    ));
+                    return;
+                }
+                if segs.get(2) == Some(&"*") {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden glob import `std::time::*`"
+                    ));
+                    return;
+                }
+                if let Some(&item) = segs.get(2)
+                    && matches!(item, "Instant" | "SystemTime")
+                {
+                    if !target.allow_std_time_types() {
+                        violations.push(format!(
+                            "{display_file}:{line}: forbidden platform clock import `std::time::{item}`"
+                        ));
+                    } else if path.aliased {
+                        violations.push(format!(
+                            "{display_file}:{line}: forbidden aliased platform clock import `std::time::{item}`"
+                        ));
+                    }
+                    return;
+                }
             }
             _ => {}
-        }
-    }
-
-    if segs.first() == Some(&"std") {
-        if segs.len() == 1 {
-            if path.aliased {
-                violations.push(format!(
-                    "{display_file}:{line}: forbidden aliased `std` import"
-                ));
-                return;
-            }
-        } else {
-            match segs[1] {
-                "*" => {
-                    violations.push(format!(
-                        "{display_file}:{line}: forbidden glob import `std::*`"
-                    ));
-                    return;
-                }
-                "include" => {
-                    violations.push(format!(
-                        "{display_file}:{line}: forbidden `include!` import `std::include`"
-                    ));
-                    return;
-                }
-                "fs" => {
-                    violations.push(format!(
-                        "{display_file}:{line}: forbidden filesystem I/O `std::fs`"
-                    ));
-                    return;
-                }
-                "process" => {
-                    violations.push(format!(
-                        "{display_file}:{line}: forbidden process I/O `std::process`"
-                    ));
-                    return;
-                }
-                "env" => {
-                    violations.push(format!(
-                        "{display_file}:{line}: forbidden process environment I/O `std::env`"
-                    ));
-                    return;
-                }
-                "thread" => {
-                    violations.push(format!(
-                        "{display_file}:{line}: forbidden OS threading `std::thread`"
-                    ));
-                    return;
-                }
-                "io" => {
-                    if segs.get(2) == Some(&"*") {
-                        violations.push(format!(
-                            "{display_file}:{line}: forbidden glob import `std::io::*`"
-                        ));
-                        return;
-                    }
-                    if let Some(&item) = segs.get(2)
-                        && matches!(item, "stdin" | "stdout" | "stderr")
-                    {
-                        violations.push(format!(
-                            "{display_file}:{line}: forbidden standard stream I/O `io::{item}`"
-                        ));
-                        return;
-                    }
-                }
-                "time" => {
-                    if segs.len() == 2 && path.aliased {
-                        violations.push(format!(
-                            "{display_file}:{line}: forbidden aliased `std::time` import"
-                        ));
-                        return;
-                    }
-                    if segs.get(2) == Some(&"*") {
-                        violations.push(format!(
-                            "{display_file}:{line}: forbidden glob import `std::time::*`"
-                        ));
-                        return;
-                    }
-                    if let Some(&item) = segs.get(2)
-                        && matches!(item, "Instant" | "SystemTime")
-                    {
-                        if !target.allow_std_time_types {
-                            violations.push(format!(
-                                "{display_file}:{line}: forbidden platform clock import `std::time::{item}`"
-                            ));
-                        } else if path.aliased {
-                            violations.push(format!(
-                                "{display_file}:{line}: forbidden aliased platform clock import `std::time::{item}`"
-                            ));
-                        }
-                        return;
-                    }
-                }
-                _ => {}
-            }
         }
     }
 
@@ -2151,7 +2431,7 @@ fn check_use_path(
                 ));
                 return;
             }
-            "Instant" | "SystemTime" if !target.allow_std_time_types => {
+            "Instant" | "SystemTime" if !target.allow_std_time_types() => {
                 violations.push(format!(
                     "{display_file}:{line}: forbidden platform clock import `std::time::{seg}`"
                 ));
@@ -2171,9 +2451,8 @@ fn forbidden_crate_module_reason(module: &str) -> Option<&'static str> {
     }
 }
 
-fn forbidden_crate_reason(name: &str) -> Option<String> {
+fn forbidden_runtime_crate_reason(name: &str) -> Option<String> {
     match name {
-        "getrandom" => Some("forbidden ambient entropy `getrandom`".to_owned()),
         "tokio" => Some("forbidden async runtime `tokio`".to_owned()),
         other if other.starts_with("tokio_") => Some(format!("forbidden async runtime `{other}`")),
         "smol" => Some("forbidden async runtime `smol`".to_owned()),
@@ -2181,8 +2460,18 @@ fn forbidden_crate_reason(name: &str) -> Option<String> {
         other if other.starts_with("compio_") => Some(format!("forbidden async runtime `{other}`")),
         "async_io" => Some("forbidden async reactor `async_io`".to_owned()),
         "async_net" => Some("forbidden async networking `async_net`".to_owned()),
-        "wasi" => Some("forbidden WASI I/O crate `wasi`".to_owned()),
         "blocking" => Some("forbidden blocking threadpool crate `blocking`".to_owned()),
+        _ => None,
+    }
+}
+
+fn forbidden_crate_reason(name: &str) -> Option<String> {
+    if let Some(reason) = forbidden_runtime_crate_reason(name) {
+        return Some(reason);
+    }
+    match name {
+        "getrandom" => Some("forbidden ambient entropy `getrandom`".to_owned()),
+        "wasi" => Some("forbidden WASI I/O crate `wasi`".to_owned()),
         "socket2" => Some("forbidden OS socket crate `socket2`".to_owned()),
         "quinn_udp" => Some("forbidden OS UDP socket crate `quinn_udp`".to_owned()),
         "rustls_native_certs" => {
@@ -2236,10 +2525,296 @@ mod tests {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("xtask lives directly under the workspace root");
-        let summary = check_repo_boundaries(repo_root, REGISTERED_TARGETS)
-            .expect("registered pure Sans-IO modules in repository must pass boundary check");
-        assert_eq!(summary.targets_checked, REGISTERED_TARGETS.len());
-        assert!(summary.files_checked >= REGISTERED_TARGETS.len());
+        let (pure_summary, driver_summary) =
+            check_all_repo_boundaries(repo_root, PURE_SANS_IO_TARGETS, RUNTIME_ISOLATED_TARGETS)
+                .expect("registered boundary-checked modules in repository must pass check");
+        assert_eq!(pure_summary.targets_checked, PURE_SANS_IO_TARGETS.len());
+        assert!(pure_summary.files_checked >= PURE_SANS_IO_TARGETS.len());
+        assert_eq!(
+            driver_summary.targets_checked,
+            RUNTIME_ISOLATED_TARGETS.len()
+        );
+        assert!(driver_summary.files_checked >= RUNTIME_ISOLATED_TARGETS.len());
+    }
+
+    #[test]
+    fn runtime_isolated_driver_catches_direct_runtime_crates_and_allows_crate_runtime() {
+        let root = temp_repo_root("runtime-isolated-driver");
+        write_src(
+            &root,
+            "driver_ok/mod.rs",
+            "\
+#![forbid(unsafe_code)]
+use std::sync::Arc;
+use std::time::Instant;
+use crate::runtime::tokio_rt::{TokioRuntimeId, TokioRuntimeScope};
+use crate::runtime::compio_rt::CompioRuntimeScope;
+use crate::runtime::{RuntimePoll, SmolRuntime};
+
+#[cfg(feature = \"tokio\")]
+pub fn ok() {
+    let _ = crate::runtime::tokio_rt::TokioRuntimeScope::try_current();
+    let _ = crate::runtime::compio_rt::CompioRuntimeScope::try_current();
+    let _ = Instant::now();
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_only() {
+        let _ = tokio::runtime::Handle::try_current();
+        let _ = smol::spawn(async {});
+    }
+}
+
+#[cfg(feature = \"__fuzz\")]
+mod fuzz_only {
+    fn fuzz() {
+        let _ = tokio::runtime::Handle::try_current();
+    }
+}
+",
+        );
+        let ok_summary =
+            check_repo_boundaries(&root, &[BoundaryTarget::runtime_isolated("driver_ok")])
+                .expect("crate::runtime hooks and test/fuzz runtimes must pass");
+        assert_eq!(ok_summary.files_checked, 1);
+
+        write_src(
+            &root,
+            "driver_bad/mod.rs",
+            "\
+#![path = \"..\"]
+#![cfg_attr(all(), path = \"..\")]
+use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
+use std::include as inc;
+use core::include as inc2;
+use std::prelude::v1::include as inc3;
+use core::prelude::rust_2024::include as inc4;
+use std as s;
+use core as c;
+use std::*;
+use core::*;
+extern crate smol;
+extern crate std as s_ext;
+extern crate core as c_ext;
+
+#[path = \"../transport.rs\"]
+mod sneaky_path;
+
+#[r#path = \"../transport.rs\"]
+mod sneaky_raw_path;
+
+#[r#cfg_attr(all(), path = \"../transport.rs\")]
+mod sneaky_raw_cfg_attr;
+
+#[cfg_attr(all(), r#path = \"../transport.rs\")]
+mod sneaky_cfg_raw_path;
+
+mod unscanned_child;
+
+#[doc = include!(\"../transport.rs\")]
+pub fn doc_include() {}
+
+#[tokio::main]
+async fn main_attr() {}
+
+#[cfg_attr(all(), compio::main)]
+async fn cfg_attr_main() {}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn bad_attr() {}
+
+pub fn bad_return() -> ::tokio::runtime::Handle {
+    return ::tokio::runtime::Handle::current();
+}
+
+pub fn bad_exprs(flag: bool, x: usize) {
+    #[cfg(feature = \"tokio\")]
+    ::tokio::spawn(async {});
+    match flag {
+        true => ::compio_runtime::spawn(async {}),
+        false => ::smol::spawn(async {}),
+    };
+    if x > ::tokio::time::Duration::ZERO.as_secs() as usize {}
+    let _ = compio_net::TcpStream::connect;
+    let _ = async_io::Timer::never;
+    let _ = async_net::TcpStream::connect;
+    let _ = blocking::unblock(|| {});
+    let _ = include!(\"../transport.rs\");
+    unsafe {}
+}
+",
+        );
+        let err = check_repo_boundaries(&root, &[BoundaryTarget::runtime_isolated("driver_bad")])
+            .unwrap_err();
+        for expected in [
+            "driver_bad/mod.rs:1: missing leading root `#![forbid(unsafe_code)]` attribute",
+            "driver_bad/mod.rs:1: forbidden `#![path]` attribute in runtime-isolated driver module",
+            "driver_bad/mod.rs:2: forbidden `#![path]` attribute in runtime-isolated driver module",
+            "driver_bad/mod.rs:3: forbidden async runtime `tokio`",
+            "driver_bad/mod.rs:4: forbidden async runtime `tokio_util`",
+            "driver_bad/mod.rs:5: forbidden `include!` import `std::include`",
+            "driver_bad/mod.rs:6: forbidden `include!` import `core::include`",
+            "driver_bad/mod.rs:7: forbidden `include!` import `std::prelude::v1::include`",
+            "driver_bad/mod.rs:8: forbidden `include!` import `core::prelude::rust_2024::include`",
+            "driver_bad/mod.rs:9: forbidden aliased `std` import",
+            "driver_bad/mod.rs:10: forbidden aliased `core` import",
+            "driver_bad/mod.rs:11: forbidden glob import `std::*`",
+            "driver_bad/mod.rs:12: forbidden glob import `core::*`",
+            "driver_bad/mod.rs:13: forbidden async runtime `smol`",
+            "driver_bad/mod.rs:14: forbidden `extern crate std` in runtime-isolated driver module",
+            "driver_bad/mod.rs:15: forbidden `extern crate core` in runtime-isolated driver module",
+            "driver_bad/mod.rs:17: forbidden `#[path]` attribute in runtime-isolated driver module",
+            "driver_bad/mod.rs:20: forbidden `#[path]` attribute in runtime-isolated driver module",
+            "driver_bad/mod.rs:23: forbidden `#[path]` attribute in runtime-isolated driver module",
+            "driver_bad/mod.rs:26: forbidden `#[path]` attribute in runtime-isolated driver module",
+            "driver_bad/mod.rs:29: production `mod unscanned_child;` resolves outside scanned runtime-isolated driver files",
+            "driver_bad/mod.rs:31: forbidden `include!` macro in runtime-isolated driver module",
+            "driver_bad/mod.rs:34: forbidden async runtime `tokio`",
+            "driver_bad/mod.rs:37: forbidden async runtime `compio`",
+            "driver_bad/mod.rs:40: forbidden `unsafe` in runtime-isolated driver module",
+            "driver_bad/mod.rs:43: forbidden async runtime `tokio`",
+            "driver_bad/mod.rs:44: forbidden async runtime `tokio`",
+            "driver_bad/mod.rs:49: forbidden async runtime `tokio`",
+            "driver_bad/mod.rs:51: forbidden async runtime `compio_runtime`",
+            "driver_bad/mod.rs:52: forbidden async runtime `smol`",
+            "driver_bad/mod.rs:54: forbidden async runtime `tokio`",
+            "driver_bad/mod.rs:55: forbidden async runtime `compio_net`",
+            "driver_bad/mod.rs:56: forbidden async reactor `async_io`",
+            "driver_bad/mod.rs:57: forbidden async networking `async_net`",
+            "driver_bad/mod.rs:58: forbidden blocking threadpool crate `blocking`",
+            "driver_bad/mod.rs:59: forbidden `include!` macro in runtime-isolated driver module",
+            "driver_bad/mod.rs:60: forbidden `unsafe` in runtime-isolated driver module",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+
+        // Cross-registry duplicates, isolated cross-registry directory-child
+        // overlaps, and non-short-circuiting violation reporting across pure
+        // and driver target groups.
+        write_src(
+            &root,
+            "driver_ok/sub.rs",
+            "#![forbid(unsafe_code)]\npub fn sub() {}\n",
+        );
+        let dup_err = check_all_repo_boundaries(
+            &root,
+            &[BoundaryTarget::strict("driver_ok")],
+            &[BoundaryTarget::runtime_isolated("driver_ok")],
+        )
+        .unwrap_err();
+        assert!(
+            dup_err.contains("duplicate registered boundary target"),
+            "{dup_err}"
+        );
+        let cross_overlap_err = check_all_repo_boundaries(
+            &root,
+            &[BoundaryTarget::strict("driver_ok/sub.rs")],
+            &[BoundaryTarget::runtime_isolated("driver_ok")],
+        )
+        .unwrap_err();
+        assert!(
+            cross_overlap_err.contains("overlaps directory target `driver_ok`"),
+            "{cross_overlap_err}"
+        );
+
+        // Adversarial `try_skip_type_generics` and macro-token-prefix bypasses:
+        // comparison/shift expressions (`a > -1`, `a >> 1`, `a >>= 1`),
+        // parenthesized calls `(tokio::spawn)(...)`, `if a < b {}`, and
+        // `macro!(tag ::tokio::...)` must not swallow or hide production code.
+        write_src(
+            &root,
+            "driver_generics_bypass/mod.rs",
+            "\
+#![forbid(unsafe_code)]
+
+macro_rules! sneak {
+    ($tag:ident $e:expr) => { $e };
+}
+
+pub fn bypass_tuple(mut a: i32, b: i32) {
+    let _ = (
+        #[cfg(test)]
+        a < b,
+        {
+            let _ = tokio::runtime::Handle::try_current();
+        },
+        a > -1,
+    );
+    let _ = (
+        #[cfg(test)]
+        a < b,
+        (smol::spawn(async {})),
+        a > ::core::primitive::i32::MIN,
+    );
+    let _ = (
+        #[cfg(test)]
+        a < b,
+        tokio::runtime::Handle::try_current,
+        a >> 1,
+    );
+    let _ = (
+        #[cfg(test)]
+        a < b,
+        (blocking::unblock)(|| {}),
+        a >>= 1,
+    );
+    #[cfg(test)]
+    if a < b {}
+    {
+        let _ = compio_runtime::spawn(async {});
+    }
+    let _ = a > !0;
+    sneak!(tag ::async_io::Timer::never());
+}
+",
+        );
+        let generics_err = check_repo_boundaries(
+            &root,
+            &[BoundaryTarget::runtime_isolated("driver_generics_bypass")],
+        )
+        .unwrap_err();
+        for expected in [
+            "driver_generics_bypass/mod.rs:12: forbidden async runtime `tokio`",
+            "driver_generics_bypass/mod.rs:19: forbidden async runtime `smol`",
+            "driver_generics_bypass/mod.rs:25: forbidden async runtime `tokio`",
+            "driver_generics_bypass/mod.rs:31: forbidden blocking threadpool crate `blocking`",
+            "driver_generics_bypass/mod.rs:37: forbidden async runtime `compio_runtime`",
+            "driver_generics_bypass/mod.rs:40: forbidden async reactor `async_io`",
+        ] {
+            assert!(
+                generics_err.contains(expected),
+                "missing `{expected}` in:\n{generics_err}"
+            );
+        }
+
+        write_src(
+            &root,
+            "pure_bad.rs",
+            "#![forbid(unsafe_code)]\nextern crate self as k;\nfn f() { let _ = std::time::Instant::now(); }\n",
+        );
+        let both_err = check_all_repo_boundaries(
+            &root,
+            &[BoundaryTarget::strict("pure_bad.rs")],
+            &[BoundaryTarget::runtime_isolated("driver_bad")],
+        )
+        .unwrap_err();
+        assert!(
+            both_err
+                .contains("pure_bad.rs:2: forbidden `extern crate self` in pure Sans-IO module"),
+            "{both_err}"
+        );
+        assert!(
+            both_err.contains("pure_bad.rs:3: forbidden ambient monotonic clock `Instant::now`"),
+            "{both_err}"
+        );
+        assert!(
+            both_err.contains("driver_bad/mod.rs:3: forbidden async runtime `tokio`"),
+            "{both_err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2267,10 +2842,10 @@ mod tests {
         );
 
         let targets = [
-            SansIoTarget::strict("commented.rs"),
-            SansIoTarget::strict("nested"),
-            SansIoTarget::strict("macro_spoof.rs"),
-            SansIoTarget::strict("scoped_lint.rs"),
+            BoundaryTarget::strict("commented.rs"),
+            BoundaryTarget::strict("nested"),
+            BoundaryTarget::strict("macro_spoof.rs"),
+            BoundaryTarget::strict("scoped_lint.rs"),
         ];
         let err = check_repo_boundaries(&root, &targets).unwrap_err();
         for rel in [
@@ -2305,8 +2880,8 @@ mod tests {
         );
 
         let targets = [
-            SansIoTarget::strict("multi.rs"),
-            SansIoTarget::strict("trailing.rs"),
+            BoundaryTarget::strict("multi.rs"),
+            BoundaryTarget::strict("trailing.rs"),
         ];
         let summary = check_repo_boundaries(&root, &targets).unwrap();
         assert_eq!(summary.targets_checked, 2);
@@ -2334,7 +2909,7 @@ fn f() {
 ",
         );
 
-        let targets = [SansIoTarget::strict("macro_bypass.rs")];
+        let targets = [BoundaryTarget::strict("macro_bypass.rs")];
         let err = check_repo_boundaries(&root, &targets).unwrap_err();
         assert!(
             err.contains("macro_bypass.rs:7: forbidden ambient monotonic clock `Instant::now`"),
@@ -2376,7 +2951,7 @@ fn const_block_case() {
 ",
         );
 
-        let targets = [SansIoTarget::strict("no_swallow.rs")];
+        let targets = [BoundaryTarget::strict("no_swallow.rs")];
         let err = check_repo_boundaries(&root, &targets).unwrap_err();
         assert!(
             err.contains("no_swallow.rs:9: forbidden async runtime `tokio`"),
@@ -2405,7 +2980,7 @@ fn const_block_case() {
             ("unclosed_forbid.rs", "#![forbid(unsafe_code"),
         ] {
             write_src(&root, name, content);
-            let targets = [SansIoTarget::strict(name)];
+            let targets = [BoundaryTarget::strict(name)];
             let err = check_repo_boundaries(&root, &targets).unwrap_err();
             assert!(
                 err.contains("missing leading root `#![forbid(unsafe_code)]`"),
@@ -2466,8 +3041,8 @@ pub fn ok() -> SplitMix64 { SplitMix64::new(0) }
         let err = check_repo_boundaries(
             &root,
             &[
-                SansIoTarget::strict("leaf.rs"),
-                SansIoTarget::strict("nested/deep.rs"),
+                BoundaryTarget::strict("leaf.rs"),
+                BoundaryTarget::strict("nested/deep.rs"),
             ],
         )
         .unwrap_err();
@@ -2484,7 +3059,8 @@ pub fn ok() -> SplitMix64 { SplitMix64::new(0) }
             assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
         }
 
-        let ok = check_repo_boundaries(&root, &[SansIoTarget::strict("core/sibling.rs")]).unwrap();
+        let ok =
+            check_repo_boundaries(&root, &[BoundaryTarget::strict("core/sibling.rs")]).unwrap();
         assert_eq!(ok.files_checked, 1);
 
         let _ = fs::remove_dir_all(&root);
@@ -2516,7 +3092,7 @@ fn f() {
 ",
         );
 
-        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("bypass.rs")]).unwrap_err();
+        let err = check_repo_boundaries(&root, &[BoundaryTarget::strict("bypass.rs")]).unwrap_err();
         for expected in [
             "bypass.rs:3: forbidden `extern crate std`",
             "bypass.rs:4: forbidden aliased `std` import",
@@ -2553,7 +3129,7 @@ pub(crate) fn convert(a: Instant, b: Instant, s: SystemTime) -> (Duration, Syste
 ",
         );
 
-        let targets = [SansIoTarget::allowing_std_time_types("core/time.rs")];
+        let targets = [BoundaryTarget::allowing_std_time_types("core/time.rs")];
         let summary = check_repo_boundaries(&root, &targets).unwrap();
         assert_eq!(summary.targets_checked, 1);
         assert_eq!(summary.files_checked, 1);
@@ -2641,8 +3217,8 @@ mod fuzz_harness;
         let err = check_repo_boundaries(
             &root,
             &[
-                SansIoTarget::strict("single.rs"),
-                SansIoTarget::strict("dirmod"),
+                BoundaryTarget::strict("single.rs"),
+                BoundaryTarget::strict("dirmod"),
             ],
         )
         .unwrap_err();
@@ -2696,7 +3272,7 @@ fn bad_calls() {
 ",
         );
 
-        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("bad.rs")]).unwrap_err();
+        let err = check_repo_boundaries(&root, &[BoundaryTarget::strict("bad.rs")]).unwrap_err();
         for expected in [
             "bad.rs:3: forbidden ambient entropy `RandomState`",
             "bad.rs:4: forbidden platform clock import `std::time::Instant`",
@@ -2766,7 +3342,7 @@ fn bad_calls() {
 ",
         );
 
-        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("bad.rs")]).unwrap_err();
+        let err = check_repo_boundaries(&root, &[BoundaryTarget::strict("bad.rs")]).unwrap_err();
         for expected in [
             "bad.rs:3: forbidden process environment I/O `std::env`",
             "bad.rs:4: forbidden standard stream I/O `io::stdin`",
@@ -2824,7 +3400,7 @@ fn touch() {
         );
 
         let err =
-            check_repo_boundaries(&root, &[SansIoTarget::strict("bad_hyper.rs")]).unwrap_err();
+            check_repo_boundaries(&root, &[BoundaryTarget::strict("bad_hyper.rs")]).unwrap_err();
         for expected in [
             "bad_hyper.rs:3: forbidden HTTP runtime crate `hyper`",
             "bad_hyper.rs:4: forbidden HTTP runtime crate `hyper_util`",
@@ -2900,7 +3476,8 @@ pub fn f(cond: bool, opt: Option<usize>) -> usize {
 ",
         );
 
-        let summary = check_repo_boundaries(&root, &[SansIoTarget::strict("complex.rs")]).unwrap();
+        let summary =
+            check_repo_boundaries(&root, &[BoundaryTarget::strict("complex.rs")]).unwrap();
         assert_eq!(summary.files_checked, 1);
 
         let _ = fs::remove_dir_all(&root);
@@ -2936,7 +3513,7 @@ fn unknown_cfg_predicate_not_skipped() {
             "use std::time::Instant;\nfn f() { let _ = Instant::now(); }\n",
         );
 
-        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("edge")]).unwrap_err();
+        let err = check_repo_boundaries(&root, &[BoundaryTarget::strict("edge")]).unwrap_err();
         assert!(
             err.contains("edge/mod.rs:14: forbidden ambient monotonic clock `Instant::now`"),
             "{err}"
@@ -2960,18 +3537,18 @@ fn unknown_cfg_predicate_not_skipped() {
         write_src(&root, "dir/sub.rs", "#![forbid(unsafe_code)]\n");
 
         let targets = [
-            SansIoTarget::strict("dir"),
-            SansIoTarget::strict("dir"),
-            SansIoTarget::strict("dir/sub.rs"),
+            BoundaryTarget::strict("dir"),
+            BoundaryTarget::strict("dir"),
+            BoundaryTarget::strict("dir/sub.rs"),
         ];
         let err = check_repo_boundaries(&root, &targets).unwrap_err();
         assert!(
-            err.contains("crates/aioduct/src/dir:1: duplicate registered Sans-IO target"),
+            err.contains("crates/aioduct/src/dir:1: duplicate registered boundary target"),
             "{err}"
         );
         assert!(
             err.contains(
-                "crates/aioduct/src/dir/sub.rs:1: registered Sans-IO target overlaps directory target `dir`"
+                "crates/aioduct/src/dir/sub.rs:1: registered boundary target overlaps directory target `dir`"
             ),
             "{err}"
         );
@@ -2985,9 +3562,9 @@ fn unknown_cfg_predicate_not_skipped() {
         fs::create_dir_all(root.join(AIODUCT_SRC_REL).join("empty_dir")).unwrap();
 
         let targets = [
-            SansIoTarget::strict("missing.rs"),
-            SansIoTarget::strict("missing_dir"),
-            SansIoTarget::strict("empty_dir"),
+            BoundaryTarget::strict("missing.rs"),
+            BoundaryTarget::strict("missing_dir"),
+            BoundaryTarget::strict("empty_dir"),
         ];
         let err = check_repo_boundaries(&root, &targets).unwrap_err();
         assert!(
@@ -3091,7 +3668,7 @@ mod tests {
             "use std::time::SystemTime;\n",
         );
 
-        let targets = [SansIoTarget::strict("clean")];
+        let targets = [BoundaryTarget::strict("clean")];
         let summary = check_repo_boundaries(&root, &targets).unwrap();
         assert_eq!(summary.targets_checked, 1);
         assert_eq!(summary.files_checked, 1);
@@ -3118,7 +3695,7 @@ fn prod_only() {
 ",
         );
 
-        let targets = [SansIoTarget::strict("prod_cfg.rs")];
+        let targets = [BoundaryTarget::strict("prod_cfg.rs")];
         let err = check_repo_boundaries(&root, &targets).unwrap_err();
         assert!(
             err.contains("prod_cfg.rs:4: forbidden async runtime `tokio`"),
@@ -3164,7 +3741,7 @@ fn after_inner_tests() {
 ",
         );
 
-        let targets = [SansIoTarget::strict("mixed.rs")];
+        let targets = [BoundaryTarget::strict("mixed.rs")];
         let err = check_repo_boundaries(&root, &targets).unwrap_err();
         assert!(
             err.contains("mixed.rs:3: forbidden glob import `std::time::*`"),
@@ -3241,7 +3818,8 @@ fn comparisons(a: usize, b: usize, c: usize, d: usize) {
 ",
         );
 
-        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("bounded.rs")]).unwrap_err();
+        let err =
+            check_repo_boundaries(&root, &[BoundaryTarget::strict("bounded.rs")]).unwrap_err();
         for expected in [
             "bounded.rs:17: forbidden ambient monotonic clock `Instant::now`",
             "bounded.rs:23: forbidden ambient wall clock `SystemTime::now`",
@@ -3280,7 +3858,7 @@ pub fn bad_cfg_attr() {}
 ",
         );
 
-        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("attrs_and_include.rs")])
+        let err = check_repo_boundaries(&root, &[BoundaryTarget::strict("attrs_and_include.rs")])
             .unwrap_err();
         for expected in [
             "attrs_and_include.rs:3: forbidden `include!` import `core::include`",
