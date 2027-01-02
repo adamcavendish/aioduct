@@ -2,10 +2,10 @@
 //! lookup helpers.
 
 /// Number of entries in the RFC 9204 Appendix A QPACK static table.
-pub(crate) const STATIC_TABLE_LEN: usize = 99;
+pub const STATIC_TABLE_LEN: usize = 99;
 
 /// Complete RFC 9204 Appendix A QPACK static table `(name, value)`.
-pub(crate) const STATIC_TABLE: [(&[u8], &[u8]); STATIC_TABLE_LEN] = [
+pub const STATIC_TABLE: [(&[u8], &[u8]); STATIC_TABLE_LEN] = [
     (b":authority", b""),                                    // 0
     (b":path", b"/"),                                        // 1
     (b"age", b"0"),                                          // 2
@@ -118,7 +118,7 @@ pub(crate) const STATIC_TABLE: [(&[u8], &[u8]); STATIC_TABLE_LEN] = [
 
 /// Result of looking up a `(name, value)` pair in the QPACK static table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StaticMatch {
+pub enum StaticMatch {
     /// Both name and value match entry at `index`.
     Exact(u8),
     /// Only the field name matches entry at `index`.
@@ -132,7 +132,7 @@ pub(crate) enum StaticMatch {
 /// Dispatches directly on name length and exact byte slices for O(1) encoding
 /// with zero heap allocation.
 #[inline]
-pub(crate) fn lookup(name: &[u8], value: &[u8]) -> StaticMatch {
+pub fn lookup(name: &[u8], value: &[u8]) -> StaticMatch {
     match name {
         b":authority" => match value {
             b"" => StaticMatch::Exact(0),

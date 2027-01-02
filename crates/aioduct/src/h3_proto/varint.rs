@@ -1,13 +1,13 @@
 //! RFC 9000 §16 QUIC variable-length integer encoder and streaming decoder.
 
 /// Maximum value representable in a 62-bit QUIC variable-length integer (`2^62 - 1`).
-pub(crate) const MAX_VARINT: u64 = (1u64 << 62) - 1;
+pub const MAX_VARINT: u64 = (1u64 << 62) - 1;
 
 /// Returns the minimal byte width (1, 2, 4, or 8) needed to encode `value`,
 /// or `None` if `value > MAX_VARINT`.
 #[cfg(test)]
 #[inline]
-pub(crate) const fn encoded_len(value: u64) -> Option<usize> {
+pub const fn encoded_len(value: u64) -> Option<usize> {
     if value < (1u64 << 6) {
         Some(1)
     } else if value < (1u64 << 14) {
@@ -24,7 +24,7 @@ pub(crate) const fn encoded_len(value: u64) -> Option<usize> {
 /// Encodes `value` into a stack buffer and returns `(buf, len)`, or `None` if
 /// `value > MAX_VARINT`.
 #[inline]
-pub(crate) fn encode_to_array(value: u64) -> Option<([u8; 8], usize)> {
+pub fn encode_to_array(value: u64) -> Option<([u8; 8], usize)> {
     //= references/rfc/rfc9000.txt#section-16
     //# The QUIC variable-length integer encoding reserves the two most
     //# significant bits of the first byte to encode the base-2 logarithm of
@@ -58,7 +58,7 @@ pub(crate) fn encode_to_array(value: u64) -> Option<([u8; 8], usize)> {
 /// Appends the minimal QUIC varint encoding of `value` to `out`.
 /// Returns `false` without mutating `out` if `value > MAX_VARINT`.
 #[inline]
-pub(crate) fn encode_vec(value: u64, out: &mut Vec<u8>) -> bool {
+pub fn encode_vec(value: u64, out: &mut Vec<u8>) -> bool {
     let Some((bytes, len)) = encode_to_array(value) else {
         return false;
     };
@@ -71,7 +71,7 @@ pub(crate) fn encode_vec(value: u64, out: &mut Vec<u8>) -> bool {
 ///
 /// Non-minimal encodings are accepted per RFC 9000 §16.
 #[inline]
-pub(crate) fn decode(buf: &[u8]) -> Option<(u64, usize)> {
+pub fn decode(buf: &[u8]) -> Option<(u64, usize)> {
     //= references/rfc/rfc9000.txt#section-16
     //# Values do not need to be encoded on the minimum number of bytes
     //# necessary, with the sole exception of the Frame Type field; see
@@ -105,7 +105,7 @@ pub(crate) fn decode(buf: &[u8]) -> Option<(u64, usize)> {
 
 /// Incremental, zero-allocation streaming QUIC variable-length integer decoder.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct VarIntDecoder {
+pub struct VarIntDecoder {
     buf: [u8; 8],
     len: u8,
 }
@@ -113,7 +113,7 @@ pub(crate) struct VarIntDecoder {
 impl VarIntDecoder {
     /// Create a fresh decoder awaiting the first byte of a varint.
     #[inline]
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             buf: [0; 8],
             len: 0,
@@ -122,7 +122,7 @@ impl VarIntDecoder {
 
     /// Returns `true` if at least one byte of an incomplete varint has been buffered.
     #[inline]
-    pub(crate) const fn has_partial_bytes(&self) -> bool {
+    pub const fn has_partial_bytes(&self) -> bool {
         self.len > 0
     }
 
@@ -130,7 +130,7 @@ impl VarIntDecoder {
     /// (and resetting the decoder for reuse), or `(None, chunk.len())` if more
     /// bytes are required.
     #[inline]
-    pub(crate) fn feed(&mut self, chunk: &[u8]) -> (Option<u64>, usize) {
+    pub fn feed(&mut self, chunk: &[u8]) -> (Option<u64>, usize) {
         if chunk.is_empty() {
             return (None, 0);
         }

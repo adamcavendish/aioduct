@@ -1175,7 +1175,7 @@ impl Drop for ConnectionHandles {
 /// closes the QUIC handshake promptly and fires `handles_disposed()`.
 #[derive(Debug)]
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub(crate) struct QuicConnecting {
+pub struct QuicConnecting {
     shared: Arc<ConnectionShared>,
     handles: Option<Arc<ConnectionHandles>>,
 }
@@ -1239,7 +1239,7 @@ impl QuicConnecting {
     }
 
     /// Return the connection driver's lifecycle tracker.
-    pub(crate) fn driver(&self) -> &Driver {
+    pub fn driver(&self) -> &Driver {
         &self.shared.driver
     }
 
@@ -1372,7 +1372,7 @@ impl Future for LocalQuicConnecting {
 /// Cloneable `Send + Sync` handle to an established QUIC connection backed by
 /// `quinn-proto`.
 #[derive(Clone, Debug)]
-pub(crate) struct QuicConnection {
+pub struct QuicConnection {
     handles: Arc<ConnectionHandles>,
 }
 
@@ -1383,7 +1383,7 @@ impl QuicConnection {
     }
 
     /// Return the connection driver's lifecycle tracker.
-    pub(crate) fn driver(&self) -> &Driver {
+    pub fn driver(&self) -> &Driver {
         &self.shared().driver
     }
 
@@ -1393,7 +1393,7 @@ impl QuicConnection {
     ///
     /// If the QUIC driver has already finished, `task` is dropped immediately
     /// outside the connection lock so its destructor finalizes synchronously.
-    pub(crate) fn attach_driver_task(&self, task: BoxUnitFuture) {
+    pub fn attach_driver_task(&self, task: BoxUnitFuture) {
         let (dropped_task, wake) = {
             let mut state = self.shared().state.lock();
             if state.driver_finished {
@@ -1413,18 +1413,18 @@ impl QuicConnection {
     /// Return `true` while the QUIC driver is actively flushing an in-progress
     /// transmit burst or kernel completion so graceful shutdown defers closing
     /// until queued frames hit the wire.
-    pub(crate) fn tx_flush_in_progress(&self) -> bool {
+    pub fn tx_flush_in_progress(&self) -> bool {
         self.shared().tx_flush_in_progress.load(Ordering::Acquire)
     }
 
     /// Close the QUIC connection with application `error_code` and `reason`.
-    pub(crate) fn close(&self, error_code: VarInt, reason: &[u8]) {
+    pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         self.shared()
             .close_local(error_code, Bytes::copy_from_slice(reason));
     }
 
     /// Return the terminal [`ConnectionError`] if this connection has already closed.
-    pub(crate) fn close_reason(&self) -> Option<ConnectionError> {
+    pub fn close_reason(&self) -> Option<ConnectionError> {
         self.shared().state.lock().close_reason.clone()
     }
 
@@ -1446,7 +1446,7 @@ impl QuicConnection {
     }
 
     /// Wait until this QUIC connection closes and return the [`ConnectionError`].
-    pub(crate) fn closed(&self) -> QuicClosed {
+    pub fn closed(&self) -> QuicClosed {
         QuicClosed {
             handles: Arc::clone(&self.handles),
             waiter_id: None,
@@ -1455,7 +1455,7 @@ impl QuicConnection {
 
     /// Open a client-initiated bidirectional QUIC stream, waiting for peer
     /// `MAX_STREAMS` credit when exhausted.
-    pub(crate) fn open_bi(&self) -> QuicOpenBi {
+    pub fn open_bi(&self) -> QuicOpenBi {
         QuicOpenBi {
             handles: Arc::clone(&self.handles),
             waiter_id: None,
@@ -1464,7 +1464,7 @@ impl QuicConnection {
 
     /// Open a client-initiated unidirectional QUIC stream, waiting for peer
     /// `MAX_STREAMS` credit when exhausted.
-    pub(crate) fn open_uni(&self) -> QuicOpenUni {
+    pub fn open_uni(&self) -> QuicOpenUni {
         QuicOpenUni {
             handles: Arc::clone(&self.handles),
             waiter_id: None,
@@ -1472,7 +1472,7 @@ impl QuicConnection {
     }
 
     /// Create a reusable acceptor for peer-initiated bidirectional QUIC streams.
-    pub(crate) fn accept_bi(&self) -> QuicAcceptBi {
+    pub fn accept_bi(&self) -> QuicAcceptBi {
         QuicAcceptBi {
             handles: Arc::clone(&self.handles),
             waiter_id: None,
@@ -1480,7 +1480,7 @@ impl QuicConnection {
     }
 
     /// Create a reusable acceptor for peer-initiated unidirectional QUIC streams.
-    pub(crate) fn accept_uni(&self) -> QuicAcceptUni {
+    pub fn accept_uni(&self) -> QuicAcceptUni {
         QuicAcceptUni {
             handles: Arc::clone(&self.handles),
             waiter_id: None,
@@ -1750,7 +1750,7 @@ impl Drop for QuicZeroRttAccepted {
 /// Future returned by [`QuicConnection::closed`] / [`LocalQuicConnection::closed`].
 /// Cleans up its waiter slot on drop.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub(crate) struct QuicClosed {
+pub struct QuicClosed {
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -1793,7 +1793,7 @@ impl Drop for QuicClosed {
 /// Future returned by [`QuicConnection::open_bi`] / [`LocalQuicConnection::open_bi`].
 /// Cleans up its waiter slot on drop.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub(crate) struct QuicOpenBi {
+pub struct QuicOpenBi {
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -1825,7 +1825,7 @@ impl Drop for QuicOpenBi {
 /// Future returned by [`QuicConnection::open_uni`] / [`LocalQuicConnection::open_uni`].
 /// Cleans up its waiter slot on drop.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub(crate) struct QuicOpenUni {
+pub struct QuicOpenUni {
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -1852,14 +1852,14 @@ impl Drop for QuicOpenUni {
 /// Reusable multi-waiter acceptor for peer-initiated bidirectional QUIC streams.
 /// Cleans up its waiter slot on drop.
 #[must_use = "stream acceptors do nothing unless polled"]
-pub(crate) struct QuicAcceptBi {
+pub struct QuicAcceptBi {
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
 
 impl QuicAcceptBi {
     /// Poll for the next peer-initiated bidirectional stream.
-    pub(crate) fn poll_accept(
+    pub fn poll_accept(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(QuicSendStream, QuicRecvStream), ConnectionError>> {
@@ -1885,14 +1885,14 @@ impl Drop for QuicAcceptBi {
 /// Reusable multi-waiter acceptor for peer-initiated unidirectional QUIC streams.
 /// Cleans up its waiter slot on drop.
 #[must_use = "stream acceptors do nothing unless polled"]
-pub(crate) struct QuicAcceptUni {
+pub struct QuicAcceptUni {
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
 
 impl QuicAcceptUni {
     /// Poll for the next peer-initiated unidirectional receive stream.
-    pub(crate) fn poll_accept(
+    pub fn poll_accept(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<QuicRecvStream, ConnectionError>> {

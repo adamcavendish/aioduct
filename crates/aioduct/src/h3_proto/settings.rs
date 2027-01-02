@@ -10,21 +10,21 @@ use super::frame::{CONTROL_STREAM_TYPE, FRAME_SETTINGS};
 use super::varint;
 
 /// RFC 9204 §5 `SETTINGS_QPACK_MAX_TABLE_CAPACITY`.
-pub(crate) const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
+pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
 /// RFC 9114 §7.2.4.1 `SETTINGS_MAX_FIELD_SECTION_SIZE`.
-pub(crate) const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
+pub const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 /// RFC 9204 §5 `SETTINGS_QPACK_BLOCKED_STREAMS`.
-pub(crate) const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0x07;
+pub const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0x07;
 /// RFC 9220 §3 `SETTINGS_ENABLE_CONNECT_PROTOCOL`.
-pub(crate) const SETTINGS_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
+pub const SETTINGS_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 /// RFC 9297 §2.1.1 `SETTINGS_H3_DATAGRAM`.
-pub(crate) const SETTINGS_H3_DATAGRAM: u64 = 0x33;
+pub const SETTINGS_H3_DATAGRAM: u64 = 0x33;
 
 /// Reserved HTTP/2 setting identifiers that MUST NOT appear in HTTP/3
 /// `SETTINGS` frames (RFC 9114 §7.2.4.1 / §11.2.2 Table 3: `0x00`, `0x02`,
 /// `0x03`, `0x04`, `0x05`).
 #[inline]
-pub(crate) const fn is_reserved_h2_setting(id: u64) -> bool {
+pub const fn is_reserved_h2_setting(id: u64) -> bool {
     matches!(id, 0x00 | 0x02 | 0x03 | 0x04 | 0x05)
 }
 
@@ -34,12 +34,12 @@ pub(crate) const DEFAULT_MAX_FIELD_SECTION_SIZE: u64 = 16 * 1024;
 
 /// Hard upper bound on an incoming `SETTINGS` frame payload length (64 KiB) to
 /// prevent pre-decode memory exhaustion from malicious peers.
-pub(crate) const MAX_SETTINGS_FRAME_LEN: u64 = 64 * 1024;
+pub const MAX_SETTINGS_FRAME_LEN: u64 = 64 * 1024;
 
 /// Local client HTTP/3 `SETTINGS` advertised on the client's control stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct LocalSettings {
-    pub(crate) max_field_section_size: u64,
+pub struct LocalSettings {
+    pub max_field_section_size: u64,
 }
 
 impl Default for LocalSettings {
@@ -56,7 +56,7 @@ impl LocalSettings {
     ///
     /// QPACK dynamic table capacity and blocked streams remain at their RFC
     /// 9204 §5 defaults (`0`) and are omitted for minimal wire overhead.
-    pub(crate) fn encode_control_stream_preface(self) -> Bytes {
+    pub fn encode_control_stream_preface(self) -> Bytes {
         let mut payload = Vec::with_capacity(16);
         // Always advertise our bounded `SETTINGS_MAX_FIELD_SECTION_SIZE`.
         let clamped_max = self.max_field_section_size.min(varint::MAX_VARINT);
@@ -74,39 +74,39 @@ impl LocalSettings {
 
 /// Presence bitflags tracking which understood HTTP/3 settings were explicitly
 /// included in a decoded `SETTINGS` frame (RFC 9114 §7.2.4.2, RFC 9204 §3.2.3).
-pub(crate) const PRESENT_QPACK_MAX_TABLE_CAPACITY: u8 = 1 << 0;
-pub(crate) const PRESENT_MAX_FIELD_SECTION_SIZE: u8 = 1 << 1;
-pub(crate) const PRESENT_QPACK_BLOCKED_STREAMS: u8 = 1 << 2;
-pub(crate) const PRESENT_ENABLE_CONNECT_PROTOCOL: u8 = 1 << 3;
-pub(crate) const PRESENT_H3_DATAGRAM: u8 = 1 << 4;
+pub const PRESENT_QPACK_MAX_TABLE_CAPACITY: u8 = 1 << 0;
+pub const PRESENT_MAX_FIELD_SECTION_SIZE: u8 = 1 << 1;
+pub const PRESENT_QPACK_BLOCKED_STREAMS: u8 = 1 << 2;
+pub const PRESENT_ENABLE_CONNECT_PROTOCOL: u8 = 1 << 3;
+pub const PRESENT_H3_DATAGRAM: u8 = 1 << 4;
 
 /// Validated peer HTTP/3 `SETTINGS` received on the peer's control stream.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct PeerSettings {
+pub struct PeerSettings {
     /// RFC 9114 §7.2.4.1 `SETTINGS_MAX_FIELD_SECTION_SIZE` (`None` = unlimited).
-    pub(crate) max_field_section_size: Option<u64>,
+    pub max_field_section_size: Option<u64>,
     /// RFC 9204 §5 `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (default `0`).
-    pub(crate) qpack_max_table_capacity: u64,
+    pub qpack_max_table_capacity: u64,
     /// RFC 9204 §5 `SETTINGS_QPACK_BLOCKED_STREAMS` (default `0`).
-    pub(crate) qpack_blocked_streams: u64,
+    pub qpack_blocked_streams: u64,
     /// RFC 9220 §3 `SETTINGS_ENABLE_CONNECT_PROTOCOL` (default `false`).
-    pub(crate) enable_connect_protocol: bool,
+    pub enable_connect_protocol: bool,
     /// RFC 9297 §2.1.1 `SETTINGS_H3_DATAGRAM` (default `false`).
-    pub(crate) enable_h3_datagram: bool,
+    pub enable_h3_datagram: bool,
     /// Bitmask of understood settings explicitly present in the decoded frame.
-    pub(crate) present_mask: u8,
+    pub present_mask: u8,
 }
 
 impl PeerSettings {
     #[inline]
     #[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(dead_code))]
-    pub(crate) const fn is_present(self, flag: u8) -> bool {
+    pub const fn is_present(self, flag: u8) -> bool {
         (self.present_mask & flag) != 0
     }
 
     /// Decode and strictly validate an HTTP/3 `SETTINGS` frame payload per
     /// RFC 9114 §7.2.4, RFC 9204 §5, RFC 9220 §3, and RFC 9297 §2.1.1.
-    pub(crate) fn decode(payload: &[u8]) -> Result<Self, H3ConnectionClose> {
+    pub fn decode(payload: &[u8]) -> Result<Self, H3ConnectionClose> {
         let mut settings = Self::default();
         let mut seen = HashSet::new();
         let mut offset = 0usize;
@@ -213,7 +213,7 @@ impl PeerSettings {
     /// 0-RTT early data was accepted are compatible with the `remembered`
     /// settings from the resumed session (RFC 9114 §7.2.4.2, RFC 9204 §3.2.3).
     #[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(dead_code))]
-    pub(crate) fn validate_zero_rtt_compatibility(
+    pub fn validate_zero_rtt_compatibility(
         remembered: Self,
         received: Self,
     ) -> Result<(), H3ConnectionClose> {

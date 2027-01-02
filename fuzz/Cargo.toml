@@ -28,6 +28,7 @@ http = "1"
 http-body = "1"
 hyper = "1"
 libfuzzer-sys = "0.4"
+quinn-proto = { version = "0.11.19", default-features = false }
 
 [lib]
 name = "aioduct_fuzz_support"
@@ -434,7 +435,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_h3_transport_lifecycle"
-path = "fuzz_targets/fuzz_h3_transport_lifecycle.rs"
+path = "fuzz_targets/fuzz_h3_transport_lifecycle/main.rs"
 test = false
 doc = false
 bench = false
@@ -469,7 +470,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_h3_proto_qpack"
-path = "fuzz_targets/fuzz_h3_proto_qpack.rs"
+path = "fuzz_targets/fuzz_h3_proto_qpack/main.rs"
 test = false
 doc = false
 bench = false
@@ -490,7 +491,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_quic_driver"
-path = "fuzz_targets/fuzz_quic_driver.rs"
+path = "fuzz_targets/fuzz_quic_driver/main.rs"
 test = false
 doc = false
 bench = false

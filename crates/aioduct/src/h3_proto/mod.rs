@@ -8,6 +8,7 @@
 //! Miri, and drives aioduct's `quinn-proto` QUIC driver without transport coupling.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 pub(crate) mod control;
 pub(crate) mod error;
@@ -19,7 +20,7 @@ pub(crate) mod stream;
 pub(crate) mod varint;
 
 #[cfg(feature = "__fuzz")]
-pub(crate) mod fuzz_harness;
+pub(crate) mod fuzz_shim;
 
 #[cfg(test)]
 mod tests;

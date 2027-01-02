@@ -36,7 +36,7 @@ pub(super) const MAX_SNAPSHOT_FRAMES: usize = 4096;
 pub(super) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Default)]
-pub(super) struct ResponseOwners(Arc<Mutex<Registry>>);
+pub struct ResponseOwners(Arc<Mutex<Registry>>);
 
 #[derive(Default)]
 struct Registry {
@@ -51,7 +51,7 @@ trait Revoke: Send + Sync {
 
 impl ResponseOwners {
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(super) fn active(&self) -> usize {
+    pub fn active(&self) -> usize {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -59,7 +59,7 @@ impl ResponseOwners {
             .len()
     }
 
-    pub(super) fn register<B>(&self, body: B) -> ResponseBody<B>
+    pub fn register<B>(&self, body: B) -> ResponseBody<B>
     where
         B: Body<Data = Bytes, Error = AioductError> + Unpin + Send + 'static,
     {
@@ -111,7 +111,7 @@ impl ResponseOwners {
 
     /// QUIC must already be terminal: draining ready frames must not grant
     /// credit to an unbounded stream of new network data.
-    pub(super) fn close(&self, cause: Cause) {
+    pub fn close(&self, cause: Cause) {
         let (owners, cause) = {
             let mut registry = self.0.lock().unwrap_or_else(|e| e.into_inner());
             let cause = registry.cause.get_or_insert(cause).clone();
@@ -295,7 +295,7 @@ where
     }
 }
 
-pub(super) struct ResponseBody<B>(Arc<Record<B>>);
+pub struct ResponseBody<B>(Arc<Record<B>>);
 
 impl<B> Drop for ResponseBody<B> {
     fn drop(&mut self) {
@@ -450,7 +450,7 @@ fn should_replace_with_cause(error: &AioductError, cause: &Cause) -> bool {
     })
 }
 
-pub(super) fn closed_error(cause: Cause) -> AioductError {
+pub fn closed_error(cause: Cause) -> AioductError {
     h3_protocol_error(H3Operation::ReceiveData, cause)
 }
 

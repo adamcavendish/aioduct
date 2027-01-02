@@ -1,17 +1,28 @@
 #![no_main]
 
-use aioduct::__fuzz::h3_transport_lifecycle::{
-    FuzzConnError, FuzzDriverExit, FuzzDriverOp, FuzzInMemConnOp, FuzzLifecycleOp,
-    FuzzOpeningBodyOp, FuzzOwnershipOp, FuzzProtocolCause, FuzzRegistryOp, FuzzResponseFrame,
-    FuzzResponseOp, check_lifecycle_error_handshake_and_request, check_response_head_validation,
-    run_driver_sequence, run_in_memory_h3_connection_sequence, run_lifecycle_sequence,
-    run_opening_body_sequence, run_ownership_sequence, run_response_sequence,
-    run_stream_registry_sequence,
-};
+mod driver_and_lifecycle;
+mod ownership_and_response;
+mod registry_and_conn;
+mod types_and_mocks;
+
 use arbitrary::Unstructured;
+use driver_and_lifecycle::{
+    check_lifecycle_error_handshake_and_request, run_driver_sequence, run_lifecycle_sequence,
+};
 use http::HeaderMap;
 use http::header::{CONNECTION, CONTENT_LENGTH, HeaderName, HeaderValue, TE, TRANSFER_ENCODING};
 use libfuzzer_sys::fuzz_target;
+use ownership_and_response::{
+    check_response_head_validation, run_ownership_sequence, run_response_sequence,
+};
+use registry_and_conn::{
+    run_in_memory_h3_connection_sequence, run_opening_body_sequence, run_stream_registry_sequence,
+};
+use types_and_mocks::{
+    FuzzConnError, FuzzDriverExit, FuzzDriverOp, FuzzInMemConnOp, FuzzLifecycleOp,
+    FuzzOpeningBodyOp, FuzzOwnershipOp, FuzzProtocolCause, FuzzRegistryOp, FuzzResponseFrame,
+    FuzzResponseOp,
+};
 
 const H3_CODES: &[u64] = &[
     0x00, 0x01, 0x02, 0x21, 0x33, 0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108,
@@ -467,7 +478,9 @@ fuzz_target!(|data: &[u8]| {
         let ops: Vec<_> = (0..count).map(|_| next_registry_op(&mut u)).collect();
         run_stream_registry_sequence(&ops);
         let body_count = u.int_in_range(1..=24).unwrap_or(6);
-        let body_ops: Vec<_> = (0..body_count).map(|_| next_opening_body_op(&mut u)).collect();
+        let body_ops: Vec<_> = (0..body_count)
+            .map(|_| next_opening_body_op(&mut u))
+            .collect();
         run_opening_body_sequence(&body_ops);
     }
     if mode == 6 || mode == 7 {

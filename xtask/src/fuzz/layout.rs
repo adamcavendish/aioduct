@@ -16,7 +16,7 @@ pub(super) const EXPORT_ROOT_FILES: &[&str] = &[
 const NEW_IN_CRATE_FUZZ_SHIM_MAX_LINES: usize = 250;
 
 /// Ratcheted total line ceiling across all non-root `*fuzz*.rs` files under `crates/*/src/`.
-const TOTAL_IN_CRATE_FUZZ_FILE_LINES_BUDGET: usize = 28_651;
+const TOTAL_IN_CRATE_FUZZ_FILE_LINES_BUDGET: usize = 23_372;
 
 /// Legacy in-crate `*fuzz*.rs` files currently exceeding `NEW_IN_CRATE_FUZZ_SHIM_MAX_LINES`.
 /// Entries may only decrease or be removed when migrated under `fuzz/`.
@@ -31,8 +31,6 @@ const LEGACY_IN_CRATE_FUZZ_FILE_BUDGETS: &[(&str, usize)] = &[
     ("crates/aioduct/src/dns/system_conf/fuzz_harness.rs", 1_008),
     ("crates/aioduct/src/dns/wire/fuzz_harness.rs", 1_215),
     ("crates/aioduct/src/forward/fuzz_harness.rs", 2_722),
-    ("crates/aioduct/src/h3_proto/fuzz_harness.rs", 1_583),
-    ("crates/aioduct/src/h3_transport/fuzz_harness.rs", 2_415),
     ("crates/aioduct/src/happy_eyeballs/fuzz_harness.rs", 2_547),
     (
         "crates/aioduct/src/message_signatures/fuzz_harness.rs",
@@ -47,7 +45,6 @@ const LEGACY_IN_CRATE_FUZZ_FILE_BUDGETS: &[(&str, usize)] = &[
         "crates/aioduct/src/pool/scheduler/tcp_wait_fuzz_harness.rs",
         1_350,
     ),
-    ("crates/aioduct/src/quic/fuzz_harness.rs", 1_553),
     ("crates/aioduct/src/upgrade/fuzz_harness.rs", 3_059),
 ];
 
@@ -112,7 +109,6 @@ const LEGACY_INLINE_FUZZ_MOD_BUDGETS: &[(&str, usize)] = &[
 const LEGACY_IN_CRATE_FUZZ_CFG_TEST_FILES: &[&str] = &[
     "crates/aioduct/src/digest_auth/fuzz_harness.rs",
     "crates/aioduct/src/dns/system_conf/fuzz_harness.rs",
-    "crates/aioduct/src/h3_transport/fuzz_harness.rs",
     "crates/aioduct/src/pool/scheduler/tcp_wait_fuzz_harness.rs",
 ];
 

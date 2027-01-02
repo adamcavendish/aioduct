@@ -132,7 +132,7 @@ pub(crate) async fn spawn_blocking_bind_local<R: RuntimeLocal, T: Send + 'static
 
 /// Type-erased `Send` unit future crossing the object-safe [`QuicRuntime`] and
 /// attached connection-driver task seams.
-pub(crate) type BoxUnitFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub type BoxUnitFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Type-erased `!Send` unit future crossing the object-safe [`LocalQuicRuntime`]
 /// and local attached connection-driver task seams.
@@ -163,7 +163,7 @@ impl QuicNow for Rc<dyn LocalQuicRuntime> {
 /// Object-safe `Send` runtime interface consumed by [`QuicEndpoint`](super::QuicEndpoint)
 /// and `SendMode` per-connection QUIC I/O shells so `HttpEngineCore` stays
 /// non-generic over `R`.
-pub(crate) trait QuicRuntime: fmt::Debug + Send + Sync + 'static {
+pub trait QuicRuntime: fmt::Debug + Send + Sync + 'static {
     /// Return the current monotonic time for QUIC timers and loss detection.
     fn now(&self) -> MonoTime;
 

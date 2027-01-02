@@ -1,3 +1,4 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::borrow::Cow;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -51,9 +52,8 @@ mod control_sync;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod endpoint;
 pub(crate) mod error;
-#[cfg(feature = "__fuzz")]
-#[allow(missing_docs)]
-pub(crate) mod fuzz_harness;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod fuzz_shim;
 mod handshake;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use endpoint::UdpBindOptions;

@@ -1,17 +1,26 @@
 #![no_main]
 
-use aioduct::__fuzz::h3_proto::{
-    FuzzFrameSpec, FuzzSettingSpec, FuzzStreamStep, fuzz_control_and_uni_streams,
-    fuzz_control_structured_sequence, fuzz_frame_invariants, fuzz_headers_invariants,
-    fuzz_qpack_and_response_stream, fuzz_qpack_invariants, fuzz_request_encode_roundtrip,
-    fuzz_settings_invariants, fuzz_stream_and_error_invariants, fuzz_varint_invariants,
-};
+mod control_and_qpack;
+mod headers_and_stream;
+mod types;
+mod varint_frame_settings;
+
 use arbitrary::Unstructured;
+use control_and_qpack::{
+    fuzz_control_and_uni_streams, fuzz_control_structured_sequence, fuzz_qpack_invariants,
+};
+use headers_and_stream::{
+    fuzz_headers_invariants, fuzz_qpack_and_response_stream, fuzz_request_encode_roundtrip,
+    fuzz_stream_and_error_invariants,
+};
 use libfuzzer_sys::fuzz_target;
+use types::{FuzzFrameSpec, FuzzSettingSpec, FuzzStreamStep};
+use varint_frame_settings::{
+    fuzz_frame_invariants, fuzz_settings_invariants, fuzz_varint_invariants,
+};
 
 const FRAME_TYPES: &[u64] = &[
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0d, 0x21, 0x40, 0x41, 0x54,
-    0x5f,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0d, 0x21, 0x40, 0x41, 0x54, 0x5f,
 ];
 
 const SETTING_IDS: &[u64] = &[
@@ -74,7 +83,9 @@ const URIS: &[&str] = &[
     "https://example.test:/",
 ];
 
-const STATUSES: &[u16] = &[100, 101, 102, 103, 200, 204, 205, 206, 304, 400, 404, 500, 600];
+const STATUSES: &[u16] = &[
+    100, 101, 102, 103, 200, 204, 205, 206, 304, 400, 404, 500, 600,
+];
 
 const ERROR_CODES: &[u64] = &[
     0x21, 0x33, 0x40, 0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x109, 0x10a,
@@ -280,7 +291,9 @@ fuzz_target!(|data: &[u8]| {
         };
         let flood_mode: u8 = u.arbitrary().unwrap_or(0);
         let raw = next_bytes(&mut u, 512, rest);
-        fuzz_stream_and_error_invariants(method_idx, max_hdr, &steps, &splits, err_code, flood_mode);
+        fuzz_stream_and_error_invariants(
+            method_idx, max_hdr, &steps, &splits, err_code, flood_mode,
+        );
         fuzz_qpack_and_response_stream(method_idx, max_hdr, &raw, &splits);
     }
 });

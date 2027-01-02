@@ -20,7 +20,7 @@ use crate::core::time::MonoTime;
 /// and measures `latest_rtt == max_delta` (`3 * PTO` close/idle/key-discard on
 /// all targets, plus full `pto_base * 2^16` backoff on wide 64-bit clocks).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct QuinnInstantBridge {
+pub struct QuinnInstantBridge {
     base: Instant,
     origin: MonoTime,
     max_delta: Duration,
@@ -37,7 +37,7 @@ impl QuinnInstantBridge {
     /// Anchor a new bridge pairing `origin` with the current host monotonic
     /// [`Instant`].
     #[inline]
-    pub(crate) fn new(origin: MonoTime) -> Self {
+    pub fn new(origin: MonoTime) -> Self {
         let base = Instant::now();
         let max_span = max_representable_instant_span(base);
         let wide_delta = max_span / (1u32 << 18);
@@ -63,7 +63,7 @@ impl QuinnInstantBridge {
         feature = "rustls"
     ))]
     #[inline]
-    pub(crate) fn max_delta(self) -> Duration {
+    pub fn max_delta(self) -> Duration {
         self.max_delta
     }
 
@@ -78,7 +78,7 @@ impl QuinnInstantBridge {
     /// spurious `Endpoint` reconstruction or resets `last_stateless_reset`.
     #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
     #[inline]
-    pub(crate) fn should_reanchor(self, now: MonoTime) -> bool {
+    pub fn should_reanchor(self, now: MonoTime) -> bool {
         now > self.origin
             && now
                 .checked_duration_since(self.origin)
@@ -92,7 +92,7 @@ impl QuinnInstantBridge {
     /// at `self.ceiling` (retaining `>= 15 * self.max_delta` headroom below
     /// host `Instant::MAX`) on multi-century synthetic jumps.
     #[inline]
-    pub(crate) fn to_quinn_checked(self, now: MonoTime) -> (Instant, bool) {
+    pub fn to_quinn_checked(self, now: MonoTime) -> (Instant, bool) {
         if now <= self.origin {
             return (self.base, false);
         }
@@ -109,7 +109,7 @@ impl QuinnInstantBridge {
     /// system, preserving relative offsets and saturating monotonically on
     /// multi-century synthetic jumps.
     #[inline]
-    pub(crate) fn to_quinn(self, now: MonoTime) -> Instant {
+    pub fn to_quinn(self, now: MonoTime) -> Instant {
         self.to_quinn_checked(now).0
     }
 
@@ -117,7 +117,7 @@ impl QuinnInstantBridge {
     /// [`MonoTime`] timeline, returning `None` if it lies beyond
     /// [`MonoTime::MAX`].
     #[inline]
-    pub(crate) fn to_mono_checked(self, instant: Instant) -> Option<MonoTime> {
+    pub fn to_mono_checked(self, instant: Instant) -> Option<MonoTime> {
         self.origin
             .checked_add(instant.saturating_duration_since(self.base))
     }

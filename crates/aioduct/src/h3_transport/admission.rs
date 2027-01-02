@@ -7,29 +7,29 @@ use crate::HttpProtocolError;
 use crate::h3_admission::{AdmissionCore, AdmissionRejection, OpeningCore};
 
 #[derive(Clone, Default)]
-pub(super) struct Admission(AdmissionCore<HttpProtocolError>);
+pub struct Admission(AdmissionCore<HttpProtocolError>);
 
 impl Admission {
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) async fn closed(self) {
+    pub async fn closed(self) {
         self.0.closed().await;
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.0.is_closed()
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) fn goaway_id(&self) -> Option<u64> {
+    pub fn goaway_id(&self) -> Option<u64> {
         self.0.goaway_id()
     }
 
-    pub(super) fn opening(&self) -> Opening {
+    pub fn opening(&self) -> Opening {
         Opening(self.0.opening())
     }
 
-    pub(super) fn drive(
+    pub fn drive(
         &self,
         poll: impl FnOnce() -> (Poll<HttpProtocolError>, Option<u64>),
     ) -> Poll<HttpProtocolError> {
@@ -37,17 +37,17 @@ impl Admission {
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(super) fn total_listeners(&self) -> usize {
+    pub fn total_listeners(&self) -> usize {
         self.0.total_listeners()
     }
 }
 
-pub(super) struct Opening(OpeningCore<HttpProtocolError>);
+pub struct Opening(OpeningCore<HttpProtocolError>);
 
 impl Opening {
     /// The action is one byte-free open or the first QUIC write poll. A waiter
     /// parked for peer credit must also wake when the control stream closes admission.
-    pub(super) fn poll<T>(
+    pub fn poll<T>(
         &mut self,
         cx: &mut Context<'_>,
         action: impl FnOnce(&mut Context<'_>) -> Poll<T>,

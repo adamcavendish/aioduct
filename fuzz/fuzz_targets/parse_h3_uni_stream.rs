@@ -1,12 +1,122 @@
 #![no_main]
 
-use aioduct::__fuzz::h3_uni_stream::{
-    FuzzUniStreamSniffer, H3_CONTROL_STREAM_TYPE, H3_PUSH_STREAM_TYPE,
-    H3_QPACK_DECODER_STREAM_TYPE, H3_QPACK_ENCODER_STREAM_TYPE, check_chunk_independence,
-    is_push_stream_type,
+use aioduct::__fuzz::h3_proto::control::{UniStreamHeaderDecoder, UniStreamKind};
+use aioduct::__fuzz::h3_proto::frame::{
+    CONTROL_STREAM_TYPE, PUSH_STREAM_TYPE, QPACK_DECODER_STREAM_TYPE, QPACK_ENCODER_STREAM_TYPE,
 };
 use arbitrary::Unstructured;
+use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
+
+/// RFC 9114 §6.2.1 control unidirectional stream type (`0x00`).
+const H3_CONTROL_STREAM_TYPE: u64 = CONTROL_STREAM_TYPE;
+/// RFC 9114 §6.2.2 push unidirectional stream type (`0x01`).
+const H3_PUSH_STREAM_TYPE: u64 = PUSH_STREAM_TYPE;
+/// RFC 9204 §4.2 QPACK encoder unidirectional stream type (`0x02`).
+const H3_QPACK_ENCODER_STREAM_TYPE: u64 = QPACK_ENCODER_STREAM_TYPE;
+/// RFC 9204 §4.2 QPACK decoder unidirectional stream type (`0x03`).
+const H3_QPACK_DECODER_STREAM_TYPE: u64 = QPACK_DECODER_STREAM_TYPE;
+
+#[inline]
+const fn is_push_stream_type(stream_type: u64) -> bool {
+    matches!(UniStreamKind::from_wire(stream_type), UniStreamKind::Push)
+}
+
+fn uni_stream_kind_wire(kind: UniStreamKind) -> u64 {
+    match kind {
+        UniStreamKind::Control => CONTROL_STREAM_TYPE,
+        UniStreamKind::Push => PUSH_STREAM_TYPE,
+        UniStreamKind::QpackEncoder => QPACK_ENCODER_STREAM_TYPE,
+        UniStreamKind::QpackDecoder => QPACK_DECODER_STREAM_TYPE,
+        UniStreamKind::Unknown(raw) => raw,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FuzzUniStreamSniffer {
+    decoder: Option<UniStreamHeaderDecoder>,
+    done: bool,
+}
+
+impl FuzzUniStreamSniffer {
+    const fn reading() -> Self {
+        Self {
+            decoder: Some(UniStreamHeaderDecoder::new()),
+            done: false,
+        }
+    }
+
+    const fn off() -> Self {
+        Self {
+            decoder: None,
+            done: false,
+        }
+    }
+
+    const fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn observe(&mut self, chunk: &[u8]) -> Option<u64> {
+        if self.done || chunk.is_empty() {
+            return None;
+        }
+        let decoder = self.decoder.as_mut()?;
+        let mut bytes = Bytes::copy_from_slice(chunk);
+        let kind = decoder.decode(&mut bytes)?;
+        self.done = true;
+        Some(uni_stream_kind_wire(kind))
+    }
+}
+
+fn check_chunk_independence(data: &[u8], chunk_sizes: &[usize]) -> Result<Option<u64>, String> {
+    let mut whole = FuzzUniStreamSniffer::reading();
+    let whole_out = whole.observe(data);
+    if whole_out.is_some() && whole.observe(data).is_some() {
+        return Err("decoder emitted a second stream type after whole-buffer feed".to_owned());
+    }
+
+    let mut split = FuzzUniStreamSniffer::reading();
+    let mut off = FuzzUniStreamSniffer::off();
+    let mut split_out: Option<u64> = None;
+    let mut offset = 0usize;
+    let mut idx = 0usize;
+    while offset < data.len() {
+        let size = chunk_sizes.get(idx).copied().unwrap_or(1);
+        idx += 1;
+        let end = offset.saturating_add(size).min(data.len());
+        let slice = &data[offset..end];
+        if off.observe(slice).is_some() {
+            return Err("disabled decoder unexpectedly emitted a stream type".to_owned());
+        }
+        if let Some(val) = split.observe(slice) {
+            if split_out.is_some() {
+                return Err("split decoder emitted stream type more than once".to_owned());
+            }
+            split_out = Some(val);
+        }
+        offset = end;
+    }
+    if split.observe(&[]).is_some() || off.observe(&[]).is_some() {
+        return Err("empty chunk emitted a stream type".to_owned());
+    }
+    if whole_out != split_out {
+        return Err(format!(
+            "chunk independence mismatch: whole={whole_out:?}, split={split_out:?}"
+        ));
+    }
+    if whole.is_done() != split.is_done() {
+        return Err(format!(
+            "done state mismatch: whole={}, split={}",
+            whole.is_done(),
+            split.is_done()
+        ));
+    }
+    if whole_out.is_some() != whole.is_done() {
+        return Err("is_done() disagreed with decoded result".to_owned());
+    }
+    Ok(whole_out)
+}
 
 const MAX_INPUT_LEN: usize = 1024;
 const MAX_QUIC_VARINT: u64 = (1u64 << 62) - 1;
