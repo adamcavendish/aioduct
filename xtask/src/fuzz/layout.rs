@@ -16,7 +16,7 @@ pub(super) const EXPORT_ROOT_FILES: &[&str] = &[
 const NEW_IN_CRATE_FUZZ_SHIM_MAX_LINES: usize = 250;
 
 /// Ratcheted total line ceiling across all non-root `*fuzz*.rs` files under `crates/*/src/`.
-const TOTAL_IN_CRATE_FUZZ_FILE_LINES_BUDGET: usize = 13_398;
+const TOTAL_IN_CRATE_FUZZ_FILE_LINES_BUDGET: usize = 8_853;
 
 /// Legacy in-crate `*fuzz*.rs` files currently exceeding `NEW_IN_CRATE_FUZZ_SHIM_MAX_LINES`.
 /// Entries may only decrease or be removed when migrated under `fuzz/`.
@@ -26,9 +26,6 @@ const LEGACY_IN_CRATE_FUZZ_FILE_BUDGETS: &[(&str, usize)] = &[
         3_091,
     ),
     ("crates/aioduct/src/client/flow_fuzz_harness.rs", 1_776),
-    ("crates/aioduct/src/dns/system_conf/fuzz_harness.rs", 1_008),
-    ("crates/aioduct/src/dns/wire/fuzz_harness.rs", 1_215),
-    ("crates/aioduct/src/forward/fuzz_harness.rs", 2_722),
     (
         "crates/aioduct/src/pool/scheduler/supervisor_fuzz_harness.rs",
         517,
@@ -97,10 +94,8 @@ const LEGACY_INLINE_FUZZ_MOD_BUDGETS: &[(&str, usize)] = &[
 
 /// Legacy in-crate `*fuzz*.rs` files that still embed `#[cfg(test)]` modules.
 /// Regression tests belong in `fuzz/seeds/` or `fuzz/src/` unit tests.
-const LEGACY_IN_CRATE_FUZZ_CFG_TEST_FILES: &[&str] = &[
-    "crates/aioduct/src/dns/system_conf/fuzz_harness.rs",
-    "crates/aioduct/src/pool/scheduler/tcp_wait_fuzz_harness.rs",
-];
+const LEGACY_IN_CRATE_FUZZ_CFG_TEST_FILES: &[&str] =
+    &["crates/aioduct/src/pool/scheduler/tcp_wait_fuzz_harness.rs"];
 
 /// Default maximum line count for any Rust source file under `fuzz/fuzz_targets/`.
 const FUZZ_TARGET_FILE_MAX_LINES: usize = 1_500;

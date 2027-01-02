@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use http::header::{HOST, HeaderMap, HeaderName, HeaderValue};
 use http::uri::{Parts as UriParts, PathAndQuery, Scheme, Uri};
@@ -16,14 +17,14 @@ use super::trailer_policy::TrailerPolicy;
 use super::{hop_by_hop, is_h1_upgrade_request};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DeferredTe {
+pub enum DeferredTe {
     Trailers,
     TrailersForH2OrH3,
     InvalidForH2OrH3,
 }
 
 impl DeferredTe {
-    pub(crate) fn project_for_signature(self, headers: &mut HeaderMap) {
+    pub fn project_for_signature(self, headers: &mut HeaderMap) {
         if matches!(self, Self::Trailers | Self::TrailersForH2OrH3) {
             headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
         }
@@ -31,16 +32,16 @@ impl DeferredTe {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DeferredForwardFraming {
+pub struct DeferredForwardFraming {
     has_body: bool,
     has_trailer_declaration: bool,
 }
 
 #[derive(Clone)]
-pub(crate) struct DeferredForwardTrailers(TrailerPolicy);
+pub struct DeferredForwardTrailers(TrailerPolicy);
 
 impl DeferredForwardTrailers {
-    pub(crate) fn apply(&self, version: http::Version) {
+    pub fn apply(&self, version: http::Version) {
         self.0.select_for_version(version);
     }
 }
@@ -54,7 +55,7 @@ impl DeferredForwardFraming {
         }
     }
 
-    pub(crate) fn apply(
+    pub fn apply(
         self,
         headers: &mut HeaderMap,
         version: http::Version,
@@ -72,14 +73,14 @@ impl DeferredForwardFraming {
 }
 
 #[derive(Clone)]
-pub(crate) struct DeferredForwardTarget {
+pub struct DeferredForwardTarget {
     h1_uri: Uri,
     h2_h3_uri: Uri,
     h2_uses_h1_translation: bool,
 }
 
 impl DeferredForwardTarget {
-    pub(crate) fn apply<Body>(&self, request: &mut http::Request<Body>, version: http::Version) {
+    pub fn apply<Body>(&self, request: &mut http::Request<Body>, version: http::Version) {
         match version {
             http::Version::HTTP_2 if self.h2_uses_h1_translation => {
                 *request.uri_mut() = self.h1_uri.clone();
@@ -156,7 +157,7 @@ enum MethodSemanticClass {
     Connect,
 }
 
-pub(crate) fn capture_downstream_connect_protocol(
+pub fn capture_downstream_connect_protocol(
     parts: &mut http::request::Parts,
 ) -> Result<Option<String>, AioductError> {
     let protocol = normalize_connect_protocol(&mut parts.extensions)?;
@@ -211,7 +212,7 @@ fn validate_connect_protocol_rewrite(
 ///
 /// The request body is deliberately not part of this value. It remains owned by
 /// the Send or Local executor and crosses this policy boundary exactly once.
-pub(crate) struct ForwardDispatchPlan {
+pub struct ForwardDispatchPlan {
     full_uri: Uri,
     request_uri: Uri,
     request_version: http::Version,
@@ -225,9 +226,39 @@ pub(crate) struct ForwardDispatchPlan {
     request_trailers: TrailerPolicy,
 }
 
+/// Protocol policy for HTTP/3 forwarding eligibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardH3Policy {
+    Disabled,
+    #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
+    Enabled,
+    #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
+    Strict,
+}
+
+impl ForwardH3Policy {
+    #[inline]
+    pub const fn allows_h3(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    #[inline]
+    pub const fn is_strict_h3(self) -> bool {
+        #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
+        {
+            matches!(self, Self::Strict)
+        }
+        #[cfg(not(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz")))]
+        {
+            let _ = self;
+            false
+        }
+    }
+}
+
 impl ForwardDispatchPlan {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finalize(
+    pub fn finalize(
         parts: &mut http::request::Parts,
         rewritten_uri: &Uri,
         inbound_target: &InboundRequestTarget,
@@ -236,7 +267,7 @@ impl ForwardDispatchPlan {
         force_h1_upgrade: bool,
         downstream_h1_upgrade_offer: Option<hop_by_hop::H1UpgradeOffer>,
         version_changed_by_hook: bool,
-        h3_policy: super::ForwardH3Policy,
+        h3_policy: ForwardH3Policy,
         allow_extended_connect: bool,
         downstream_connect_protocol: Option<&str>,
         downstream_version: http::Version,
@@ -666,11 +697,11 @@ impl ForwardDispatchPlan {
         })
     }
 
-    pub(crate) fn full_uri(&self) -> &Uri {
+    pub fn full_uri(&self) -> &Uri {
         &self.full_uri
     }
 
-    pub(crate) fn protocol_hint(&self) -> ProtocolHint {
+    pub fn protocol_hint(&self) -> ProtocolHint {
         self.protocol_hint
     }
 
@@ -678,15 +709,15 @@ impl ForwardDispatchPlan {
         self.egress == EgressProtocol::Negotiated
     }
 
-    pub(crate) fn response_header_policy(&self) -> ResponseHeaderPolicy {
+    pub fn response_header_policy(&self) -> ResponseHeaderPolicy {
         self.response_headers.clone()
     }
 
-    pub(crate) fn request_trailer_policy(&self) -> TrailerPolicy {
+    pub fn request_trailer_policy(&self) -> TrailerPolicy {
         self.request_trailers.clone()
     }
 
-    pub(crate) fn apply(
+    pub fn apply(
         &self,
         parts: &mut http::request::Parts,
         body_is_end_stream: bool,
@@ -922,22 +953,22 @@ fn pathless_absolute_uri(
         .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))
 }
 
-pub(crate) struct ForwardRewrite<'a> {
-    pub(crate) upstream: &'a Uri,
-    pub(crate) strip_prefix: Option<&'a str>,
-    pub(crate) preserve_host: bool,
-    pub(crate) forward_headers: &'a [HeaderName],
-    pub(crate) extra_headers: &'a HeaderMap,
-    pub(crate) remove_headers: &'a [HeaderName],
+pub struct ForwardRewrite<'a> {
+    pub upstream: &'a Uri,
+    pub strip_prefix: Option<&'a str>,
+    pub preserve_host: bool,
+    pub forward_headers: &'a [HeaderName],
+    pub extra_headers: &'a HeaderMap,
+    pub remove_headers: &'a [HeaderName],
 }
 
-pub(crate) struct ForwardRewriteResult {
-    pub(crate) uri: Uri,
-    pub(crate) inbound_target: InboundRequestTarget,
-    pub(crate) trailer_policy: TrailerPolicy,
+pub struct ForwardRewriteResult {
+    pub uri: Uri,
+    pub inbound_target: InboundRequestTarget,
+    pub trailer_policy: TrailerPolicy,
 }
 
-pub(crate) fn rewrite_for_upstream(
+pub fn rewrite_for_upstream(
     parts: &mut http::request::Parts,
     rewrite: ForwardRewrite<'_>,
 ) -> Result<ForwardRewriteResult, AioductError> {

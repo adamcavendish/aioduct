@@ -222,16 +222,11 @@ pub mod dns_machine {
 }
 
 pub mod dns_system_conf {
-    pub use crate::dns::system_conf::fuzz_harness::{
-        StructuredSystemConfInput, check_raw_all, check_structured,
-    };
+    pub use crate::dns::system_conf::fuzz_shim::*;
 }
 
 pub mod dns_wire {
-    pub use crate::dns::wire::fuzz_harness::{
-        StructuredWireInput, check_dnssec_rdata, check_name_from_ascii, check_raw_packet,
-        check_structured_roundtrip, check_svcb_rdata, check_tcp_framing,
-    };
+    pub use crate::dns::wire::fuzz_shim::*;
 }
 
 pub mod dnssec {
@@ -269,13 +264,7 @@ pub mod endpoint_membership {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod forward {
-    pub use crate::forward::fuzz_harness::{
-        FuzzDriverResponseKind, FuzzDriverScenario, FuzzHeaderProtocol, FuzzHookMutation,
-        FuzzModSpec, FuzzProtocolHint, check_forward_dispatch_pipeline, check_forward_driver_local,
-        check_forward_driver_send, check_forward_mod_internals,
-        check_forward_request_headers_and_trailers, check_forward_response_headers_and_body,
-        check_request_target_and_scheme,
-    };
+    pub use crate::forward::fuzz_shim::*;
 }
 
 pub mod h2_h3_field_policy {
@@ -384,7 +373,7 @@ pub mod observer {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pool {
     pub use crate::pool::fuzz_shim::{
-        FuzzActiveStreamPermit, FuzzConnectionMetrics, FuzzH2PermitProbe,
+        FuzzActiveStreamPermit, FuzzConnectionMetrics, FuzzH2PermitProbe, ProtocolHint,
     };
 }
 

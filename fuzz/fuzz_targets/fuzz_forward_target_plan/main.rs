@@ -1,16 +1,26 @@
 #![no_main]
 
-use aioduct::__fuzz::forward::{
-    FuzzDriverResponseKind, FuzzDriverScenario, FuzzHookMutation, FuzzModSpec, FuzzProtocolHint,
-    check_forward_dispatch_pipeline, check_forward_driver_local, check_forward_driver_send,
-    check_forward_mod_internals, check_request_target_and_scheme,
-};
+mod driver;
+mod mod_internals;
+mod runtime_mock;
+mod target_and_pipeline;
+
 use aioduct::Protocol;
 use arbitrary::Unstructured;
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode, Uri, Version};
 use libfuzzer_sys::fuzz_target;
+
+use crate::driver::{
+    FuzzDriverResponseKind, FuzzDriverScenario, check_forward_driver_local,
+    check_forward_driver_send,
+};
+use crate::mod_internals::{FuzzModSpec, check_forward_mod_internals};
+use crate::target_and_pipeline::{
+    FuzzHookMutation, FuzzProtocolHint, check_forward_dispatch_pipeline,
+    check_request_target_and_scheme,
+};
 
 const URIS: &[&str] = &[
     "/",

@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use http::Uri;
 use http::uri::Scheme;
 
 use crate::error::AioductError;
 
-pub(crate) fn canonical_http_scheme(scheme: &Scheme) -> Result<Scheme, AioductError> {
+pub fn canonical_http_scheme(scheme: &Scheme) -> Result<Scheme, AioductError> {
     if scheme.as_str().eq_ignore_ascii_case("http") {
         Ok(Scheme::HTTP)
     } else if scheme.as_str().eq_ignore_ascii_case("https") {
@@ -17,7 +18,7 @@ pub(crate) fn canonical_http_scheme(scheme: &Scheme) -> Result<Scheme, AioductEr
     }
 }
 
-pub(crate) fn canonicalize_http_uri(uri: Uri) -> Result<(Uri, Scheme), AioductError> {
+pub fn canonicalize_http_uri(uri: Uri) -> Result<(Uri, Scheme), AioductError> {
     let parsed_scheme = uri
         .scheme()
         .ok_or_else(|| AioductError::InvalidUrl("forward: final URI has no scheme".into()))?;
@@ -33,7 +34,7 @@ pub(crate) fn canonicalize_http_uri(uri: Uri) -> Result<(Uri, Scheme), AioductEr
     Ok((uri, scheme))
 }
 
-pub(crate) fn default_port(scheme: Option<&Scheme>) -> Option<u16> {
+pub fn default_port(scheme: Option<&Scheme>) -> Option<u16> {
     let scheme = scheme?;
     if scheme.as_str().eq_ignore_ascii_case("http") {
         Some(80)

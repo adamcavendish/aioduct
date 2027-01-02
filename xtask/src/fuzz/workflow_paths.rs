@@ -333,7 +333,10 @@ fn resolve_crate_module_path(
             *last = stripped;
         }
 
-        if rel_parts.last().copied() != Some("fuzz_harness") {
+        if !matches!(
+            rel_parts.last().copied(),
+            Some("fuzz_harness" | "fuzz_shim")
+        ) {
             let joined = rel_parts.join("/");
             let file_path = src_root.join(format!("{joined}.rs"));
             if file_path.is_file() {

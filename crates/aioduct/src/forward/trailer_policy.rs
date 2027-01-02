@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -23,7 +24,7 @@ const fn pack_state(mode: u8, strict_protocol: Option<FieldProtocol>) -> u8 {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct TrailerPolicy {
+pub struct TrailerPolicy {
     connection_names: Vec<HeaderName>,
     state: Arc<AtomicU8>,
     declared_names: Vec<HeaderName>,
@@ -52,7 +53,7 @@ impl TrailerPolicy {
         }
     }
 
-    pub(crate) fn capture_request_for_version(headers: &HeaderMap, version: http::Version) -> Self {
+    pub fn capture_request_for_version(headers: &HeaderMap, version: http::Version) -> Self {
         Self::capture_with_direction(headers, version, FieldDirection::Request, None)
     }
 
@@ -114,14 +115,14 @@ impl TrailerPolicy {
         }
     }
 
-    pub(crate) fn defer_to_connection(&mut self, headers: &HeaderMap) {
+    pub fn defer_to_connection(&mut self, headers: &HeaderMap) {
         self.declared_names = self.declared_names(headers);
         if !self.permanently_disallowed && self.mode() != DISALLOW_TRAILERS {
             self.set_mode(DEFER_TRAILER_POLICY);
         }
     }
 
-    pub(crate) fn select_for_version(&self, version: http::Version) {
+    pub fn select_for_version(&self, version: http::Version) {
         if self.permanently_disallowed {
             return;
         }
@@ -136,7 +137,7 @@ impl TrailerPolicy {
             .store(pack_state(mode, strict_protocol), Ordering::Release);
     }
 
-    pub(crate) fn connection_names(&self) -> &[HeaderName] {
+    pub fn connection_names(&self) -> &[HeaderName] {
         &self.connection_names
     }
 
@@ -151,7 +152,7 @@ impl TrailerPolicy {
     //# message SHOULD generate a Trailer header field in the header section
     //# of that message to indicate which fields might be present in the
     //# trailers.
-    pub(crate) fn sanitize_declaration(&self, headers: &mut HeaderMap) {
+    pub fn sanitize_declaration(&self, headers: &mut HeaderMap) {
         if self.mode() == DISALLOW_TRAILERS {
             headers.remove(TRAILER);
             return;
@@ -190,7 +191,7 @@ impl TrailerPolicy {
     //# section unless its corresponding header field definition explicitly
     //# permits and instructs how the trailer field value can be safely
     //# merged.
-    pub(crate) fn sanitize_frame<D>(
+    pub fn sanitize_frame<D>(
         &self,
         frame: http_body::Frame<D>,
     ) -> Result<Option<http_body::Frame<D>>, AioductError> {
@@ -330,7 +331,7 @@ const fn decode_strict_protocol(encoded: u8) -> Option<FieldProtocol> {
     }
 }
 
-pub(crate) fn connection_options(headers: &HeaderMap) -> Vec<HeaderName> {
+pub fn connection_options(headers: &HeaderMap) -> Vec<HeaderName> {
     headers
         .get_all(CONNECTION)
         .iter()

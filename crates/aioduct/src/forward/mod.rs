@@ -2,9 +2,9 @@
 
 pub(crate) mod dispatch_plan;
 mod driver;
-#[cfg(feature = "__fuzz")]
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
 #[doc(hidden)]
-pub(crate) mod fuzz_harness;
+pub(crate) mod fuzz_shim;
 mod hop_by_hop;
 mod request_target;
 mod scheme;
@@ -32,6 +32,7 @@ use crate::runtime::RuntimeCompletion;
 
 pub(crate) use hop_by_hop::SanitizedForwardResponseBody;
 
+pub(super) use dispatch_plan::ForwardH3Policy;
 use dispatch_plan::{
     ForwardDispatchPlan, ForwardRewrite, capture_downstream_connect_protocol, rewrite_for_upstream,
 };
@@ -705,35 +706,6 @@ where
         self.forward_headers.push(http::header::CONNECTION);
         self.forward_headers.push(http::header::UPGRADE);
         self
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ForwardH3Policy {
-    Disabled,
-    #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
-    Enabled,
-    #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
-    Strict,
-}
-
-impl ForwardH3Policy {
-    #[inline]
-    pub(super) const fn allows_h3(self) -> bool {
-        !matches!(self, Self::Disabled)
-    }
-
-    #[inline]
-    pub(super) const fn is_strict_h3(self) -> bool {
-        #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
-        {
-            matches!(self, Self::Strict)
-        }
-        #[cfg(not(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz")))]
-        {
-            let _ = self;
-            false
-        }
     }
 }
 

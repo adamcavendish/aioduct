@@ -3,7 +3,7 @@
 
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
-pub(crate) mod fuzz_harness;
+pub(crate) mod fuzz_shim;
 #[cfg(any(target_os = "macos", test, feature = "__fuzz"))]
 pub(crate) mod macos_resolver;
 #[cfg(any(
@@ -729,5 +729,84 @@ options ndots:5
                 .iter()
                 .all(|ns| ns.addr.port() != 0)
         );
+    }
+
+    #[test]
+    fn hosts_table_handles_ipv4_mapped_ipv6_distinct_and_colliding() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        let cases = [
+            (
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(255, 255, 255, 255).to_ipv6_mapped(),
+                vec![
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443),
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), 443),
+                ],
+                None,
+            ),
+            (
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped(),
+                vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    443,
+                )],
+                None,
+            ),
+            (
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+                vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    443,
+                )],
+                Some(vec![SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+                    443,
+                )]),
+            ),
+        ];
+
+        for (ipv4_a, ipv6_a, expected_v4, expected_v6) in cases {
+            let raw =
+                format!("{ipv4_a}\tSERVICE.EXAMPLE alias-svc\n{ipv6_a}%eth0 service.example.\n");
+            let table = HostsTable::parse_lossy(raw.as_bytes());
+            assert_eq!(
+                table.lookup_ips("service.example"),
+                Some(&[IpAddr::V4(ipv4_a), IpAddr::V6(ipv6_a)][..])
+            );
+            assert_eq!(
+                table.lookup_with_family("service.example", 443, crate::AddressFamily::Ipv4Only),
+                Some(expected_v4)
+            );
+            assert_eq!(
+                table.lookup_with_family("service.example", 443, crate::AddressFamily::Ipv6Only),
+                expected_v6
+            );
+
+            let resolv = format!("nameserver {ipv4_a}\nnameserver {ipv6_a}%eth0\n");
+            let parsed_resolv = parse_resolv_conf(&resolv);
+            let snap = assemble_unix_snapshot(&resolv, table, None, None);
+            assert!(!parsed_resolv.name_servers.is_empty());
+            assert!(snap.topology_matches(&snap));
+
+            let macos =
+                format!("domain corp.example\nnameserver {ipv4_a}\nnameserver {ipv6_a}%eth0\n");
+            assert!(
+                self::macos_resolver::parse_macos_resolver_file("corp.example", &macos).is_some()
+            );
+
+            let adapter = self::windows_parse::WindowsAdapterDns {
+                is_up: true,
+                ipv4_metric: 10,
+                ipv6_metric: 10,
+                if_index: 1,
+                dns_servers: vec![IpAddr::V4(ipv4_a), IpAddr::V6(ipv6_a)],
+                dns_suffix: Some("corp.example".to_owned()),
+                extra_dns_suffixes: vec![],
+            };
+            assert!(!self::windows_parse::extract_windows_name_servers(&[adapter]).is_empty());
+        }
     }
 }

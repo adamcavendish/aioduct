@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use std::net::IpAddr;
 
@@ -8,7 +9,7 @@ use http::uri::{Authority, Scheme};
 use crate::error::AioductError;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum InboundRequestTarget {
+pub enum InboundRequestTarget {
     Origin {
         authority: Option<Authority>,
     },
@@ -25,7 +26,7 @@ pub(crate) enum InboundRequestTarget {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum HostField {
+pub enum HostField {
     Missing,
     Empty,
     Authority(Authority),
@@ -41,7 +42,7 @@ impl HostField {
 }
 
 impl InboundRequestTarget {
-    pub(crate) fn capture(parts: &http::request::Parts) -> Result<Self, AioductError> {
+    pub fn capture(parts: &http::request::Parts) -> Result<Self, AioductError> {
         let uri = &parts.uri;
         let is_h1 = matches!(
             parts.version,
@@ -269,7 +270,7 @@ impl InboundRequestTarget {
     }
 }
 
-pub(crate) fn single_host_field(headers: &HeaderMap) -> Result<HostField, AioductError> {
+pub fn single_host_field(headers: &HeaderMap) -> Result<HostField, AioductError> {
     let mut hosts = headers.get_all(HOST).iter();
     let Some(host) = hosts.next() else {
         return Ok(HostField::Missing);
@@ -300,7 +301,7 @@ pub(crate) fn single_host_field(headers: &HeaderMap) -> Result<HostField, Aioduc
 //# subcomponent and its "@" delimiter (Section 4.2 of [HTTP]).  If the
 //# authority component is missing or undefined for the target URI, then
 //# a client MUST send a Host header field with an empty field value.
-pub(crate) fn validate_authority(authority: &Authority) -> Result<Option<u16>, AioductError> {
+pub fn validate_authority(authority: &Authority) -> Result<Option<u16>, AioductError> {
     if authority.as_str().contains('@') {
         return Err(AioductError::InvalidHeader(
             "forwarded authority must not contain userinfo".to_owned(),
@@ -309,7 +310,7 @@ pub(crate) fn validate_authority(authority: &Authority) -> Result<Option<u16>, A
     explicit_authority_port(authority)
 }
 
-pub(crate) fn validate_h2_authority_and_host(
+pub fn validate_h2_authority_and_host(
     uri: &http::Uri,
     headers: &HeaderMap,
 ) -> Result<(), AioductError> {
@@ -392,7 +393,7 @@ fn h1_connect_authorities_match(
 //= references/rfc/rfc9113.txt#section-8.5
 //# A CONNECT request that does not conform to these restrictions is
 //# malformed (Section 8.1.1).
-pub(crate) fn validate_connect_authority(authority: &Authority) -> Result<(), AioductError> {
+pub fn validate_connect_authority(authority: &Authority) -> Result<(), AioductError> {
     if matches!(validate_authority(authority)?, None | Some(0)) {
         return Err(AioductError::InvalidUrl(
             "ordinary CONNECT authority-form targets require an explicit non-zero port".to_owned(),

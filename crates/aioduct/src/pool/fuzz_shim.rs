@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicUsize;
 use crate::error::AioductError;
 use crate::observer::{ConnectionObservationOwner, Observer};
 
+pub use super::ProtocolHint;
 use super::connection::{ActiveStreamPermit, ConnectionMetrics};
 pub use super::h2_exchange::FuzzH2PermitProbe;
 
