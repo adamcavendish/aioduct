@@ -14,7 +14,6 @@ mod alt_svc_intermediate;
 mod alt_svc_wait;
 mod dial_candidates;
 mod early_response;
-mod endpoint_dispatch;
 mod endpoint_families;
 mod exchange_admission;
 mod request_frames;

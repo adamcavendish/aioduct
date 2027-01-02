@@ -20,7 +20,11 @@ use hyper::body::Frame;
 use smol::channel;
 
 mod configured_retry;
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    feature = "http3",
+    feature = "rustls",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
 mod h3;
 #[cfg(all(
     feature = "http3",
@@ -39,6 +43,12 @@ mod h3_connect;
     feature = "rustls",
     any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
+mod h3_dispatch;
+#[cfg(all(
+    feature = "http3",
+    feature = "rustls",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
 mod h3_rejection;
 #[cfg(all(
     feature = "http3",
@@ -47,7 +57,7 @@ mod h3_rejection;
 ))]
 mod h3_zero_rtt;
 mod observation;
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod recovery;
 mod rolling_concurrency;
 
