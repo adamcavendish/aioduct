@@ -1,10 +1,10 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::lookup_all;
-use crate::{AioductError, ResolveRequest, RuntimeCompletion};
+use crate::{AioductError, MonoTime, ResolveRequest, RuntimeCompletion};
 
 #[test]
 fn empty_system_address_list_is_an_error() {
@@ -22,7 +22,7 @@ fn custom_runtime_inherits_system_dns_without_a_tokio_context() {
         type Mode = crate::mode::SendMode;
         type Sleep = <crate::runtime::resolve_plan::TestRuntime as RuntimeCompletion>::Sleep;
 
-        fn now() -> Instant {
+        fn now() -> MonoTime {
             crate::runtime::resolve_plan::TestRuntime::now()
         }
 
@@ -34,7 +34,7 @@ fn custom_runtime_inherits_system_dns_without_a_tokio_context() {
             crate::runtime::resolve_plan::TestRuntime::sleep(duration)
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
+        fn sleep_until(deadline: MonoTime) -> Self::Sleep {
             crate::runtime::resolve_plan::TestRuntime::sleep_until(deadline)
         }
 

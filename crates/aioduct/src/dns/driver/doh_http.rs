@@ -24,7 +24,7 @@ use bytes::Bytes;
 use http_body::Body as _;
 use http_body_util::Full;
 
-use crate::core::time::{MonoTime, Timeline};
+use crate::core::time::MonoTime;
 use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
 use crate::dns::driver::transport::DnsTransport;
@@ -42,32 +42,13 @@ use crate::http2::Http2Config;
 /// DoH HTTP/2 drivers respect virtual clocks and custom `RuntimeCompletion`
 /// executors without hardcoding `Instant::now()` or `+ Send`.
 pub(super) struct DnsTransportH2Clock<T> {
-    timeline: Timeline,
     _transport: PhantomData<fn() -> T>,
-}
-
-impl<T: DnsTransport> DnsTransportH2Clock<T> {
-    #[cfg(any(
-        feature = "tokio",
-        feature = "smol",
-        feature = "compio",
-        test,
-        feature = "__fuzz"
-    ))]
-    #[inline]
-    pub(super) const fn with_timeline(timeline: Timeline) -> Self {
-        Self {
-            timeline,
-            _transport: PhantomData,
-        }
-    }
 }
 
 impl<T: DnsTransport> Default for DnsTransportH2Clock<T> {
     #[inline]
     fn default() -> Self {
         Self {
-            timeline: Timeline::new(T::now()),
             _transport: PhantomData,
         }
     }
@@ -78,12 +59,12 @@ impl<T: DnsTransport> H2Clock for DnsTransportH2Clock<T> {
 
     #[inline]
     fn now(&self) -> MonoTime {
-        self.timeline.at(T::now())
+        T::now()
     }
 
     #[inline]
     fn sleep_until(&self, deadline: MonoTime) -> Self::Sleep {
-        Box::pin(MonoDeadline::new(self.timeline, deadline).sleep::<T>())
+        Box::pin(MonoDeadline::new(deadline).sleep::<T>())
     }
 }
 

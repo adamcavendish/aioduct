@@ -11,9 +11,7 @@ use http::header::HeaderValue;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::clock::AttachedClock;
-#[cfg(any(test, feature = "__fuzz"))]
-use crate::clock::MonoClock;
-use crate::clock::{OnceMonoClock, SystemClock};
+use crate::clock::{MonoClock, SystemClock};
 use crate::core::time::MonoTime;
 use crate::http_field::{directive, split_unquoted};
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,7 +36,7 @@ impl HstsEntry {
 }
 
 struct HstsInner {
-    clock: OnceMonoClock,
+    clock: MonoClock,
     state: Mutex<HstsState>,
 }
 
@@ -102,27 +100,26 @@ impl HstsStore<SystemClock> {
     /// Create an empty HSTS store backed by the process-global OS monotonic
     /// clock.
     pub fn new() -> Self {
-        Self::from_clock(OnceMonoClock::system())
+        Self::from_clock(MonoClock::system())
     }
 
     /// Create an empty HSTS store bound to runtime `R`'s monotonic clock.
     ///
-    /// Clock anchoring is lazy: `R::now()` is not called until the store first
-    /// records or checks a timestamp, so construction succeeds outside an
+    /// Construction does not sample `R::now()`, so it succeeds outside an
     /// entered runtime context.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn for_runtime<R: RuntimeCompletion>() -> HstsStore<R> {
-        HstsStore::from_clock(OnceMonoClock::for_runtime::<R>())
+        HstsStore::from_clock(MonoClock::for_runtime::<R>())
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn with_clock(clock: MonoClock) -> Self {
-        Self::from_clock(OnceMonoClock::fixed(clock))
+        Self::from_clock(clock)
     }
 }
 
 impl<D> HstsStore<D> {
-    fn from_clock(clock: OnceMonoClock) -> Self {
+    fn from_clock(clock: MonoClock) -> Self {
         Self {
             inner: Arc::new(HstsInner {
                 clock,

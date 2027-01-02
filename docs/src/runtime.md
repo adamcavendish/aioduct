@@ -12,10 +12,10 @@ pub trait RuntimeCompletion: 'static {
     type Mode: aioduct::ExecutionMode;
     type Sleep: Future<Output = ()>;
 
-    fn now() -> std::time::Instant;
+    fn now() -> aioduct::MonoTime;
     fn system_time() -> std::time::SystemTime;
     fn sleep(duration: Duration) -> Self::Sleep;
-    fn sleep_until(deadline: std::time::Instant) -> Self::Sleep;
+    fn sleep_until(deadline: aioduct::MonoTime) -> Self::Sleep;
     // Provided by the trait. Custom runtimes may override it.
     fn default_resolver() -> Option<std::sync::Arc<dyn aioduct::Resolve>>;
     fn block_on<F: Future>(future: F) -> Result<F::Output, aioduct::AioductError>;
@@ -39,13 +39,14 @@ pub trait RuntimeLocal: RuntimeCompletion {
 The foundation trait. It associates the runtime with an `ExecutionMode`
 (`SendMode` for poll-based runtimes such as `TokioRuntime` and `SmolRuntime`;
 `LocalMode` for thread-local completion runtimes such as `CompioRuntime`),
-requires a single coherent monotonic clock contract (`now`, `sleep`, and
-`sleep_until`) plus an explicit UTC wall-clock source (`system_time`) — all
-required with no default implementations so custom or virtual-clock runtimes
-cannot silently mix ambient `std::time::Instant::now()` or
-`std::time::SystemTime::now()` with virtual clocks — and provides `block_on` to
-drive a future to completion on a new runtime instance. Runtime construction can
-fail, so `block_on` returns `Result`. Every native runtime implements this trait.
+requires a single coherent monotonic clock contract over `MonoTime` (`now`,
+`sleep`, and `sleep_until`) plus an explicit UTC wall-clock source
+(`system_time`) — all required with no default implementations so custom or
+virtual-clock runtimes never leak ambient `std::time::Instant::now()` or
+`std::time::SystemTime::now()` into drivers or policy stores — and provides
+`block_on` to drive a future to completion on a new runtime instance. Runtime
+construction can fail, so `block_on` returns `Result`. Every native runtime
+implements this trait.
 
 ### Native DNS resolution
 
@@ -698,13 +699,14 @@ let client = TokioClient::new();
 
 - `TokioRuntime` creates a current-thread runtime for `block_on`, rejects
   blocking use from inside an active Tokio runtime, and implements
-  `RuntimePoll` with `tokio::spawn` plus `tokio::time::Instant::now().into_std()`
-  and bounded-segment `tokio::time::sleep_until` waits (staying synchronized
-  with `tokio::time::pause()` and `tokio::time::advance()`, and slicing long
-  sleeps into 24-day segments so unbounded or near-`Instant::MAX` waits never
-  overflow Tokio's timer wheel, trigger Tokio's 30-year `safe_delay` cap, or
-  busy-spin), while `system_time()` delegates to `std::time::SystemTime::now()`
-  and does not freeze under `tokio::time::pause()`. **Do not use
+  `RuntimePoll` with `tokio::spawn` plus `tokio::time::Instant::now()` mapped
+  onto the shared `MonoTime` timeline and bounded-segment
+  `tokio::time::sleep_until` waits (staying synchronized with
+  `tokio::time::pause()` and `tokio::time::advance()`, and slicing long sleeps
+  into 24-day segments so unbounded or near-`MonoTime::MAX` / host-`Instant::MAX`
+  waits never overflow Tokio's timer wheel, trigger Tokio's 30-year `safe_delay`
+  cap, or busy-spin), while `system_time()` delegates to
+  `std::time::SystemTime::now()` and does not freeze under `tokio::time::pause()`. **Do not use
   `tokio::time::pause()` when sharing runtime-bound stores or limiters
   (`HttpCache<TokioRuntime>`, `HstsStore<TokioRuntime>`,
   `RateLimiter<TokioRuntime>`, `BandwidthLimiter<TokioRuntime>`, or
@@ -726,9 +728,9 @@ let client = SmolClient::new();
 ```
 
 - `SmolRuntime` implements `RuntimeCompletion` and `RuntimePoll` using
-  `smol::block_on`, `smol::spawn`, `std::time::Instant::now`,
-  `std::time::SystemTime::now`, and bounded-segment `async_io::Timer` sleeps
-  (capped at 24 days per OS wait so multi-decade delays stay below Linux
+  `smol::block_on`, `smol::spawn`, the process-global OS monotonic `MonoTime`
+  clock, `std::time::SystemTime::now`, and bounded-segment `async_io::Timer`
+  sleeps (capped at 24 days per OS wait so multi-decade delays stay below Linux
   `epoll`/`poll`, Windows IOCP `INFINITE`, and BSD/macOS `kevent` ceilings).
 - `smol_rt::TcpConnector` implements `ConnectorSend` using `smol::net::TcpStream`.
 - The `SmolIo` adapter bridges `futures_io::AsyncRead`/`AsyncWrite` to hyper's traits.
@@ -751,10 +753,10 @@ compio_runtime::Runtime::new().unwrap().block_on(async {
 Compio is a completion-based I/O runtime (io_uring on Linux, IOCP on Windows) with a thread-per-core execution model.
 
 - `CompioRuntime` creates a `compio_runtime::Runtime` for `block_on`, uses
-  `compio_runtime::spawn` for local tasks, pairs `std::time::Instant::now`
-  with bounded-segment `async_io::Timer` sleeps (capped at 24 days per OS wait)
-  for the monotonic clock and sleep contract, and delegates `system_time()` to
-  `std::time::SystemTime::now()`.
+  `compio_runtime::spawn` for local tasks, pairs the process-global OS monotonic
+  `MonoTime` clock with bounded-segment `async_io::Timer` sleeps (capped at 24
+  days per OS wait) for the monotonic clock and sleep contract, and delegates
+  `system_time()` to `std::time::SystemTime::now()`.
 - `compio_rt::TcpConnector` implements `ConnectorLocal`. Streams are `!Send` since they are bound to the completion ring of the current thread.
 
 **Important**: compio futures are `!Send` (they cannot be sent between threads). The `CompioClient` type alias uses `HttpEngine<..., LocalMode>`, which does not require `Send` bounds on futures or streams. This is safe because compio's thread-per-core model guarantees futures never cross thread boundaries.
@@ -777,7 +779,7 @@ isolated from the shared control plane.
 
 To add a new poll-based runtime:
 
-1. Implement `RuntimeCompletion` (with `type Mode = SendMode`) and `RuntimePoll` for your runtime marker type. Ensure `now()`, `sleep()`, and `sleep_until()` share the exact same monotonic clock, complete promptly on `Duration::ZERO` or past deadlines (`deadline <= Self::now()`), clamp or park without panicking on overflowing durations such as `Duration::MAX`, and supply UTC wall-clock readings via `system_time()`.
+1. Implement `RuntimeCompletion` (with `type Mode = SendMode`) and `RuntimePoll` for your runtime marker type. Map your runtime's monotonic clock onto `aioduct::MonoTime` (for example `MonoTime::ZERO.saturating_add(elapsed)` from one fixed monotonic origin or virtual clock) so `now()`, `sleep()`, and `sleep_until()` share the exact same monotonic timeline, complete promptly on `Duration::ZERO` or past deadlines (`deadline <= Self::now()`), clamp or park without panicking on overflowing durations such as `Duration::MAX`, and supply UTC wall-clock readings via `system_time()`.
 2. Implement `ConnectorSend` for a connector struct that establishes TCP connections using your runtime's networking primitives.
 3. Provide an IO adapter that implements `hyper::rt::Read` and `hyper::rt::Write` by delegating to your runtime's native async IO traits.
 
@@ -785,7 +787,7 @@ For a thread-local runtime, implement `RuntimeCompletion` (with `type Mode = Loc
 
 > **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, HTTP/2 keep-alive PING and BDP timers, Happy Eyeballs timers, connection pool expiration/reaping, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`) all run on precise `RuntimeCompletion::now` / `sleep` / `sleep_until` timing. Observability timestamps (`observer::Instant`) default to low-overhead OS coarse monotonic time via `Observer::timing_precision()` (`TimingPrecision::Coarse`) with per-observer opt-in to `TimingPrecision::Precise`. Shared stores, limiters, and the built-in DNS resolver (`HttpCache<D>`, `HstsStore<D>`, `RateLimiter<D>`, `BandwidthLimiter<D>`, and `DnsResolver<D>`) encode their clock domain in the type parameter `D` (defaulting to `SystemClock`):
 >
-> - **Runtime-bound (`D = R`)**: Created with `::for_runtime::<R>()` (or `HttpCache::builder().build_for_runtime::<R>()`, `DnsResolver::builder()...build_for_runtime::<R>()?`) or builder shortcuts (`.with_default_cache()`, `.with_cache_config(...)`, `.with_cache_store(...)`, `.with_hsts()`, `.max_requests_per_sec(...)`, `.max_download_speed(...)`, `.dns(...)`, `.dns_from_system()?`, `.dns_over_https(...)?`, `.dns_over_http3(...)?`, `.dns_over_tls(...)?`, `.dns_over_quic(...)?`), and attached with `.cache(...)`, `.hsts(...)`, `.rate_limiter(...)`, `.bandwidth_limiter(...)`, or `.dns_resolver(...)` (where `R` is inferred automatically from the builder). They lazily anchor to `R`'s monotonic clock and drive async waits/timers on `R`'s timer, so paused/virtual clocks such as `tokio::time::pause()` or `FakeRuntime` work end-to-end. `DnsResolver<R>` does not implement `Resolve` (preventing accidental cross-runtime sharing) and instead exposes direct `.resolve()`, `.resolve_endpoints()`, and `.resolve_service_binding()` methods on `R`.
+> - **Runtime-bound (`D = R`)**: Created with `::for_runtime::<R>()` (or `HttpCache::builder().build_for_runtime::<R>()`, `DnsResolver::builder()...build_for_runtime::<R>()?`) or builder shortcuts (`.with_default_cache()`, `.with_cache_config(...)`, `.with_cache_store(...)`, `.with_hsts()`, `.max_requests_per_sec(...)`, `.max_download_speed(...)`, `.dns(...)`, `.dns_from_system()?`, `.dns_over_https(...)?`, `.dns_over_http3(...)?`, `.dns_over_tls(...)?`, `.dns_over_quic(...)?`), and attached with `.cache(...)`, `.hsts(...)`, `.rate_limiter(...)`, `.bandwidth_limiter(...)`, or `.dns_resolver(...)` (where `R` is inferred automatically from the builder). They sample `R::now()` directly on `MonoTime` (performing zero eager clock reads at construction) and drive async waits/timers on `R`'s timer, so paused/virtual clocks such as `tokio::time::pause()` or `FakeRuntime` work end-to-end. `DnsResolver<R>` does not implement `Resolve` (preventing accidental cross-runtime sharing) and instead exposes direct `.resolve()`, `.resolve_endpoints()`, and `.resolve_service_binding()` methods on `R`.
 > - **Cross-runtime system clock (`D = SystemClock`)**: Created with `::new()`, `DnsResolver::from_config(...)`, `DnsResolver::from_system()?`, `HttpCache::builder().build()`, or `DnsResolver::builder()...build()?`, and attached explicitly with `.system_cache(...)`, `.system_hsts(...)`, `.system_rate_limiter(...)`, `.system_bandwidth_limiter(...)`, or `.resolver(...)`. They use the process-global OS monotonic clock for persistent store state (with OS-monotonic async timers for limiters and per-lookup driving-runtime timers for DNS execution), so one store, limiter, or `DnsResolver<SystemClock>` can be shared safely across Tokio (including `BlockingTokioClient` and paused runtimes), `smol`, `compio`, `FallbackResolver`, `StaticResolver`, and standalone callers without clock conflation or busy-spinning.
 > - **Attached store handle (`D = AttachedClock`)**: Returned by borrowed getters (`HttpEngine::{cache, hsts, rate_limiter, bandwidth_limiter}`) for runtime inspection or standalone operations without permitting re-attachment (even after cloning) to another builder.
 >

@@ -47,12 +47,12 @@ fn addr(value: &str) -> SocketAddr {
 }
 
 fn empty_core_for<B: 'static>() -> HttpEngineCore<B> {
-    let clock = crate::clock::LazyMonoClock::for_runtime::<SyncTestRuntime>();
+    let clock = crate::clock::MonoClock::for_runtime::<SyncTestRuntime>();
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock.clone());
+    let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock);
     HttpEngineCore {
-        clock: clock.clone(),
-        pool: ConnectionPool::from_lazy_clock(clock.clone()),
+        clock,
+        pool: ConnectionPool::new_with_clock(clock),
         wall_now: std::time::SystemTime::now,
         fill_random: crate::entropy::fill_os_random,
         base_url: None,
@@ -149,7 +149,7 @@ impl RuntimeCompletion for SyncTestRuntime {
     type Mode = SendMode;
     type Sleep = <crate::runtime::resolve_plan::TestRuntime as RuntimeCompletion>::Sleep;
 
-    fn now() -> std::time::Instant {
+    fn now() -> crate::core::time::MonoTime {
         crate::runtime::resolve_plan::TestRuntime::now()
     }
 
@@ -161,7 +161,7 @@ impl RuntimeCompletion for SyncTestRuntime {
         crate::runtime::resolve_plan::TestRuntime::sleep(duration)
     }
 
-    fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
+    fn sleep_until(deadline: crate::core::time::MonoTime) -> Self::Sleep {
         crate::runtime::resolve_plan::TestRuntime::sleep_until(deadline)
     }
 

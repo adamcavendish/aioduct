@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use http::uri::{Authority, Scheme};
 
@@ -26,6 +26,7 @@ use super::{
 use crate::AddressFamily;
 use crate::body::BoxBodySend;
 use crate::client::{AttemptTimeouts, ConnectionDeadline};
+use crate::core::time::MonoTime;
 use crate::endpoint_discovery::evidence::FamilyCoverage;
 use crate::endpoint_discovery::membership::Member;
 use crate::error::{AioductError, HttpProtocolError, IoError, PoolLimitKind};
@@ -50,15 +51,15 @@ struct TimerEntry {
 }
 
 struct VirtualClockState {
-    now: Instant,
+    now: MonoTime,
     next_id: u64,
-    timers: BTreeMap<(Instant, u64), TimerEntry>,
+    timers: BTreeMap<(MonoTime, u64), TimerEntry>,
 }
 
 impl VirtualClockState {
     fn new() -> Self {
         Self {
-            now: Instant::now(),
+            now: MonoTime::ZERO,
             next_id: 1,
             timers: BTreeMap::new(),
         }
@@ -88,7 +89,7 @@ impl VirtualClockState {
         }
     }
 
-    fn next_deadline(&self) -> Option<Instant> {
+    fn next_deadline(&self) -> Option<MonoTime> {
         self.timers
             .iter()
             .find(|(_, e)| !e.fired)
@@ -127,7 +128,7 @@ fn reset_virtual_clock() -> Rc<RefCell<VirtualClockState>> {
 
 struct FuzzSleep {
     clock: Rc<RefCell<VirtualClockState>>,
-    deadline: Instant,
+    deadline: MonoTime,
     id: Option<u64>,
 }
 
@@ -185,7 +186,7 @@ impl RuntimeCompletion for FuzzRuntime {
     type Mode = SendMode;
     type Sleep = FuzzSleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         current_clock().borrow().now
     }
 
@@ -195,11 +196,7 @@ impl RuntimeCompletion for FuzzRuntime {
 
     fn sleep(duration: Duration) -> Self::Sleep {
         let clock = current_clock();
-        let deadline = clock
-            .borrow()
-            .now
-            .checked_add(duration)
-            .unwrap_or_else(|| clock.borrow().now);
+        let deadline = clock.borrow().now.saturating_add(duration);
         FuzzSleep {
             clock,
             deadline,
@@ -207,7 +204,7 @@ impl RuntimeCompletion for FuzzRuntime {
         }
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         FuzzSleep {
             clock: current_clock(),
             deadline,

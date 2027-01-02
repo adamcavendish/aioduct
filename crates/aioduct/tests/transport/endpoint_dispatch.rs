@@ -548,7 +548,7 @@ macro_rules! dispatch_contract {
                         }
                         // The stream is polled to completion just before the
                         // driver records the failures.
-                        let deadline = $runtime::now() + Duration::from_secs(3);
+                        let deadline = $runtime::now().saturating_add(Duration::from_secs(3));
                         while trace.endpoints(origin).len() < expected.len() {
                             assert!($runtime::now() < deadline, "missing background refresh events");
                             $runtime::sleep(Duration::from_millis(1)).await;

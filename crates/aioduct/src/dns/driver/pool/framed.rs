@@ -25,7 +25,6 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use super::sync::{ReplySender, ShutdownSignal, ShutdownSubscription, next_pool_id, reply_channel};
-use crate::core::time::{MonoTime, Timeline};
 use crate::dns::DnsError;
 use crate::dns::driver::engine::ArmedMonoSleep;
 use crate::dns::driver::transport::{DnsTransport, map_io_error, map_read_error};
@@ -207,14 +206,12 @@ where
         id,
         shared: Arc::clone(&shared),
     };
-    let timeline = Timeline::new(T::now());
     let driver = FramedMuxDriver {
         id,
         stream,
         shared,
-        machine: FramedDnsMachine::new(MonoTime::ZERO, idle_timeout, max_in_flight),
+        machine: FramedDnsMachine::new(T::now(), idle_timeout, max_in_flight),
         slots: HashMap::new(),
-        timeline,
         idle_sleep: ArmedMonoSleep::new(),
         shutdown: ShutdownSubscription::new(shutdown),
         on_evict: Some(on_evict),
@@ -237,7 +234,6 @@ where
     shared: Arc<Mutex<MuxShared>>,
     machine: FramedDnsMachine,
     slots: HashMap<FramedQueryId, DriverSlot>,
-    timeline: Timeline,
     idle_sleep: ArmedMonoSleep<T>,
     shutdown: ShutdownSubscription,
     on_evict: Option<E>,
@@ -323,10 +319,10 @@ where
             if let Some(deadline) = self.machine.idle_deadline() {
                 if self
                     .idle_sleep
-                    .poll_deadline(self.timeline, TimerDeadline::At(deadline), cx)
+                    .poll_deadline(TimerDeadline::At(deadline), cx)
                     .is_ready()
                 {
-                    let now = self.timeline.at(T::now()).max(deadline);
+                    let now = T::now().max(deadline);
                     if self.machine.on_timeout(now) {
                         self.drain_machine_events();
                         return Poll::Ready(());
@@ -465,7 +461,7 @@ where
                         .is_ok()
             });
             if can_admit {
-                let now = self.timeline.at(T::now());
+                let now = T::now();
                 if self.machine.admit(id, now) {
                     progressed = true;
                 }
@@ -543,7 +539,7 @@ where
 
         match read_res {
             Poll::Ready(Ok(n)) => {
-                self.machine.on_bytes_read(n, self.timeline.at(T::now()));
+                self.machine.on_bytes_read(n, T::now());
                 self.drain_machine_events();
                 true
             }

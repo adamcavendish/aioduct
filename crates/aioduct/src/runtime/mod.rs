@@ -20,6 +20,7 @@ mod traits;
 pub(crate) mod transport;
 pub use transport::TransportLifetime;
 
+pub use crate::core::time::MonoTime;
 pub use endpoint_resolution::{
     EndpointAnswer, EndpointAnswers, EndpointFamilies, EndpointOutcome, EndpointQuery,
     EndpointScope, EndpointSelection, EndpointView,
@@ -384,7 +385,7 @@ mod plan_tests {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use futures_core::Stream;
     use futures_util::StreamExt;
@@ -411,7 +412,7 @@ mod plan_tests {
         type Mode = crate::mode::LocalMode;
         type Sleep = LocalSleep;
 
-        fn now() -> Instant {
+        fn now() -> MonoTime {
             TestRuntime::now()
         }
 
@@ -426,7 +427,7 @@ mod plan_tests {
             }
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
+        fn sleep_until(deadline: MonoTime) -> Self::Sleep {
             LocalSleep {
                 inner: TestRuntime::sleep_until(deadline),
                 _not_send: PhantomData,
@@ -444,8 +445,8 @@ mod plan_tests {
         type Mode = crate::mode::SendMode;
         type Sleep = std::future::Ready<()>;
 
-        fn now() -> Instant {
-            Instant::now()
+        fn now() -> MonoTime {
+            TestRuntime::now()
         }
 
         fn system_time() -> std::time::SystemTime {
@@ -456,7 +457,7 @@ mod plan_tests {
             std::future::ready(())
         }
 
-        fn sleep_until(_deadline: Instant) -> Self::Sleep {
+        fn sleep_until(_deadline: MonoTime) -> Self::Sleep {
             std::future::ready(())
         }
 
@@ -668,7 +669,7 @@ mod plan_tests {
             rt.advance(Duration::from_millis(1));
             assert_eq!(
                 FakeLocalRuntime::now(),
-                t_first_poll + Duration::from_millis(10)
+                t_first_poll.plus(Duration::from_millis(10))
             );
             assert!(matches!(
                 rt.poll_until_stalled(pending_resolve.as_mut()),
@@ -772,7 +773,7 @@ mod plan_tests {
                         .drive::<FakeLocalRuntime>(),
                 );
                 assert!(matches!(res_err, Err(AioductError::Timeout)));
-                assert_eq!(FakeLocalRuntime::now(), t0 + Duration::from_millis(10));
+                assert_eq!(FakeLocalRuntime::now(), t0.plus(Duration::from_millis(10)));
 
                 let t1 = FakeLocalRuntime::now();
                 let mut ep_stream = EndpointPlan::from_stream(stream::pending())
@@ -784,7 +785,7 @@ mod plan_tests {
                     rt.block_on(ep_stream.next()),
                     Some(Err(AioductError::Timeout))
                 ));
-                assert_eq!(FakeLocalRuntime::now(), t1 + Duration::from_millis(10));
+                assert_eq!(FakeLocalRuntime::now(), t1.plus(Duration::from_millis(10)));
 
                 let t2 = FakeLocalRuntime::now();
                 let sb_err = rt.block_on(
@@ -795,7 +796,7 @@ mod plan_tests {
                         .drive::<FakeLocalRuntime>(),
                 );
                 assert!(matches!(sb_err, Err(AioductError::Timeout)));
-                assert_eq!(FakeLocalRuntime::now(), t2 + Duration::from_millis(10));
+                assert_eq!(FakeLocalRuntime::now(), t2.plus(Duration::from_millis(10)));
             }
         });
     }
@@ -1273,7 +1274,7 @@ mod plan_tests {
                 .unwrap_err();
             assert!(matches!(err, AioductError::Timeout));
             assert_eq!(*seen_resolve.lock().unwrap(), Some(Duration::from_secs(6)));
-            assert_eq!(FakeRuntime::now(), t0 + Duration::from_secs(10));
+            assert_eq!(FakeRuntime::now(), t0.plus(Duration::from_secs(10)));
 
             let t1 = FakeRuntime::now();
             let err = rt
@@ -1287,7 +1288,7 @@ mod plan_tests {
                 .unwrap_err();
             assert!(matches!(err, AioductError::Timeout));
             assert_eq!(*seen_sb.lock().unwrap(), Some(Duration::from_secs(6)));
-            assert_eq!(FakeRuntime::now(), t1 + Duration::from_secs(10));
+            assert_eq!(FakeRuntime::now(), t1.plus(Duration::from_secs(10)));
         });
     }
 

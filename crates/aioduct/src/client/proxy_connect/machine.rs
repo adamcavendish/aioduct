@@ -939,12 +939,12 @@ pub(crate) mod fuzz_harness {
 
     fn empty_core() -> HttpEngineCore<()> {
         FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
-        let clock = crate::clock::LazyMonoClock::fixed(MonoClock::from_mono_fn(|| MonoTime::ZERO));
+        let clock = MonoClock::from_mono_fn(|| MonoTime::ZERO);
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock.clone());
+        let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock);
         HttpEngineCore {
-            clock: clock.clone(),
-            pool: ConnectionPool::from_lazy_clock(clock.clone()),
+            clock,
+            pool: ConnectionPool::new_with_clock(clock),
             wall_now: || {
                 std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
             },

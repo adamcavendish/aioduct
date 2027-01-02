@@ -841,12 +841,9 @@ mod tests {
                 .build()
                 .unwrap();
             let (dials, _active) = engine.inner.core.pool.reserve_tcp(&key).unwrap();
-            let deadline = crate::client::AttemptTimeouts::with_clock(
-                engine.inner.core.clock.resolve(),
-                None,
-                None,
-            )
-            .start_connection();
+            let deadline =
+                crate::client::AttemptTimeouts::with_clock(engine.inner.core.clock, None, None)
+                    .start_connection();
             check_send_mode(
                 &engine.inner,
                 DriverCheckInputs {
@@ -875,12 +872,9 @@ mod tests {
             .build()
             .unwrap();
             let (dials, _active) = engine.inner.core.pool.reserve_tcp(&key).unwrap();
-            let deadline = crate::client::AttemptTimeouts::with_clock(
-                engine.inner.core.clock.resolve(),
-                None,
-                None,
-            )
-            .start_connection();
+            let deadline =
+                crate::client::AttemptTimeouts::with_clock(engine.inner.core.clock, None, None)
+                    .start_connection();
             check_local_mode(
                 &engine.inner,
                 DriverCheckInputs {

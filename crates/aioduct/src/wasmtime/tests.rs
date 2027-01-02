@@ -3,8 +3,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
-#[cfg(any(feature = "tokio", feature = "compio"))]
-use std::time::Instant;
 
 use ::wasmtime_wasi::p2::{InputStream, Pollable, StreamError};
 use ::wasmtime_wasi_http::p2::body::HostIncomingBody;

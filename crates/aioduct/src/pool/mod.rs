@@ -50,8 +50,6 @@ use self::scheduler::{
     SpareDemand,
 };
 use crate::core::time::MonoTime;
-use crate::runtime::time::LazyMonoClock;
-#[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
 use crate::runtime::time::MonoClock;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::race_deadline;
@@ -885,7 +883,7 @@ impl<B> PoolShared<B> {
 
 pub(crate) struct PoolInner<B> {
     this: Weak<PoolShared<B>>,
-    clock: LazyMonoClock,
+    clock: MonoClock,
     // An early hint can survive checkout. A due sweep recomputes the earliest
     // deadline among surviving cache entries and exclusive H1 handoffs.
     next_expiry: Option<MonoTime>,
@@ -1060,7 +1058,7 @@ pub(crate) fn decrement_active<B>(inner: &mut PoolInner<B>, key: &PoolKey) {
 
 /// Thread-safe pool of idle HTTP connections keyed by origin.
 pub(crate) struct ConnectionPool<B> {
-    clock: LazyMonoClock,
+    clock: MonoClock,
     has_physical_limit: bool,
     // Omitted waits indefinitely for H2. Explicit zero always fails fast.
     wait_timeout: Option<Duration>,
@@ -1074,7 +1072,7 @@ pub(crate) struct ConnectionPool<B> {
 impl<B> Clone for ConnectionPool<B> {
     fn clone(&self) -> Self {
         Self {
-            clock: self.clock.clone(),
+            clock: self.clock,
             has_physical_limit: self.has_physical_limit,
             wait_timeout: self.wait_timeout,
             max_waiters: self.max_waiters,
@@ -1094,24 +1092,18 @@ impl<B: 'static> ConnectionPool<B> {
         Self::new_with_clock(MonoClock::system())
     }
 
-    /// Create a pool bound to runtime `R`'s monotonic clock, anchoring its
-    /// [`Timeline`](crate::core::time::Timeline) lazily on first time access
-    /// so pool and engine builders can run outside an entered runtime context.
+    /// Create a pool bound to runtime `R`'s monotonic clock without reading
+    /// `R::now()` at construction time.
     #[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
     pub(crate) fn for_runtime<R: RuntimeCompletion>() -> Self {
-        Self::from_lazy_clock(LazyMonoClock::for_runtime::<R>())
+        Self::new_with_clock(MonoClock::for_runtime::<R>())
     }
 
     /// Create a pool whose idle expiration, connection lifetimes, scheduler
     /// membership checks, and background reaper all read monotonic time from `clock`.
-    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn new_with_clock(clock: MonoClock) -> Self {
-        Self::from_lazy_clock(LazyMonoClock::fixed(clock))
-    }
-
-    pub(crate) fn from_lazy_clock(clock: LazyMonoClock) -> Self {
         Self {
-            clock: clock.clone(),
+            clock,
             has_physical_limit: false,
             wait_timeout: None,
             max_waiters: DEFAULT_MAX_WAITERS,
@@ -1119,7 +1111,7 @@ impl<B: 'static> ConnectionPool<B> {
             inner: Arc::new_cyclic(|this| PoolShared {
                 inner: Mutex::new(PoolInner {
                     this: this.clone(),
-                    clock: clock.clone(),
+                    clock,
                     next_expiry: None,
                     physical: scheduler::Scheduler::new(
                         scheduler::Limits {
@@ -1152,7 +1144,7 @@ impl<B: 'static> ConnectionPool<B> {
     #[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
     #[inline]
     pub(crate) fn clock(&self) -> MonoClock {
-        self.clock.resolve()
+        self.clock
     }
 
     /// Sample the current [`MonoTime`] on this pool's monotonic timeline.
@@ -1586,7 +1578,7 @@ impl<B: 'static> ConnectionPool<B> {
         };
         let (budget, first) = ExchangeBudget::new(
             version,
-            inner.clock.resolve(),
+            inner.clock,
             group,
             h2_transport,
             self.exchange_limit(version),
@@ -1839,7 +1831,7 @@ impl<B: 'static> ConnectionPool<B> {
     #[must_use = "idle connections and waiting requests are not reaped unless this task runs"]
     fn reaper<R: RuntimeCompletion>(&self) -> impl Future<Output = ()> + use<R, B> {
         // A sleeping reaper must not keep the pool alive after its owners drop.
-        let clock = self.clock.clone();
+        let clock = self.clock;
         clock.assert_runtime::<R>();
         let inner = Arc::downgrade(&self.inner);
         let reap_idle = self.reap_idle;

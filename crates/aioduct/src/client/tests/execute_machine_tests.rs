@@ -49,12 +49,12 @@ use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
 
 type EnterFakeContext = fn(Box<dyn FnOnce(&FakeHandle)>);
 
-fn empty_core_with_clock(clock: crate::clock::LazyMonoClock) -> HttpEngineCore<()> {
+fn empty_core_with_clock(clock: crate::clock::MonoClock) -> HttpEngineCore<()> {
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock.clone());
+    let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock);
     HttpEngineCore {
-        clock: clock.clone(),
-        pool: ConnectionPool::from_lazy_clock(clock.clone()),
+        clock,
+        pool: ConnectionPool::new_with_clock(clock),
         wall_now: std::time::SystemTime::now,
         fill_random: crate::entropy::fill_os_random,
         base_url: None,
@@ -112,13 +112,11 @@ fn empty_core_with_clock(clock: crate::clock::LazyMonoClock) -> HttpEngineCore<(
 }
 
 fn empty_core() -> HttpEngineCore<()> {
-    empty_core_with_clock(crate::clock::LazyMonoClock::fixed(
-        crate::clock::MonoClock::system(),
-    ))
+    empty_core_with_clock(crate::clock::MonoClock::system())
 }
 
 fn empty_core_for<R: RuntimeCompletion>() -> HttpEngineCore<()> {
-    empty_core_with_clock(crate::clock::LazyMonoClock::for_runtime::<R>())
+    empty_core_with_clock(crate::clock::MonoClock::for_runtime::<R>())
 }
 
 fn core_timeouts<R: RuntimeCompletion>(core: &HttpEngineCore<()>) -> AttemptTimeouts {
@@ -3536,7 +3534,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 .unwrap();
             resp_with_ra
                 .extensions_mut()
-                .insert(RetryAfterReceivedAt(clock.at(rt.now())));
+                .insert(RetryAfterReceivedAt(rt.now()));
             let ExecuteAction::Finish {
                 result: Ok(pending),
                 ..
@@ -3624,7 +3622,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 ExecuteAction::Dispatch(_)
             ));
             rt.advance(Duration::from_secs(7));
-            let expected_receipt = clock.at(rt.now());
+            let expected_receipt = rt.now();
             let reads_before = rt.mono_reads();
             let resp_with_ra = http::Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
@@ -3669,7 +3667,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 pre_stamp_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
             ));
-            let earlier_stamp = clock.at(rt.now());
+            let earlier_stamp = rt.now();
             rt.advance(Duration::from_secs(2));
             let reads_before = rt.mono_reads();
             let mut pre_stamped = http::Response::builder()
@@ -3702,7 +3700,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
 
             // 5. WaitingDigestDispatch: 401 challenge Retry-After is discarded and the
             //    authenticated response captures the post-replay receipt instant.
-            let mut digest_core = empty_core_with_clock(core.clock.clone());
+            let mut digest_core = empty_core_with_clock(core.clock);
             digest_core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
             let digest_finalized = Mutex::new(FinalizedRequestState::new(
                 Method::GET,
@@ -3754,7 +3752,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 ExecuteAction::Dispatch(_)
             ));
             rt.advance(Duration::from_secs(4));
-            let digest_receipt = clock.at(rt.now());
+            let digest_receipt = rt.now();
             let auth_503 = http::Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .header(RETRY_AFTER, "8")
@@ -3821,7 +3819,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 ExecuteAction::Dispatch(_)
             ));
             rt.advance(Duration::from_secs(3));
-            let hop1_receipt = clock.at(rt.now());
+            let hop1_receipt = rt.now();
             let hop1_503 = http::Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .header(RETRY_AFTER, "6")
@@ -3843,7 +3841,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
             //    304 carries Retry-After and when the stored entry carries Retry-After, and
             //    `CacheStaleIfError` captures received_at when the stale entry carries Retry-After.
             let cache = HttpCache::for_runtime::<R>();
-            let mut cache_core = empty_core_with_clock(core.clock.clone());
+            let mut cache_core = empty_core_with_clock(core.clock);
             cache_core.wall_now = R::system_time;
             cache_core.cache = Some(cache.clone().into_attached());
             let mut stale_headers = HeaderMap::new();
@@ -3903,7 +3901,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 reval_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
             ));
-            let reval_pre_stamp = clock.at(rt.now());
+            let reval_pre_stamp = rt.now();
             rt.advance(Duration::from_secs(1));
             let mut resp_304 = http::Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
@@ -3959,7 +3957,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 reval_unstamped_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
             ));
-            let reval_receipt = clock.at(rt.now());
+            let reval_receipt = rt.now();
             let resp_304_unstamped = http::Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(ETAG, "\"v1\"")
@@ -4005,7 +4003,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 reval_stamp_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
             ));
-            let stamped_304_at = clock.at(rt.now());
+            let stamped_304_at = rt.now();
             rt.advance(Duration::from_secs(1));
             let mut resp_304_with_ra = http::Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
@@ -4060,7 +4058,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 sie_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
             ));
-            let sie_receipt = clock.at(rt.now());
+            let sie_receipt = rt.now();
             let ExecuteAction::Finish {
                 result: Ok(pending),
                 ..
@@ -4128,8 +4126,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                         .header(RETRY_AFTER, "9");
                 }
                 let mut resp = builder.body(M::empty_body()).unwrap();
-                resp.extensions_mut()
-                    .insert(RetryAfterReceivedAt(clock.at(rt.now())));
+                resp.extensions_mut().insert(RetryAfterReceivedAt(rt.now()));
                 let ExecuteAction::Finish {
                     result: Ok(pending),
                     observation: Some(FinishObservation::CacheRevalidated { superseded }),
@@ -4182,7 +4179,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 .unwrap();
             raw_304
                 .extensions_mut()
-                .insert(RetryAfterReceivedAt(clock.at(rt.now())));
+                .insert(RetryAfterReceivedAt(rt.now()));
             let ExecuteAction::Finish {
                 result: Ok(pending),
                 ..

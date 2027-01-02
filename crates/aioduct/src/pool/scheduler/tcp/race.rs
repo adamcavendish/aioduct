@@ -119,7 +119,7 @@ impl Change {
             .listen();
         Self {
             listener,
-            clock: state.clock.resolve(),
+            clock: state.clock,
             until,
         }
     }

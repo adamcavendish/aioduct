@@ -4,10 +4,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use aioduct_test_server::TokioIo;
 
+use crate::core::time::MonoTime;
 use crate::error::AioductError;
 use crate::mode::SendMode;
 use crate::runtime::{
@@ -20,13 +21,53 @@ use crate::runtime::{
 /// `--features smol,...` or `--features compio,...`).
 pub(crate) struct DevPollRuntime;
 
-pub(crate) struct DevSleep(Pin<Box<tokio::time::Sleep>>);
+pub(crate) struct DevSleep {
+    end: Option<MonoTime>,
+    inner: Option<Pin<Box<tokio::time::Sleep>>>,
+}
 
 impl Future for DevSleep {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.as_mut().poll(cx)
+        let Some(end) = self.end else {
+            return Poll::Pending;
+        };
+        let timeline = crate::clock::system_timeline();
+        let mut rearmed = false;
+        loop {
+            let now_std = tokio::time::Instant::now().into_std();
+            let now_mono = timeline.at(now_std);
+            if now_mono >= end {
+                self.inner = None;
+                return Poll::Ready(());
+            }
+            if self.inner.is_none() {
+                let segment = end
+                    .saturating_duration_since(now_mono)
+                    .min(crate::runtime::time::MAX_SLEEP_SEGMENT);
+                let Some(target) = now_std.checked_add(segment) else {
+                    return Poll::Pending;
+                };
+                self.inner = Some(Box::pin(tokio::time::sleep_until(
+                    tokio::time::Instant::from_std(target),
+                )));
+            }
+            if let Some(sleep) = self.inner.as_mut() {
+                if sleep.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.inner = None;
+                if rearmed {
+                    if timeline.at(tokio::time::Instant::now().into_std()) >= end {
+                        return Poll::Ready(());
+                    }
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                rearmed = true;
+            }
+        }
     }
 }
 
@@ -34,8 +75,8 @@ impl RuntimeCompletion for DevPollRuntime {
     type Mode = SendMode;
     type Sleep = DevSleep;
 
-    fn now() -> Instant {
-        tokio::time::Instant::now().into_std()
+    fn now() -> MonoTime {
+        crate::clock::system_timeline().at(tokio::time::Instant::now().into_std())
     }
 
     fn system_time() -> SystemTime {
@@ -43,13 +84,17 @@ impl RuntimeCompletion for DevPollRuntime {
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
-        DevSleep(Box::pin(tokio::time::sleep(duration)))
+        DevSleep {
+            end: Self::now().checked_add(duration),
+            inner: None,
+        }
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
-        DevSleep(Box::pin(tokio::time::sleep_until(
-            tokio::time::Instant::from_std(deadline),
-        )))
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
+        DevSleep {
+            end: Some(deadline),
+            inner: None,
+        }
     }
 
     fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {

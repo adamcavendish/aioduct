@@ -6,10 +6,6 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::mem;
 use std::sync::Arc;
-#[cfg(any(test, feature = "__fuzz"))]
-use std::sync::OnceLock;
-#[cfg(test)]
-use std::time::Instant;
 
 use super::cache::{DnsCache, DnsCacheConfig, SharedDnsCache};
 use super::config::{DnsConfig, SystemConfigSnapshot};
@@ -21,9 +17,7 @@ use super::machine::lookup::LookupMachineConfig;
 use super::servers::{ServerTracker, SharedServerTracker};
 use super::system_conf::reloader::SystemConfig;
 use crate::AioductError;
-use crate::clock::{OnceMonoClock, SystemClock};
-#[cfg(any(test, feature = "__fuzz"))]
-use crate::core::time::Timeline;
+use crate::clock::{MonoClock, SystemClock};
 use crate::runtime::{
     EndpointPlan, EndpointPlanStream, EndpointQuery, Resolve, ResolvePlan, ResolvePlanFuture,
     ResolveRequest, RuntimeCompletion, ServiceBindingPlan, ServiceBindingPlanFuture,
@@ -38,14 +32,13 @@ pub(super) enum ResolverClock {
     /// driving transport's own clock.
     System,
     /// Runtime-bound resolver (`DnsResolver<R>`): persistent state and
-    /// per-lookup execution deadlines share one inline, lazily-anchored
-    /// [`OnceMonoClock::for_runtime`].
-    Runtime(OnceMonoClock),
+    /// per-lookup execution deadlines share [`MonoClock::for_runtime`].
+    Runtime(MonoClock),
     /// Synthetic test/fuzz `DnsTransport` harness without a
-    /// [`RuntimeCompletion`] type: lazily anchors one transport [`Timeline`]
-    /// shared across execution and store.
+    /// [`RuntimeCompletion`] type: both execution and store sample `T::now()`
+    /// directly.
     #[cfg(any(test, feature = "__fuzz"))]
-    TransportLazy(OnceLock<Timeline>),
+    Transport,
 }
 
 /// Shared synchronous state owned by [`DnsResolver`] and referenced by
@@ -84,29 +77,6 @@ impl DnsResolverState {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn anchored_timeline(&self) -> Option<Timeline> {
-        match &self.clock {
-            ResolverClock::System => None,
-            ResolverClock::Runtime(clock) => clock.anchored_timeline(),
-            ResolverClock::TransportLazy(lock) => lock.get().copied(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn anchor_transport_timeline(&self, origin: Instant) -> Timeline {
-        match &self.clock {
-            ResolverClock::TransportLazy(lock) => *lock.get_or_init(|| Timeline::new(origin)),
-            ResolverClock::Runtime(clock) => clock
-                .resolve_with_timeline()
-                .1
-                .expect("runtime clock must carry a Timeline"),
-            ResolverClock::System => OnceMonoClock::system()
-                .anchored_timeline()
-                .expect("system clock must carry a Timeline"),
-        }
-    }
-
     #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn from_snapshot_for_harness(
         snapshot: SystemConfigSnapshot,
@@ -134,7 +104,7 @@ impl DnsResolverState {
             machine_config,
             pool: DnsConnPool::new(),
             mdns_interfaces: MdnsInterfaceCache::new(),
-            clock: ResolverClock::TransportLazy(OnceLock::new()),
+            clock: ResolverClock::Transport,
             #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             tls: DnsTlsConfig::default_lazy(),
         })
@@ -303,7 +273,7 @@ impl DnsResolverBuilder {
     /// if reading required OS DNS configuration fails. Static [`Self::config`]
     /// builds are infallible.
     pub fn build_for_runtime<R: RuntimeCompletion>(self) -> Result<DnsResolver<R>, AioductError> {
-        self.build_with_clock(ResolverClock::Runtime(OnceMonoClock::for_runtime::<R>()))
+        self.build_with_clock(ResolverClock::Runtime(MonoClock::for_runtime::<R>()))
     }
 
     fn build_with_clock<D>(self, clock: ResolverClock) -> Result<DnsResolver<D>, AioductError> {
@@ -580,7 +550,7 @@ impl<R: RuntimeCompletion> DnsResolver<R> {
         Self::from_parts(
             system_config,
             cache_max_entries,
-            ResolverClock::Runtime(OnceMonoClock::for_runtime::<R>()),
+            ResolverClock::Runtime(MonoClock::for_runtime::<R>()),
             #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             DnsTlsConfig::default_lazy(),
         )
@@ -593,7 +563,7 @@ impl<R: RuntimeCompletion> DnsResolver<R> {
         Self::from_parts(
             system_config,
             cache_max_entries,
-            ResolverClock::Runtime(OnceMonoClock::for_runtime::<R>()),
+            ResolverClock::Runtime(MonoClock::for_runtime::<R>()),
             #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             DnsTlsConfig::default_lazy(),
         )
@@ -639,11 +609,6 @@ impl<D> DnsResolver<D> {
         Arc::clone(&self.state)
     }
 
-    #[cfg(test)]
-    pub(crate) fn anchored_timeline_for_test(&self) -> Option<Timeline> {
-        self.state.anchored_timeline()
-    }
-
     #[cfg(all(test, feature = "tokio"))]
     pub(crate) fn seed_positive_cache_for_test(
         &self,
@@ -653,7 +618,7 @@ impl<D> DnsResolver<D> {
         let now = match &self.state.clock {
             ResolverClock::System => crate::clock::MonoClock::system().now(),
             ResolverClock::Runtime(clock) => clock.now(),
-            ResolverClock::TransportLazy(_) => crate::core::time::MonoTime::ZERO,
+            ResolverClock::Transport => crate::core::time::MonoTime::ZERO,
         };
         self.state.cache.insert_positive(key, input, now);
     }
@@ -779,15 +744,12 @@ mod tests {
         let builder = DnsResolver::builder().config(DnsConfig::from_name_servers([udp.clone()]));
         assert!(format!("{builder:?}").contains("DnsResolverBuilder"));
 
-        // Building outside an entered FakeRuntime context succeeds and stays unanchored.
+        // Building outside an entered FakeRuntime context succeeds without reading R::now().
         let rt_resolver: DnsResolver<FakeRuntime> = DnsResolver::builder()
             .config(DnsConfig::from_name_servers([udp.clone()]))
             .build_for_runtime()
             .unwrap();
-        assert!(
-            rt_resolver.state.anchored_timeline().is_none(),
-            "build_for_runtime must not eagerly anchor its runtime clock"
-        );
+        assert!(matches!(rt_resolver.state.clock, ResolverClock::Runtime(_)));
         let rt_cloned = rt_resolver.clone();
         assert!(Arc::ptr_eq(&rt_resolver.state, &rt_cloned.state));
         assert!(format!("{rt_cloned:?}").contains("192.0.2.1:53"));
@@ -818,7 +780,7 @@ mod tests {
             .tls(crate::tls::RustlsConnector::with_webpki_roots())
             .build_for_runtime()
             .unwrap();
-        assert!(rt.state.anchored_timeline().is_none());
+        assert!(matches!(rt.state.clock, ResolverClock::Runtime(_)));
         assert!(format!("{rt:?}").contains("192.0.2.1:53"));
     }
 
@@ -840,7 +802,7 @@ mod tests {
             let rt_resolver = DnsResolver::builder()
                 .build_for_runtime::<FakeRuntime>()
                 .expect("runtime-bound system DnsResolver should construct lazily outside runtime");
-            assert!(rt_resolver.state.anchored_timeline().is_none());
+            assert!(matches!(rt_resolver.state.clock, ResolverClock::Runtime(_)));
         }
         #[cfg(not(any(
             target_os = "macos",

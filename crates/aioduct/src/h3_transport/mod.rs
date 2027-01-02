@@ -23,7 +23,7 @@ use crate::body::{BoxBodyLocal, BoxBodySend};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::client::DispatchDeadline;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::clock::{LazyMonoClock, MonoClock};
+use crate::clock::MonoClock;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::core::time::MonoTime;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -676,7 +676,7 @@ mod transport_impl {
             finite: bool,
         ) -> Result<Self, AioductError> {
             Self::new_with::<R>(
-                LazyMonoClock::for_runtime::<R>(),
+                MonoClock::for_runtime::<R>(),
                 tls,
                 UdpBindOptions::from_local(local),
                 finite,
@@ -691,7 +691,7 @@ mod transport_impl {
             reason = "internal HTTP/3 endpoint builder inputs"
         )]
         pub(crate) fn new_with<R: RuntimePoll>(
-            clock: LazyMonoClock,
+            clock: MonoClock,
             tls: Arc<rustls::ClientConfig>,
             mut bind: UdpBindOptions<'_>,
             finite: bool,
@@ -799,7 +799,7 @@ mod transport_impl {
             finite: bool,
         ) -> Result<Self, AioductError> {
             Self::new_with::<R>(
-                LazyMonoClock::for_runtime::<R>(),
+                MonoClock::for_runtime::<R>(),
                 tls,
                 UdpBindOptions::from_local(local),
                 finite,
@@ -814,7 +814,7 @@ mod transport_impl {
             reason = "internal local HTTP/3 endpoint builder inputs"
         )]
         pub(crate) fn new_with<R: RuntimeLocal>(
-            clock: LazyMonoClock,
+            clock: MonoClock,
             tls: Arc<rustls::ClientConfig>,
             mut bind: UdpBindOptions<'_>,
             finite: bool,

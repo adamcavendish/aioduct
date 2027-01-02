@@ -747,7 +747,7 @@ struct PausedH3Runtime;
 impl RuntimeCompletion for PausedH3Runtime {
     type Mode = crate::mode::SendMode;
     type Sleep = <DevPollRuntime as RuntimeCompletion>::Sleep;
-    fn now() -> std::time::Instant {
+    fn now() -> crate::core::time::MonoTime {
         DevPollRuntime::now()
     }
     fn system_time() -> std::time::SystemTime {
@@ -756,7 +756,7 @@ impl RuntimeCompletion for PausedH3Runtime {
     fn sleep(duration: Duration) -> Self::Sleep {
         DevPollRuntime::sleep(duration)
     }
-    fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
+    fn sleep_until(deadline: crate::core::time::MonoTime) -> Self::Sleep {
         DevPollRuntime::sleep_until(deadline)
     }
     fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {

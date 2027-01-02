@@ -695,7 +695,7 @@ macro_rules! goaway_deadline {
         } else {
             Duration::from_secs(3)
         };
-        let deadline = <$runtime as RuntimeCompletion>::now() + timeout;
+        let deadline = <$runtime as RuntimeCompletion>::now().saturating_add(timeout);
         let mut request = Box::pin(
             client
                 .$get(&format!("{}/late-goaway", peer.url))
@@ -720,7 +720,10 @@ macro_rules! goaway_deadline {
         if warm { expected.push((1, 1, "/warm")); }
         expected.push((1, if warm { 3 } else { 1 }, "/late-goaway"));
         if late {
-            <$runtime as RuntimeCompletion>::sleep_until(deadline + Duration::from_millis(15)).await;
+            <$runtime as RuntimeCompletion>::sleep_until(
+                deadline.saturating_add(Duration::from_millis(15)),
+            )
+            .await;
             assert_request_timeout(request.await.unwrap_err());
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(client.pool_stats().stale_reuse_retries, 0);

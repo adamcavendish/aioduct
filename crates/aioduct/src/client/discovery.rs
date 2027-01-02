@@ -18,7 +18,7 @@ use self::driver::{Driver, Lookup};
 use self::machine::{Admission, DiscoveryOriginMachine, Outcome};
 use super::resolve::check_direct;
 use super::{DispatchDeadline, HttpEngineCore, HttpEngineInner};
-use crate::clock::LazyMonoClock;
+use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
 #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
 use crate::endpoint_discovery::membership::Member;
@@ -41,7 +41,7 @@ pub(crate) trait AnswerStream:
 impl<S> AnswerStream for S where S: Stream<Item = Result<EndpointAnswer, AioductError>> + Unpin {}
 
 pub(super) struct Discovery<B, S: AnswerStream> {
-    clock: LazyMonoClock,
+    clock: MonoClock,
     jitter_seed: fn() -> u64,
     config: ClientSideLoadBalancingConfig,
     drive: fn(EndpointPlan) -> S,
@@ -51,7 +51,7 @@ pub(super) struct Discovery<B, S: AnswerStream> {
 
 impl<B, S: AnswerStream> Discovery<B, S> {
     pub(super) fn new(
-        clock: LazyMonoClock,
+        clock: MonoClock,
         config: ClientSideLoadBalancingConfig,
         observer: Option<EndpointSubscription>,
         drive: fn(EndpointPlan) -> S,
@@ -82,7 +82,7 @@ impl<B, S: AnswerStream> Discovery<B, S> {
             return Ok(origin.clone());
         }
         let origin = Arc::new(Origin {
-            clock: self.clock.clone(),
+            clock: self.clock,
             publisher: core
                 .pool
                 .member_publisher(key)
@@ -129,7 +129,7 @@ impl<B, S: AnswerStream> Drop for Discovery<B, S> {
 }
 
 struct Origin<B, S: AnswerStream> {
-    clock: LazyMonoClock,
+    clock: MonoClock,
     publisher: MemberPublisher<B>,
     proxy: Option<ProxySettings>,
     resolver: Weak<dyn Resolve>,
@@ -430,18 +430,15 @@ mod mode_tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    #[should_panic(expected = "MonoClock instances must belong to the same RuntimeCompletion")]
     fn discover_rejects_mismatched_deadline_timeline_at_entry() {
         FakeRuntime::enter(|rt| {
             let engine = HttpEngineBuilder::<FakeRuntime, (), NoopObserver, SendMode>::new(())
                 .build_inner()
                 .unwrap();
-            let _ = engine.inner.core.clock.clock_for_runtime::<FakeRuntime>();
-            rt.advance(std::time::Duration::from_millis(1));
-            let detached = crate::client::AttemptTimeouts::for_runtime::<FakeRuntime>(
-                None,
-                Some(std::time::Duration::from_secs(1)),
-            )
+            let detached = crate::client::AttemptTimeouts::for_runtime::<
+                crate::runtime::fake::FakeLocalRuntime,
+            >(None, Some(std::time::Duration::from_secs(1)))
             .request_deadline();
             let uri = Uri::from_static("http://mismatch.test/");
             let _ = rt.block_on(engine.inner.discover(&uri, detached));

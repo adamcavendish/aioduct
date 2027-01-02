@@ -1319,13 +1319,13 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             assert!(calls.is_empty());
 
             // The driver must segment the 30-day sleep at MAX_SLEEP_SEGMENT (24 days).
-            assert_eq!(rt.clock().next_deadline(), Some(t0 + MAX_SLEEP_SEGMENT));
+            assert_eq!(rt.clock().next_deadline(), Some(t0.plus(MAX_SLEEP_SEGMENT)));
 
             // Advancing 24 days re-arms the remaining 6 days without starting refresh early.
             rt.advance(MAX_SLEEP_SEGMENT);
             assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
             assert!(calls.is_empty());
-            assert_eq!(rt.clock().next_deadline(), Some(t0 + long_sleep));
+            assert_eq!(rt.clock().next_deadline(), Some(t0.plus(long_sleep)));
 
             // Advancing the remaining 6 days triggers the scheduled refresh.
             rt.advance(long_sleep - MAX_SLEEP_SEGMENT);
@@ -1384,15 +1384,15 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             );
         }));
 
-        // 3. Starting a lookup when `now + LOOKUP_TIMEOUT` overflows host
-        //    `Instant` does not panic, still passes the relative `timeout`
-        //    (5s) without dropping it, parks the timer cleanly, and publishes
-        //    resolver answers cleanly.
+        // 3. Starting a lookup when `now + LOOKUP_TIMEOUT` overflows
+        //    `MonoTime::MAX` does not panic, still passes the relative
+        //    `timeout` (5s) without dropping it, parks the timer cleanly, and
+        //    publishes resolver answers cleanly.
         enter(Box::new(|rt| {
-            rt.advance(Duration::MAX);
+            rt.advance_to(MonoTime::MAX);
             assert!(
                 rt.now().checked_add(Duration::from_secs(5)).is_none(),
-                "virtual clock should be saturated at host Instant::MAX"
+                "virtual clock should be saturated at MonoTime::MAX"
             );
 
             let (resolver, calls) = script();
@@ -1425,13 +1425,13 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             let active = match rt.poll_until_stalled(cold.as_mut()) {
                 Poll::Ready(Ok(Some(active))) => active,
                 Poll::Ready(Ok(None)) => {
-                    panic!("expected published endpoints at Instant::MAX, got None")
+                    panic!("expected published endpoints at MonoTime::MAX, got None")
                 }
                 Poll::Ready(Err(err)) => {
-                    panic!("expected published endpoints at Instant::MAX, got Err({err:?})")
+                    panic!("expected published endpoints at MonoTime::MAX, got Err({err:?})")
                 }
                 Poll::Pending => {
-                    panic!("expected published endpoints at Instant::MAX, got Pending")
+                    panic!("expected published endpoints at MonoTime::MAX, got Pending")
                 }
             };
             assert_eq!(addresses(&active), [address(7)]);
@@ -1499,7 +1499,9 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
 
                 fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
                     let clock = self.clock.clone();
-                    let dl = clock.now() + query.timeout.expect("driver sets 5s lookup timeout");
+                    let dl = clock
+                        .now()
+                        .plus(query.timeout.expect("driver sets 5s lookup timeout"));
                     let polled_after_expiry = Arc::clone(&self.polled_after_expiry);
                     EndpointPlan::from_stream(futures_util::stream::poll_fn(move |_cx| {
                         if clock.now() >= dl {

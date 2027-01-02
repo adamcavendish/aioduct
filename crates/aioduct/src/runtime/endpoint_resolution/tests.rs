@@ -1076,7 +1076,7 @@ fn initial_lookup_starts_the_backup_at_half_the_remaining_budget() {
                 // Anchored on first poll at `start + 2s` with full 10s budget,
                 // so the backup starts at midpoint (`start + 7s`) with 5s left.
                 assert_eq!(q.timeout, Some(Duration::from_secs(5)));
-                assert_eq!(FakeRuntime::now(), start + Duration::from_secs(7));
+                assert_eq!(FakeRuntime::now(), start.plus(Duration::from_secs(7)));
                 Box::pin(stream::iter([Ok(v4_answer())]))
             }),
         );
@@ -1401,7 +1401,7 @@ fn timeout_after_a_fallback_answer_does_not_turn_success_into_failure() {
             source(|_| Box::pin(stream::pending())),
             source(|_| Box::pin(stream::iter([Ok(v4_answer())]))),
         );
-        let end = FakeRuntime::now() + Duration::from_secs(1);
+        let end = FakeRuntime::now().plus(Duration::from_secs(1));
         let mut answers = resolver
             .resolve_endpoints(EndpointQuery {
                 timeout: Some(Duration::from_secs(1)),
@@ -1827,7 +1827,7 @@ async fn tokio_initial_partial_negative_still_starts_backup_at_half_deadline() {
             Box::pin(stream::iter([Ok(v6_nodata)]).chain(stream::pending()))
         }),
         source(move |_| {
-            assert_eq!(TokioRuntime::now(), start + Duration::from_secs(5));
+            assert_eq!(TokioRuntime::now(), start.plus(Duration::from_secs(5)));
             Box::pin(stream::iter([Ok(complete_endpoints(vec![fallback_addr]))]))
         }),
     );
@@ -2115,13 +2115,13 @@ async fn tokio_runtime_endpoint_and_resolve_plans_advance_cleanly_under_paused_t
     assert!(first.scope.view.starts_with_fallback());
     assert_eq!(
         *fallback_called_at.lock().unwrap(),
-        Some(start + Duration::from_secs(5))
+        Some(start.plus(Duration::from_secs(5)))
     );
     assert!(answers.next().await.is_none());
 
     // Pending `ResolvePlan::drive::<TokioRuntime>()` expires cleanly at the
     // virtual timeout without busy-spinning.
-    let resolve_end = TokioRuntime::now() + Duration::from_secs(15);
+    let resolve_end = TokioRuntime::now().plus(Duration::from_secs(15));
     let pending_resolver =
         |_req: ResolveRequest| std::future::pending::<Result<Vec<SocketAddr>, AioductError>>();
     let err = pending_resolver

@@ -238,6 +238,7 @@ pub use client_side_load_balancing::ClientSideLoadBalancingConfig;
 pub use clock::{AttachedClock, SystemClock};
 pub use content_range::ContentRange;
 pub use cookie::{Cookie, CookieJar, SameSite};
+pub use core::time::MonoTime;
 pub use digest_fields::{
     CONTENT_DIGEST, insert_sha256_content_digest, sha256_content_digest_value,
     sha256_content_digest_value_from_digest,

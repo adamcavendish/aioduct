@@ -204,7 +204,7 @@ pub fn error_from_io_ref(err: &std::io::Error) -> AioductError {
 }
 
 pub fn h2_handshake_with_fn_now<S, B>(
-    now: fn() -> std::time::Instant,
+    now: fn() -> crate::core::time::MonoTime,
     io: S,
     local: LocalSettings,
 ) -> (H2Connection<B>, Pin<Box<dyn Future<Output = ()> + 'static>>)

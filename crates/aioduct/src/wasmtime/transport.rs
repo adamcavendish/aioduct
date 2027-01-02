@@ -25,8 +25,6 @@ use pin_project_lite::pin_project;
 #[cfg(feature = "compio")]
 use super::WasiHostError;
 use super::{DeadlineBody, RejectionReason, sealed};
-#[cfg(feature = "compio")]
-use crate::clock::LazyMonoClock;
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
 use crate::runtime::time::{RaceDeadline, SleepUntilMono};
@@ -277,7 +275,7 @@ type BodyFrameReceiver = mpsc::Receiver<BodyChannelItem>;
 #[cfg(feature = "compio")]
 pub struct CompioHostTransport {
     requests: std::sync::Mutex<mpsc::Sender<LocalForwardRequest>>,
-    clock: LazyMonoClock,
+    clock: MonoClock,
 }
 
 #[cfg(feature = "compio")]
@@ -299,8 +297,8 @@ impl CompioHostTransport {
         O: crate::observer::Observer,
     {
         let (sender, receiver) = mpsc::channel(LOCAL_WORKER_QUEUE);
-        let clock = LazyMonoClock::for_runtime::<crate::runtime::compio_rt::CompioRuntime>();
-        spawn_compio_worker(transport, receiver, clock.clone())?;
+        let clock = MonoClock::for_runtime::<crate::runtime::compio_rt::CompioRuntime>();
+        spawn_compio_worker(transport, receiver, clock)?;
         Ok(Self {
             requests: std::sync::Mutex::new(sender),
             clock,
@@ -327,12 +325,12 @@ impl sealed::Sealed for CompioHostTransport {
                 return Box::pin(async { Err(local_worker_closed_error()) });
             }
         };
-        let lazy_clock = self.clock.clone();
+        let clock = self.clock;
 
         Box::pin(async move {
             let deadline_clock = options.deadline.map(|end| {
                 (
-                    lazy_clock.clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>(),
+                    clock.clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>(),
                     end,
                 )
             });
@@ -456,7 +454,7 @@ struct LocalForwardRequest {
 fn spawn_compio_worker<O>(
     transport: impl FnOnce() -> CompioTransportBuilder<O> + Send + 'static,
     mut receiver: mpsc::Receiver<LocalForwardRequest>,
-    lazy_clock: LazyMonoClock,
+    worker_clock: MonoClock,
 ) -> Result<(), crate::AioductError>
 where
     O: crate::observer::Observer,
@@ -482,7 +480,6 @@ where
                     let transport = transport.clone();
                     let active = drain_tx.clone();
                     let flush_deadline = Rc::clone(&flush_deadline);
-                    let lazy_clock = lazy_clock.clone();
                     <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeLocal>::spawn_local(
                         async move {
                             let LocalForwardRequest {
@@ -497,13 +494,12 @@ where
                             }
                             let deadline_clock = options.deadline.map(|end| {
                                 (
-                                    lazy_clock.clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>(),
+                                    worker_clock.clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>(),
                                     end,
                                 )
                             });
                             if let Some(upload_done_rx) = upload_done_rx {
                                 let upload_active = active.clone();
-                                let upload_clock = lazy_clock.clone();
                                 <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeLocal>::spawn_local(
                                     async move {
                                         let completed_cleanly = match deadline_clock {
@@ -518,7 +514,7 @@ where
                                         if completed_cleanly {
                                             let clock = match deadline_clock {
                                                 Some((clock, _)) => clock,
-                                                None => upload_clock.clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>(),
+                                                None => worker_clock.clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>(),
                                             };
                                             let cap =
                                                 clock.now().saturating_add(Duration::from_secs(5));
@@ -565,7 +561,7 @@ where
                 // `0\r\n\r\n` / `END_STREAM` onto the socket before exiting,
                 // bounded by each upload's `min(deadline, now + 5s)`.
                 if let Some(flush_deadline) = flush_deadline.get() {
-                    let clock = lazy_clock
+                    let clock = worker_clock
                         .clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>();
                     while pool.snapshot().in_flight_requests > 0 && clock.now() < flush_deadline {
                         <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::sleep(

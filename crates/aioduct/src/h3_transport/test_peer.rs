@@ -123,11 +123,15 @@ impl<R: RuntimePoll> std::fmt::Debug for QuicServerRuntimeAdapter<R> {
 
 impl<R: RuntimePoll> ServerRuntime for QuicServerRuntimeAdapter<R> {
     fn now(&self) -> Instant {
-        R::now()
+        let timeline = crate::clock::system_timeline();
+        timeline
+            .to_instant(R::now())
+            .unwrap_or_else(|| timeline.origin())
     }
 
     fn sleep_until(&self, deadline: Instant) -> BoxUnitFuture {
-        Box::pin(R::sleep_until(deadline))
+        let target = crate::clock::system_timeline().at(deadline);
+        Box::pin(R::sleep_until(target))
     }
 
     fn spawn(&self, future: BoxUnitFuture) {

@@ -16,7 +16,7 @@ const INITIAL_RTT: Duration = Duration::from_millis(10);
 fn build_quic_endpoint(tls: Arc<rustls::ClientConfig>, local: IpAddr) -> QuicEndpoint {
     let config = crate::Http3Config::new().initial_rtt(INITIAL_RTT);
     let Endpoints::Shared(endpoints) = Endpoints::new_with::<DevPollRuntime>(
-        crate::clock::LazyMonoClock::for_runtime::<DevPollRuntime>(),
+        crate::clock::MonoClock::for_runtime::<DevPollRuntime>(),
         tls,
         crate::h3_transport::UdpBindOptions::from_local(Some(local)),
         false,

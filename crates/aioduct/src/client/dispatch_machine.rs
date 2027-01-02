@@ -981,12 +981,12 @@ pub(crate) mod fuzz_harness {
                 .map(ProxySettings::all)
                 .ok()
         });
-        let clock = crate::clock::LazyMonoClock::fixed(MonoClock::from_mono_fn(|| MonoTime::ZERO));
+        let clock = MonoClock::from_mono_fn(|| MonoTime::ZERO);
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock.clone());
+        let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock);
         HttpEngineCore {
-            clock: clock.clone(),
-            pool: ConnectionPool::from_lazy_clock(clock.clone()),
+            clock,
+            pool: ConnectionPool::new_with_clock(clock),
             wall_now: || std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             fill_random: fuzz_deterministic_random,
             base_url: None,
@@ -1076,9 +1076,9 @@ pub(crate) mod fuzz_harness {
             let _ = budget.claim(policy, ReplayReason::ProvenUnprocessed);
         }
         let timeouts = if expired_timeout {
-            AttemptTimeouts::with_clock(core.clock.resolve(), None, Some(Duration::ZERO))
+            AttemptTimeouts::with_clock(core.clock, None, Some(Duration::ZERO))
         } else {
-            AttemptTimeouts::with_clock(core.clock.resolve(), None, None)
+            AttemptTimeouts::with_clock(core.clock, None, None)
         };
 
         let result = DispatchRoutePlan::resolve(
@@ -1343,7 +1343,7 @@ pub(crate) mod fuzz_harness {
             coalesced,
             allow_h3_version_fallback: false,
             replay_policy: policy,
-            timeouts: AttemptTimeouts::with_clock(core.clock.resolve(), None, None),
+            timeouts: AttemptTimeouts::with_clock(core.clock, None, None),
             first_byte_timeout: None,
         };
 

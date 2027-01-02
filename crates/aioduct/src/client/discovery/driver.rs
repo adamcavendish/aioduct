@@ -6,7 +6,7 @@ use std::task::{Context, Poll, ready};
 use futures_util::future::{AbortHandle, AbortRegistration, Abortable, Shared};
 use futures_util::{FutureExt, StreamExt};
 
-use super::machine::{DriverStep, LookupPlan, Outcome, Update};
+use super::machine::{DriverStep, LOOKUP_TIMEOUT, LookupPlan, Outcome, Update};
 use super::{AnswerStream, Batch, Origin, PoolOrigin, State, check_direct, discovery_route};
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
@@ -29,7 +29,7 @@ pub(crate) struct Driver<B, S: AnswerStream> {
 // any session.
 pub(super) struct Lookup<B, S: AnswerStream> {
     clock: MonoClock,
-    end: MonoTime,
+    end: Option<MonoTime>,
     work: Shared<Resolution<B, S>>,
     cancel: AbortHandle,
 }
@@ -49,7 +49,7 @@ struct Resolution<B, S: AnswerStream> {
     origin: Weak<Origin<B, S>>,
     clock: MonoClock,
     id: RoundId,
-    end: MonoTime,
+    end: Option<MonoTime>,
     start: Option<(AddressFamily, EndpointSelection, AbortRegistration)>,
     answers: Option<Abortable<S>>,
 }
@@ -82,7 +82,11 @@ impl<B, S: AnswerStream> Lookup<B, S> {
     }
 
     async fn drive<R: RuntimeCompletion>(mut self) {
-        if RaceDeadline::<R, _>::new(self.clock, self.end, &mut self.work)
+        let Some(end) = self.end else {
+            self.work.await;
+            return;
+        };
+        if RaceDeadline::<R, _>::new(self.clock, end, &mut self.work)
             .await
             .is_some()
         {
@@ -114,7 +118,7 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
             return Poll::Ready(());
         };
         loop {
-            if this.clock.now() >= this.end {
+            if this.end.is_some_and(|end| this.clock.now() >= end) {
                 break;
             }
             let Some(item) = ready!(answers.poll_next_unpin(cx)) else {
@@ -122,7 +126,7 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
             };
             let mut state = origin.state.lock();
             let now = this.clock.now();
-            if now >= this.end {
+            if this.end.is_some_and(|end| now >= end) {
                 break;
             }
             let Some(update) = state.machine.observe(this.id, now, item) else {
@@ -139,7 +143,7 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
             effects.run(|| publication.run());
         }
         // The runtime timer can fire independently of the platform clock.
-        let timed_out = answers.is_aborted() || this.clock.now() >= this.end;
+        let timed_out = answers.is_aborted() || this.end.is_some_and(|end| this.clock.now() >= end);
         origin.finish(
             this.id,
             this.clock,
@@ -172,7 +176,7 @@ impl<B, S: AnswerStream> Driver<B, S> {
     ) {
         enum Work<B, S: AnswerStream> {
             Lookup(Lookup<B, S>),
-            Sleep(MonoTime),
+            Sleep(Option<MonoTime>),
         }
 
         let clock = self.origin.clock.clock_for_runtime::<R>();
@@ -213,8 +217,11 @@ impl<B, S: AnswerStream> Driver<B, S> {
                     // A ready resolver with zero TTL must not monopolize the executor.
                     yield_once().await;
                 }
-                Work::Sleep(wake_at) => {
+                Work::Sleep(Some(wake_at)) => {
                     race_deadline(clock.sleep_until::<R>(wake_at), idle).await;
+                }
+                Work::Sleep(None) => {
+                    idle.await;
                 }
             }
         }
@@ -228,7 +235,7 @@ impl<B, S: AnswerStream> Origin<B, S> {
         address_family: AddressFamily,
         selection: EndpointSelection,
         clock: MonoClock,
-        end: MonoTime,
+        end: Option<MonoTime>,
     ) -> Result<S, AioductError> {
         // Recheck the requesting URI at launch. Paths on the same origin can
         // have different proxy rules. A proxy chain never passes admission.
@@ -242,10 +249,16 @@ impl<B, S: AnswerStream> Origin<B, S> {
         let route = discovery_route(&uri, None, self.proxy.as_ref())?;
         check_direct(&route)?;
         let destination = route.destination();
-        let now = clock.now();
-        if now >= end {
-            return Err(AioductError::Timeout);
-        }
+        let timeout = match end {
+            Some(end) => {
+                let now = clock.now();
+                if now >= end {
+                    return Err(AioductError::Timeout);
+                }
+                end.saturating_duration_since(now)
+            }
+            None => LOOKUP_TIMEOUT,
+        };
         let resolver = self
             .resolver
             .upgrade()
@@ -255,7 +268,7 @@ impl<B, S: AnswerStream> Origin<B, S> {
             port: destination.effective_port(),
             address_family,
             selection,
-            timeout: Some(end.saturating_duration_since(now)),
+            timeout: Some(timeout),
         })))
     }
 

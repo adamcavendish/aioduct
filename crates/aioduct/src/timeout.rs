@@ -472,7 +472,7 @@ pub(crate) mod fuzz_harness {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use bytes::Bytes;
     use http::{HeaderMap, HeaderValue, Version};
@@ -481,6 +481,7 @@ pub(crate) mod fuzz_harness {
     use super::upload::UploadProgress;
     use super::{FirstByte, ReadTimeoutBody, Timeout, WriteTimeoutBody, race_deadline};
     use crate::clock::MonoClock;
+    use crate::core::time::MonoTime;
     use crate::error::AioductError;
     use crate::mode::{LocalMode, SendMode};
     use crate::runtime::RuntimeCompletion;
@@ -491,7 +492,6 @@ pub(crate) mod fuzz_harness {
     const MAX_OPS: usize = 96;
 
     struct FuzzClockState {
-        base: Instant,
         elapsed_ns: u64,
         next_timer_id: u64,
         timers: BTreeMap<(u64, u64), Waker>,
@@ -509,7 +509,6 @@ pub(crate) mod fuzz_harness {
     impl ClockGuard {
         fn enter() -> Self {
             let fresh = FuzzClockState {
-                base: Instant::now(),
                 elapsed_ns: 0,
                 next_timer_id: 0,
                 timers: BTreeMap::new(),
@@ -659,48 +658,40 @@ pub(crate) mod fuzz_harness {
         }
     }
 
-    fn runtime_now() -> Instant {
+    fn runtime_now() -> MonoTime {
         FUZZ_CLOCK.with(|slot| {
             if let Some(state) = slot.borrow().as_ref() {
-                state
-                    .base
-                    .checked_add(Duration::from_nanos(state.elapsed_ns))
-                    .unwrap_or(state.base)
+                MonoTime::ZERO.saturating_add(Duration::from_nanos(state.elapsed_ns))
             } else {
-                Instant::now()
+                MonoTime::ZERO
             }
         })
     }
 
     fn runtime_sleep(duration: Duration) -> FuzzSleep {
         FUZZ_CLOCK.with(|slot| {
-            let Some(state) = slot.borrow().as_ref().map(|s| (s.base, s.elapsed_ns)) else {
+            let Some(elapsed_ns) = slot.borrow().as_ref().map(|s| s.elapsed_ns) else {
                 return FuzzSleep::never();
             };
-            let (base, elapsed_ns) = state;
             let Some(delta) = u64::try_from(duration.as_nanos()).ok() else {
                 return FuzzSleep::never();
             };
             let Some(deadline_ns) = elapsed_ns.checked_add(delta) else {
                 return FuzzSleep::never();
             };
-            if deadline_ns > MAX_VIRTUAL_ELAPSED_NS
-                || base
-                    .checked_add(Duration::from_nanos(deadline_ns))
-                    .is_none()
-            {
+            if deadline_ns > MAX_VIRTUAL_ELAPSED_NS {
                 return FuzzSleep::never();
             }
             FuzzSleep::at(deadline_ns)
         })
     }
 
-    fn runtime_sleep_until(deadline: Instant) -> FuzzSleep {
+    fn runtime_sleep_until(deadline: MonoTime) -> FuzzSleep {
         FUZZ_CLOCK.with(|slot| {
-            let Some(base) = slot.borrow().as_ref().map(|s| s.base) else {
+            if slot.borrow().is_none() {
                 return FuzzSleep::never();
-            };
-            let delta = deadline.saturating_duration_since(base);
+            }
+            let delta = deadline.saturating_duration_since(MonoTime::ZERO);
             match u64::try_from(delta.as_nanos()) {
                 Ok(deadline_ns) => FuzzSleep::at(deadline_ns),
                 Err(_) => FuzzSleep::never(),
@@ -714,7 +705,7 @@ pub(crate) mod fuzz_harness {
         type Mode = SendMode;
         type Sleep = FuzzSleep;
 
-        fn now() -> Instant {
+        fn now() -> MonoTime {
             runtime_now()
         }
 
@@ -726,7 +717,7 @@ pub(crate) mod fuzz_harness {
             runtime_sleep(duration)
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
+        fn sleep_until(deadline: MonoTime) -> Self::Sleep {
             runtime_sleep_until(deadline)
         }
 
@@ -743,7 +734,7 @@ pub(crate) mod fuzz_harness {
         type Mode = LocalMode;
         type Sleep = FuzzSleep;
 
-        fn now() -> Instant {
+        fn now() -> MonoTime {
             runtime_now()
         }
 
@@ -755,7 +746,7 @@ pub(crate) mod fuzz_harness {
             runtime_sleep(duration)
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
+        fn sleep_until(deadline: MonoTime) -> Self::Sleep {
             runtime_sleep_until(deadline)
         }
 
@@ -1972,7 +1963,7 @@ mod tests {
             };
             let result = rt.block_on(t);
             assert!(matches!(result, Err(crate::error::AioductError::Timeout)));
-            assert_eq!(FakeRuntime::now(), start + Duration::from_millis(10));
+            assert_eq!(FakeRuntime::now(), start.plus(Duration::from_millis(10)));
             assert_eq!(rt.pending_timers(), 0);
         });
     }
@@ -2345,14 +2336,13 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    #[should_panic(expected = "MonoClock instances must belong to the same RuntimeCompletion")]
     fn first_byte_reprepare_rejects_mismatched_timeline_in_debug_builds() {
         use http_body_util::BodyExt;
 
-        FakeRuntime::enter(|rt| {
+        FakeRuntime::enter(|_rt| {
             let clock_a = MonoClock::for_runtime::<FakeRuntime>();
-            rt.advance(Duration::from_millis(1));
-            let clock_b = MonoClock::for_runtime::<FakeRuntime>();
+            let clock_b = MonoClock::for_runtime::<crate::runtime::fake::FakeLocalRuntime>();
             let fb_a = FirstByte::with_clock(clock_a, Duration::from_secs(1));
             let fb_b = FirstByte::with_clock(clock_b, Duration::from_secs(1));
             let req = http::Request::new(crate::body::box_send_body(
@@ -2365,14 +2355,13 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    #[should_panic(expected = "MonoClock instances must belong to the same RuntimeCompletion")]
     fn upload_progress_reprepare_rejects_mismatched_timeline_in_debug_builds() {
         use http_body_util::BodyExt;
 
-        FakeRuntime::enter(|rt| {
+        FakeRuntime::enter(|_rt| {
             let clock_a = MonoClock::for_runtime::<FakeRuntime>();
-            rt.advance(Duration::from_millis(1));
-            let clock_b = MonoClock::for_runtime::<FakeRuntime>();
+            let clock_b = MonoClock::for_runtime::<crate::runtime::fake::FakeLocalRuntime>();
             let req = http::Request::new(crate::body::box_send_body(
                 http_body_util::Full::new(Bytes::from_static(b"x")).map_err(|never| match never {}),
             ));

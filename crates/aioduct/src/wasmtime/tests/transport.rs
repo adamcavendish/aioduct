@@ -57,12 +57,12 @@ async fn paused_tokio_forward_deadline_timeout_emits_deadline_rejection() {
         std::future::pending::<()>().await;
     });
 
-    // Advance virtual time well past wall clock so wall-clock `Instant::now()`
+    // Advance virtual time well past wall clock so wall-clock `MonoClock::system()`
     // remains far behind the deadline even after virtual forwarding times out.
     tokio::time::advance(Duration::from_secs(30)).await;
-    let virtual_deadline = TokioRuntime::now() + Duration::from_secs(5);
+    let virtual_deadline = TokioRuntime::now().plus(Duration::from_secs(5));
     assert!(
-        Instant::now() < virtual_deadline,
+        crate::clock::MonoClock::system().now() < virtual_deadline,
         "wall clock must remain behind the paused virtual deadline"
     );
 
@@ -87,7 +87,7 @@ async fn paused_tokio_forward_deadline_timeout_emits_deadline_rejection() {
     ));
     assert!(TokioRuntime::now() >= virtual_deadline);
     assert!(
-        Instant::now() < virtual_deadline,
+        crate::clock::MonoClock::system().now() < virtual_deadline,
         "wall clock must still be behind the virtual deadline after timeout"
     );
     let captured = reasons.lock().expect("observer lock");
@@ -472,12 +472,7 @@ async fn tokio_host_transport_clock_and_response_deadline() {
     tokio::time::advance(Duration::from_secs(30)).await;
     let clock = transport.clock();
     let now = clock.now();
-    assert_eq!(
-        now,
-        MonoTime::ZERO,
-        "transport clock must anchor lazily on first access rather than during build()"
-    );
-    assert_eq!(clock.at(TokioRuntime::now()), now);
+    assert_eq!(now, TokioRuntime::now());
 
     let reasons = Arc::new(Mutex::new(Vec::new()));
     let observed = reasons.clone();
@@ -533,7 +528,7 @@ async fn compio_host_transport_clock_and_response_deadline() {
     let clock = transport.clock();
     clock.assert_runtime::<CompioRuntime>();
     let now = clock.now();
-    assert!(now >= clock.at(before));
+    assert!(now >= before);
 
     let reasons = Arc::new(Mutex::new(Vec::new()));
     let observed = reasons.clone();
@@ -752,7 +747,7 @@ async fn deferred_forward_enforces_absolute_deadline() {
     assert!(err.is_timeout(), "expected timeout error, got {err:?}");
     assert_eq!(
         DevPollRuntime::now(),
-        t0 + Duration::from_secs(5),
+        t0.plus(Duration::from_secs(5)),
         "forward_wasi_http must expire at exact absolute deadline, not deadline + deferral"
     );
 
@@ -795,7 +790,7 @@ async fn deferred_forward_enforces_absolute_deadline() {
         .err()
         .expect("already-expired deferred forward_wasi_http must fail immediately");
     assert!(matches!(err, crate::AioductError::Timeout), "got {err:?}");
-    assert_eq!(DevPollRuntime::now(), t1 + Duration::from_secs(5));
+    assert_eq!(DevPollRuntime::now(), t1.plus(Duration::from_secs(5)));
     tokio::task::yield_now().await;
     assert_eq!(
         expired_accepts.load(Ordering::SeqCst),
@@ -1148,7 +1143,7 @@ async fn compio_host_transport_enforces_absolute_deadline_during_forward() {
 
     // 1. Stale 5s `options.timeout` with a 30 ms absolute `deadline` must be
     //    capped and raced down to `deadline` (well under 1500 ms), NOT 5s!
-    let started = Instant::now();
+    let started = std::time::Instant::now();
     let options = HostForwardOptions {
         upstream,
         deadline: Some(transport.clock().now().plus(Duration::from_millis(30))),

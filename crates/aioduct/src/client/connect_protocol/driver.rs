@@ -9,7 +9,6 @@ use hyper::client::conn::http1;
 use hyper::rt::{Read, Write};
 
 use crate::body::{BoxBodyLocal, BoxBodySend};
-use crate::clock::LazyMonoClock;
 use crate::error::AioductError;
 use crate::h2_proto::settings::LocalSettings;
 use crate::h2_transport::{
@@ -252,7 +251,7 @@ impl ProtocolMode for LocalMode {
 }
 
 struct ProtocolRuntime<'a, M: ProtocolMode> {
-    clock: &'a LazyMonoClock,
+    clock: &'a MonoClock,
     make_h2_clock: fn(MonoClock) -> M::H2Clock,
     spawn: fn(M::SpawnFuture),
     // Tie `Send`/`Sync` auto-traits to `M::H2Clock` so `ProtocolRuntime<'_, SendMode>`
@@ -273,7 +272,7 @@ async fn connect_h1_erased<M: ProtocolMode>(
     mut stream: M::DynIo,
     observation: Option<ConnectionObservationOwner>,
     group: TaskGroup,
-    clock: &LazyMonoClock,
+    clock: &MonoClock,
     spawn: fn(M::SpawnFuture),
 ) -> Result<PooledConnection<M::BoxBody>, AioductError> {
     let transport = observation.as_ref().and_then(TransportObservation::new);
@@ -308,7 +307,7 @@ async fn handshake_h2_erased<M: ProtocolMode>(
         spawn,
         ..
     } = rt;
-    let h2_clock = make_h2_clock(clock.resolve());
+    let h2_clock = make_h2_clock(*clock);
     let close_guard = group.close_on_drop();
     let (sender, mut driver) =
         handshake_with_clock_instance(h2_clock, stream, LocalSettings::from_config(http2));
@@ -385,7 +384,7 @@ async fn establish_tls_stream_erased<M: ProtocolMode>(
     req: &TlsConnectRequest<'_>,
     tcp_stream: M::DynIo,
     observation: Option<&ConnectionObservationOwner>,
-    clock: &LazyMonoClock,
+    clock: &MonoClock,
 ) -> Result<(TlsStream<M::DynIo>, CompletedTlsHandshake), AioductError> {
     if let Some(observation) = observation {
         observation.emit_establishment_phase_started(ConnectionEstablishmentPhase::TlsHandshake);
@@ -506,7 +505,7 @@ where
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: &LazyMonoClock,
+        clock: &MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
 
     fn handshake_h2_with_observation(
@@ -515,7 +514,7 @@ where
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
-        clock: &LazyMonoClock,
+        clock: &MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
 
     #[cfg(feature = "rustls")]
@@ -524,7 +523,7 @@ where
         tcp_stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: &'a LazyMonoClock,
+        clock: &'a MonoClock,
         acquisition: Option<&'a mut AcquisitionPhases<'b>>,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
 
@@ -534,7 +533,7 @@ where
         tcp_stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: &'a LazyMonoClock,
+        clock: &'a MonoClock,
         on_tls_complete: F,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>
     where
@@ -554,7 +553,7 @@ where
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: &LazyMonoClock,
+        clock: &MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
         clock.assert_runtime::<R>();
         connect_h1_erased::<Self>(
@@ -573,7 +572,7 @@ where
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
-        clock: &LazyMonoClock,
+        clock: &MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
         clock.assert_runtime::<R>();
         handshake_h2_erased::<Self>(
@@ -598,7 +597,7 @@ where
         tcp_stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: &'a LazyMonoClock,
+        clock: &'a MonoClock,
         acquisition: Option<&'a mut AcquisitionPhases<'b>>,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
         clock.assert_runtime::<R>();
@@ -624,7 +623,7 @@ where
         tcp_stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: &'a LazyMonoClock,
+        clock: &'a MonoClock,
         on_tls_complete: F,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>
     where
@@ -660,7 +659,7 @@ where
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: &LazyMonoClock,
+        clock: &MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
         clock.assert_runtime::<R>();
         connect_h1_erased::<Self>(
@@ -679,7 +678,7 @@ where
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
-        clock: &LazyMonoClock,
+        clock: &MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
         clock.assert_runtime::<R>();
         handshake_h2_erased::<Self>(
@@ -704,7 +703,7 @@ where
         tcp_stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: &'a LazyMonoClock,
+        clock: &'a MonoClock,
         acquisition: Option<&'a mut AcquisitionPhases<'b>>,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
         clock.assert_runtime::<R>();
@@ -730,7 +729,7 @@ where
         tcp_stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: &'a LazyMonoClock,
+        clock: &'a MonoClock,
         on_tls_complete: F,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>
     where
@@ -1413,7 +1412,9 @@ mod tests {
         use std::rc::Rc;
         use std::sync::{Arc, Mutex};
         use std::task::{Context, Poll, Waker};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
+
+        use crate::core::time::MonoTime;
 
         use hyper::rt::{Read, ReadBufCursor, Write};
 
@@ -2001,7 +2002,7 @@ mod tests {
                 type Mode = SendMode;
                 type Sleep = <FakeRuntime as RuntimeCompletion>::Sleep;
 
-                fn now() -> Instant {
+                fn now() -> MonoTime {
                     FakeRuntime::now()
                 }
 
@@ -2013,7 +2014,7 @@ mod tests {
                     FakeRuntime::sleep(duration)
                 }
 
-                fn sleep_until(deadline: Instant) -> Self::Sleep {
+                fn sleep_until(deadline: MonoTime) -> Self::Sleep {
                     FakeRuntime::block_on(FakeRuntime::sleep(Duration::from_nanos(1))).unwrap();
                     FakeRuntime::sleep_until(deadline)
                 }
@@ -3637,9 +3638,9 @@ mod tests {
 
         #[test]
         fn protocol_connect_futures_defer_clock_anchoring_until_first_poll() {
-            // Constructing connect futures on an unanchored FakeRuntime/FakeLocalRuntime
+            // Constructing connect futures on an unentered FakeRuntime/FakeLocalRuntime
             // engine outside `::enter(...)` must not eagerly call `R::now()`, and a
-            // missing TLS connector must fail without anchoring `LazyMonoClock`.
+            // missing TLS connector must fail without reading the runtime clock.
             #[cfg_attr(not(feature = "rustls"), allow(unused_mut))]
             let mut send_engine =
                 HttpEngineBuilder::<FakeRuntime, NoopConnector, _, SendMode>::new(NoopConnector)

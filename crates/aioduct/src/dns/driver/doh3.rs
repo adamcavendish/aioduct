@@ -40,7 +40,7 @@ use super::quic::{
 };
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, map_connect_error};
-use crate::core::time::{MonoTime, Timeline};
+use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::proto::doh::{DohExchangeReply, validate_doh_query_packet_len};
@@ -330,9 +330,8 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
     let sock = T::udp_connect(server_addr)
         .await
         .map_err(map_connect_error)?;
-    let timeline = Timeline::new(T::now());
     let proto = DnsQuicProto::new_client(
-        MonoTime::ZERO,
+        T::now(),
         server_addr,
         endpoint.tls_server_name.as_str(),
         client_config,
@@ -340,7 +339,6 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
     let mut session = CloseOnDropQuic::<T> {
         sock,
         proto,
-        timeline,
         close_code: h3_code_varint(H3ErrorCode::H3_NO_ERROR),
         closed: false,
     };
@@ -358,20 +356,13 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
         connection_lost: false,
     };
 
-    let result = drive_dns_quic::<T, _>(
-        &session.sock,
-        &mut session.proto,
-        session.timeline,
-        &mut handler,
-    )
-    .await;
+    let result = drive_dns_quic::<T, _>(&session.sock, &mut session.proto, &mut handler).await;
 
     match (&result, &handler.protocol_close) {
         (Ok(_), _) => {
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
-                session.timeline,
                 h3_code_varint(H3ErrorCode::H3_NO_ERROR),
                 b"done",
             )
@@ -386,18 +377,11 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
                 // HTTP/3 error code even on immediate post-handshake errors
                 // (such as `initial_max_streams_uni == 0` or 0.5-RTT
                 // critical-stream violations).
-                flush_pending_transmits::<T>(
-                    &session.sock,
-                    &mut session.proto,
-                    session.timeline,
-                    4,
-                )
-                .await;
+                flush_pending_transmits::<T>(&session.sock, &mut session.proto, 4).await;
             }
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
-                session.timeline,
                 session.close_code,
                 close.reason.as_bytes(),
             )
@@ -408,12 +392,10 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
             // Flush any queued Client TLS Finished or stream-local
             // `STOP_SENDING`/`RESET_STREAM` frames before closing with
             // `H3_NO_ERROR` so `conn.close()` does not discard them.
-            flush_pending_transmits::<T>(&session.sock, &mut session.proto, session.timeline, 4)
-                .await;
+            flush_pending_transmits::<T>(&session.sock, &mut session.proto, 4).await;
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
-                session.timeline,
                 h3_code_varint(H3ErrorCode::H3_NO_ERROR),
                 b"done",
             )
@@ -428,7 +410,6 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
             flush_pending_transmits::<T>(
                 &session.sock,
                 &mut session.proto,
-                session.timeline,
                 MAX_CLOSE_FLUSH_PACKETS,
             )
             .await;

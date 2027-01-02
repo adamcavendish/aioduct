@@ -15,9 +15,7 @@ use parking_lot::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::clock::AttachedClock;
-#[cfg(any(test, feature = "__fuzz"))]
-use crate::clock::MonoClock;
-use crate::clock::{OnceMonoClock, SystemClock, duration_from_nanos_u128};
+use crate::clock::{MonoClock, SystemClock, duration_from_nanos_u128};
 use crate::core::time::MonoTime;
 use crate::error::AioductError;
 #[cfg(not(target_arch = "wasm32"))]
@@ -61,7 +59,7 @@ impl<D> Clone for BandwidthLimiter<D> {
 }
 
 struct BandwidthInner {
-    clock: OnceMonoClock,
+    clock: MonoClock,
     bytes_per_sec: u64,
     state: Mutex<BandwidthState>,
 }
@@ -176,12 +174,12 @@ impl BandwidthLimiter<SystemClock> {
     /// - [`AioductError::ZeroLimit`] (`field: "bytes_per_sec"`) if
     ///   `bytes_per_sec` is `0`.
     pub fn new(bytes_per_sec: u64) -> Result<Self, AioductError> {
-        Self::from_once_clock(bytes_per_sec, OnceMonoClock::system())
+        Self::from_clock(bytes_per_sec, MonoClock::system())
     }
 
     /// Create a bandwidth limiter bound to runtime `R`'s monotonic clock.
     ///
-    /// Anchors lazily on first timed operation so builders and tests can
+    /// Construction does not sample `R::now()`, so builders and tests can
     /// construct the limiter outside an entered runtime context.
     ///
     /// # Errors
@@ -192,17 +190,17 @@ impl BandwidthLimiter<SystemClock> {
     pub fn for_runtime<R: crate::runtime::RuntimeCompletion>(
         bytes_per_sec: u64,
     ) -> Result<BandwidthLimiter<R>, AioductError> {
-        BandwidthLimiter::<R>::from_once_clock(bytes_per_sec, OnceMonoClock::for_runtime::<R>())
+        BandwidthLimiter::<R>::from_clock(bytes_per_sec, MonoClock::for_runtime::<R>())
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn with_clock(bytes_per_sec: u64, clock: MonoClock) -> Result<Self, AioductError> {
-        Self::from_once_clock(bytes_per_sec, OnceMonoClock::fixed(clock))
+        Self::from_clock(bytes_per_sec, clock)
     }
 }
 
 impl<D> BandwidthLimiter<D> {
-    fn from_once_clock(bytes_per_sec: u64, clock: OnceMonoClock) -> Result<Self, AioductError> {
+    fn from_clock(bytes_per_sec: u64, clock: MonoClock) -> Result<Self, AioductError> {
         if bytes_per_sec == 0 {
             return Err(AioductError::ZeroLimit {
                 field: "bytes_per_sec",
@@ -479,7 +477,7 @@ pub(crate) mod fuzz_harness {
         use std::future::Future;
         use std::pin::{Pin, pin};
         use std::task::{Context, Poll, Waker};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         use bytes::Bytes;
         use http::HeaderMap;
@@ -487,6 +485,7 @@ pub(crate) mod fuzz_harness {
         use http_body::{Body, Frame, SizeHint};
 
         use crate::bandwidth::{BandwidthBody, BandwidthLimiter};
+        use crate::core::time::MonoTime;
         use crate::error::AioductError;
         use crate::mode::SendMode;
         use crate::runtime::RuntimeCompletion;
@@ -511,7 +510,6 @@ pub(crate) mod fuzz_harness {
         }
 
         struct FuzzClockState {
-            base: Instant,
             elapsed_ns: u64,
             active_timers: usize,
             next_deadline_ns: Option<u64>,
@@ -527,7 +525,6 @@ pub(crate) mod fuzz_harness {
             fn enter() -> Self {
                 FUZZ_CLOCK.with(|slot| {
                     *slot.borrow_mut() = Some(FuzzClockState {
-                        base: Instant::now(),
                         elapsed_ns: 0,
                         active_timers: 0,
                         next_deadline_ns: None,
@@ -633,15 +630,12 @@ pub(crate) mod fuzz_harness {
                 std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
             }
 
-            fn now() -> Instant {
+            fn now() -> MonoTime {
                 FUZZ_CLOCK.with(|slot| {
                     if let Some(state) = slot.borrow().as_ref() {
-                        state
-                            .base
-                            .checked_add(Duration::from_nanos(state.elapsed_ns))
-                            .unwrap_or(state.base)
+                        MonoTime::ZERO.saturating_add(Duration::from_nanos(state.elapsed_ns))
                     } else {
-                        Instant::now()
+                        MonoTime::ZERO
                     }
                 })
             }
@@ -655,11 +649,11 @@ pub(crate) mod fuzz_harness {
                 FuzzSleep::new(deadline_ns)
             }
 
-            fn sleep_until(deadline: Instant) -> Self::Sleep {
+            fn sleep_until(deadline: MonoTime) -> Self::Sleep {
                 let deadline_ns = FUZZ_CLOCK.with(|slot| {
-                    if let Some(state) = slot.borrow().as_ref() {
+                    if slot.borrow().is_some() {
                         deadline
-                            .saturating_duration_since(state.base)
+                            .saturating_duration_since(MonoTime::ZERO)
                             .as_nanos()
                             .min(u128::from(u64::MAX)) as u64
                     } else {

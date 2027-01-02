@@ -4,10 +4,9 @@
 //! Two monotonic precisions coexist in `aioduct` rather than being toggled by a
 //! compile-time feature flag:
 //!
-//! - **Precise monotonic timing** ([`MonoClock`] / [`OnceMonoClock`] /
-//!   [`LazyMonoClock`]): always used for protocol deadlines, timers, caches,
-//!   HSTS, pools, DNS, HTTP/2, HTTP/3, and token-bucket limiters, as well as
-//!   observers opting into
+//! - **Precise monotonic timing** ([`MonoClock`]): always used for protocol
+//!   deadlines, timers, caches, HSTS, pools, DNS, HTTP/2, HTTP/3, and
+//!   token-bucket limiters, as well as observers opting into
 //!   [`TimingPrecision::Precise`](crate::observer::TimingPrecision::Precise).
 //! - **Coarse monotonic timing** ([`CoarseInstant`]): low-overhead OS coarse
 //!   monotonic timestamps (`CLOCK_MONOTONIC_COARSE` on Linux/Android,
@@ -38,11 +37,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub(crate) use coarse::CoarseInstant;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use mono::LazyMonoClock;
-#[cfg(any(not(target_arch = "wasm32"), test, feature = "__fuzz"))]
 pub(crate) use mono::MonoClock;
-pub(crate) use mono::OnceMonoClock;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use mono::system_timeline;
 #[cfg(test)]
 pub(crate) use test_hook::install_test_clock;
 #[cfg(all(test, not(target_arch = "wasm32")))]

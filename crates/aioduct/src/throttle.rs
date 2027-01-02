@@ -9,9 +9,7 @@ use parking_lot::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::clock::AttachedClock;
-#[cfg(any(test, feature = "__fuzz"))]
-use crate::clock::MonoClock;
-use crate::clock::{OnceMonoClock, SystemClock, duration_from_nanos_u128};
+use crate::clock::{MonoClock, SystemClock, duration_from_nanos_u128};
 use crate::core::time::MonoTime;
 use crate::error::AioductError;
 
@@ -70,7 +68,7 @@ impl<D> Clone for RateLimiter<D> {
 }
 
 struct RateLimiterInner {
-    clock: OnceMonoClock,
+    clock: MonoClock,
     max_tokens: u64,
     refill_interval: Duration,
     state: Mutex<RateLimiterState>,
@@ -183,12 +181,12 @@ impl RateLimiter<SystemClock> {
     /// - [`AioductError::InvalidConfig`] (`field: "rate_limiter"`) if
     ///   `per / max_tokens` is less than 1 nanosecond.
     pub fn new(max_tokens: u64, per: Duration) -> Result<Self, AioductError> {
-        Self::from_once_clock(max_tokens, per, OnceMonoClock::system())
+        Self::from_clock(max_tokens, per, MonoClock::system())
     }
 
     /// Create a rate limiter bound to runtime `R`'s monotonic clock.
     ///
-    /// Anchors lazily on first timed operation so builders and tests can
+    /// Construction does not sample `R::now()`, so builders and tests can
     /// construct the limiter outside an entered runtime context.
     ///
     /// # Errors
@@ -202,7 +200,7 @@ impl RateLimiter<SystemClock> {
         max_tokens: u64,
         per: Duration,
     ) -> Result<RateLimiter<R>, AioductError> {
-        RateLimiter::<R>::from_once_clock(max_tokens, per, OnceMonoClock::for_runtime::<R>())
+        RateLimiter::<R>::from_clock(max_tokens, per, MonoClock::for_runtime::<R>())
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
@@ -211,16 +209,12 @@ impl RateLimiter<SystemClock> {
         per: Duration,
         clock: MonoClock,
     ) -> Result<Self, AioductError> {
-        Self::from_once_clock(max_tokens, per, OnceMonoClock::fixed(clock))
+        Self::from_clock(max_tokens, per, clock)
     }
 }
 
 impl<D> RateLimiter<D> {
-    fn from_once_clock(
-        max_tokens: u64,
-        per: Duration,
-        clock: OnceMonoClock,
-    ) -> Result<Self, AioductError> {
+    fn from_clock(max_tokens: u64, per: Duration, clock: MonoClock) -> Result<Self, AioductError> {
         let refill_interval = validate_rate_limit(max_tokens, per)?;
         Ok(Self {
             inner: Arc::new(RateLimiterInner {
@@ -689,10 +683,10 @@ mod tests {
         // Advance 9s before next acquire: remaining wait must be 1s, not 10s.
         tokio::time::advance(Duration::from_secs(9)).await;
         limiter.acquire::<TokioRuntime>().await;
-        assert_eq!(TokioRuntime::now(), start + Duration::from_secs(10));
+        assert_eq!(TokioRuntime::now(), start.plus(Duration::from_secs(10)));
 
         limiter.acquire::<TokioRuntime>().await;
-        assert_eq!(TokioRuntime::now(), start + Duration::from_secs(20));
+        assert_eq!(TokioRuntime::now(), start.plus(Duration::from_secs(20)));
     }
 
     #[cfg(all(not(target_arch = "wasm32"), not(miri), feature = "tokio"))]
@@ -707,7 +701,7 @@ mod tests {
         assert_eq!(TokioRuntime::now(), start);
 
         for elapsed_ms in [200u64, 400, 600, 900] {
-            let target = start + Duration::from_millis(elapsed_ms);
+            let target = start.plus(Duration::from_millis(elapsed_ms));
             let step = target.saturating_duration_since(TokioRuntime::now());
             tokio::time::advance(step).await;
             assert!(!limiter.try_acquire());
@@ -718,7 +712,7 @@ mod tests {
         }
 
         limiter.acquire::<TokioRuntime>().await;
-        assert_eq!(TokioRuntime::now(), start + Duration::from_secs(1));
+        assert_eq!(TokioRuntime::now(), start.plus(Duration::from_secs(1)));
     }
 
     #[cfg(all(not(target_arch = "wasm32"), not(miri), feature = "tokio"))]

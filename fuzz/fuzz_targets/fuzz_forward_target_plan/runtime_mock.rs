@@ -10,8 +10,9 @@ use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
+use aioduct::MonoTime;
 use aioduct::__fuzz::digest_fields::{CONTENT_DIGEST, compute_sha256};
 use aioduct::error::AioductError;
 
@@ -188,7 +189,6 @@ type BoxSendTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 type BoxLocalTask = Pin<Box<dyn Future<Output = ()>>>;
 
 struct FuzzClockState {
-    base: Instant,
     elapsed_ns: u64,
     next_timer_id: u64,
     timers: BTreeMap<(u64, u64), Waker>,
@@ -208,7 +208,6 @@ pub(crate) struct ClockGuard {
 impl ClockGuard {
     pub(crate) fn enter() -> Self {
         let fresh = FuzzClockState {
-            base: Instant::now(),
             elapsed_ns: 0,
             next_timer_id: 0,
             timers: BTreeMap::new(),
@@ -324,16 +323,13 @@ impl Drop for ClockGuard {
     }
 }
 
-fn fuzz_now() -> Instant {
+fn fuzz_now() -> MonoTime {
     FUZZ_CLOCK.with(|slot| {
         let borrow = slot.borrow();
         let Some(state) = borrow.as_ref() else {
-            return Instant::now();
+            return MonoTime::ZERO;
         };
-        state
-            .base
-            .checked_add(Duration::from_nanos(state.elapsed_ns))
-            .unwrap_or(state.base)
+        MonoTime::ZERO.saturating_add(Duration::from_nanos(state.elapsed_ns))
     })
 }
 
@@ -455,7 +451,7 @@ impl RuntimeCompletion for FuzzPollRuntime {
     type Mode = SendMode;
     type Sleep = FuzzSleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         fuzz_now()
     }
 
@@ -467,7 +463,7 @@ impl RuntimeCompletion for FuzzPollRuntime {
         fuzz_sleep(duration)
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         fuzz_sleep(deadline.saturating_duration_since(fuzz_now()))
     }
 
@@ -494,7 +490,7 @@ impl RuntimeCompletion for FuzzLocalRuntime {
     type Mode = LocalMode;
     type Sleep = FuzzSleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         fuzz_now()
     }
 
@@ -506,7 +502,7 @@ impl RuntimeCompletion for FuzzLocalRuntime {
         fuzz_sleep(duration)
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         fuzz_sleep(deadline.saturating_duration_since(fuzz_now()))
     }
 

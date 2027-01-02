@@ -68,7 +68,7 @@ use super::H2ConnAction;
 ))]
 use super::sync::{ShutdownSignal, ShutdownSubscription, next_pool_id};
 use super::{ConnReuse, RetryDisposition};
-use crate::core::time::{MonoTime, Timeline};
+use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::driver::doh_http::{
@@ -223,7 +223,6 @@ impl<T> DohSendOutcome<T> {
 ))]
 struct H2ActivityState {
     lifecycle: DohH2Activity,
-    timeline: Timeline,
     driver_waker: Option<Waker>,
 }
 
@@ -281,11 +280,7 @@ impl PooledH2Handle {
         }
         let waker = {
             let mut st = self.activity.lock();
-            let timeline = st.timeline;
-            if !st
-                .lifecycle
-                .try_acquire_slot_with(max_in_flight, || timeline.at(T::now()))
-            {
+            if !st.lifecycle.try_acquire_slot_with(max_in_flight, T::now) {
                 return None;
             }
             st.driver_waker.take()
@@ -333,7 +328,7 @@ impl<T: DnsTransport> ActiveStreamGuard<T> {
     fn enter(activity: &Arc<Mutex<H2ActivityState>>) -> Self {
         let waker = {
             let mut st = activity.lock();
-            let now = st.timeline.at(T::now());
+            let now = T::now();
             st.lifecycle.enter_slot(now);
             st.driver_waker.take()
         };
@@ -358,7 +353,7 @@ impl<T: DnsTransport> Drop for ActiveStreamGuard<T> {
     fn drop(&mut self) {
         let waker = {
             let mut st = self.activity.lock();
-            let now = st.timeline.at(T::now());
+            let now = T::now();
             st.lifecycle.release_slot(now);
             st.driver_waker.take()
         };
@@ -432,13 +427,12 @@ where
     //= references/rfc/rfc8484.txt#section-5.2
     //# HTTP/2 [RFC7540] is the minimum RECOMMENDED version of HTTP for use
     //# with DoH.
-    let timeline = Timeline::new(T::now());
     let (sender, mut conn) = crate::h2_transport::handshake_with_clock_instance::<
         DnsTransportH2Clock<T>,
         S,
         Full<Bytes>,
     >(
-        DnsTransportH2Clock::with_timeline(timeline),
+        DnsTransportH2Clock::default(),
         tls_stream,
         doh_h2_pool_local_settings(DOH_HTTP2_POOL_CONN_WINDOW_BYTES, idle_timeout),
     );
@@ -448,8 +442,7 @@ where
 
     let id = next_pool_id();
     let activity = Arc::new(Mutex::new(H2ActivityState {
-        lifecycle: DohH2Activity::new(timeline.at(T::now())),
-        timeline,
+        lifecycle: DohH2Activity::new(T::now()),
         driver_waker: None,
     }));
     // Hold only `Arc<H2Control>` (not a cloned `H2Connection`) so dropping all
@@ -466,7 +459,6 @@ where
         conn,
         control,
         activity,
-        timeline,
         id,
         idle_timeout,
         shutdown,
@@ -530,7 +522,6 @@ fn run_h2_driver<S, T, Evict>(
     conn: H2Driver<DnsTransportH2Clock<T>, S, Full<Bytes>>,
     control: Arc<H2Control>,
     activity: Arc<Mutex<H2ActivityState>>,
-    timeline: Timeline,
     id: u64,
     idle_timeout: Duration,
     shutdown: Arc<ShutdownSignal>,
@@ -580,7 +571,7 @@ where
                 st.driver_waker = Some(cx.waker().clone());
                 st.lifecycle
             };
-            let now = timeline.at(T::now());
+            let now = T::now();
 
             let idle_expired = match machine.poll_step(now, admission, snapshot) {
                 DohH2DriverAction::Active | DohH2DriverAction::WaitActiveDrain => {
@@ -591,20 +582,15 @@ where
                 DohH2DriverAction::EvictAndWaitDrainUntil(deadline) => {
                     rt.evict_guard.evict_now();
                     rt.idle_sleep.clear();
-                    if rt
-                        .drain_sleep
-                        .poll_deadline(timeline, deadline, cx)
-                        .is_ready()
-                    {
+                    if rt.drain_sleep.poll_deadline(deadline, cx).is_ready() {
                         return rt.teardown();
                     }
                     return Poll::Pending;
                 }
                 DohH2DriverAction::EvictForIdle => true,
-                DohH2DriverAction::WaitIdleUntil(deadline) => rt
-                    .idle_sleep
-                    .poll_deadline(timeline, deadline, cx)
-                    .is_ready(),
+                DohH2DriverAction::WaitIdleUntil(deadline) => {
+                    rt.idle_sleep.poll_deadline(deadline, cx).is_ready()
+                }
             };
 
             if !idle_expired {
@@ -789,7 +775,6 @@ where
 {
     sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
     conn: Pin<Box<hyper::client::conn::http1::Connection<S, Full<Bytes>>>>,
-    timeline: Timeline,
     last_used: MonoTime,
 }
 
@@ -808,10 +793,7 @@ where
 }
 
 /// Complete an HTTP/1.1 handshake over `tls_stream` for DoH keep-alive reuse.
-pub(super) async fn handshake_h1_conn<S, T>(
-    tls_stream: S,
-    timeline: Timeline,
-) -> Result<IdleH1Conn<S>, DnsError>
+pub(super) async fn handshake_h1_conn<S, T>(tls_stream: S) -> Result<IdleH1Conn<S>, DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     T: DnsTransport,
@@ -825,8 +807,7 @@ where
     Ok(IdleH1Conn {
         sender,
         conn: Box::pin(conn),
-        timeline,
-        last_used: timeline.at(T::now()),
+        last_used: T::now(),
     })
 }
 
@@ -928,7 +909,7 @@ where
     }
 
     let keep = if !conn_state.done && h1.sender.is_ready() {
-        h1.last_used = h1.timeline.at(T::now());
+        h1.last_used = T::now();
         Some(h1)
     } else {
         None
@@ -950,7 +931,6 @@ where
 {
     sender: H2Connection<Full<Bytes>>,
     driver: H2Driver<FnNowH2Clock, S, Full<Bytes>>,
-    timeline: Timeline,
     last_used: MonoTime,
 }
 
@@ -971,7 +951,6 @@ where
 /// Complete an inline-driven HTTP/2 handshake for `AsyncIoTransport<R>`.
 pub(super) async fn handshake_inline_h2<S, T>(
     tls_stream: S,
-    timeline: Timeline,
 ) -> Result<IdleInlineH2Conn<S>, DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -979,7 +958,7 @@ where
 {
     let (sender, mut driver) =
         crate::h2_transport::handshake_with_clock_instance::<FnNowH2Clock, S, Full<Bytes>>(
-            FnNowH2Clock::with_timeline(timeline, T::now),
+            FnNowH2Clock::new(T::now),
             tls_stream,
             doh_h2_local_settings(DOH_HTTP2_WINDOW_BYTES),
         );
@@ -990,8 +969,7 @@ where
     Ok(IdleInlineH2Conn {
         sender,
         driver,
-        timeline,
-        last_used: timeline.at(T::now()),
+        last_used: T::now(),
     })
 }
 
@@ -1079,7 +1057,7 @@ where
         };
 
     let keep = if !conn_state.done && !h2.sender.is_closed() {
-        h2.last_used = h2.timeline.at(T::now());
+        h2.last_used = T::now();
         Some(h2)
     } else {
         None
@@ -1100,7 +1078,7 @@ pub(crate) mod fuzz_harness {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use parking_lot::Mutex;
 
@@ -1109,7 +1087,7 @@ pub(crate) mod fuzz_harness {
         execute_doh_h1_reusable, execute_doh_inline_h2_reusable, handshake_h1_conn,
         handshake_inline_h2, handshake_pooled_h2, send_doh_h2_request,
     };
-    use crate::core::time::Timeline;
+    use crate::core::time::MonoTime;
     use crate::dns::DnsError;
     use crate::dns::config::{ValidatedDohEndpoint, parse_doh_endpoint_url};
     use crate::dns::driver::doh_http::DOH_HTTP1_MAX_HEADER_BYTES;
@@ -1132,31 +1110,24 @@ pub(crate) mod fuzz_harness {
     const MAX_POLL_STEPS: usize = 256;
 
     thread_local! {
-        static DOH_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+        static DOH_CLOCK: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
     }
 
-    fn fuzz_now() -> Instant {
-        DOH_CLOCK.with(|cell| {
-            let current = cell.get().unwrap_or_else(Instant::now);
-            cell.set(Some(current));
-            current
-        })
+    fn fuzz_now() -> MonoTime {
+        DOH_CLOCK.with(Cell::get)
     }
 
     fn reset_clock() {
-        DOH_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+        DOH_CLOCK.with(|cell| cell.set(MonoTime::ZERO));
     }
 
     fn advance_clock(delta: Duration) {
         DOH_CLOCK.with(|cell| {
-            let base = cell.get().unwrap_or_else(Instant::now);
-            if let Some(next) = base.checked_add(delta) {
-                cell.set(Some(next));
-            }
+            cell.set(cell.get().saturating_add(delta));
         });
     }
 
-    struct FuzzSleep(Instant);
+    struct FuzzSleep(MonoTime);
 
     impl Future for FuzzSleep {
         type Output = ();
@@ -1328,7 +1299,7 @@ pub(crate) mod fuzz_harness {
         type UdpSocket = ();
         type TcpStream = FuzzDuplex;
 
-        fn now() -> Instant {
+        fn now() -> MonoTime {
             fuzz_now()
         }
 
@@ -1336,7 +1307,7 @@ pub(crate) mod fuzz_harness {
             UNIX_EPOCH + Duration::from_secs(1_700_000_000)
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
+        fn sleep_until(deadline: MonoTime) -> Self::Sleep {
             FuzzSleep(deadline)
         }
 
@@ -1692,10 +1663,7 @@ pub(crate) mod fuzz_harness {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        let timeline = Timeline::new(fuzz_now());
-        let mut hs_fut = Box::pin(handshake_h1_conn::<FuzzDuplex, FuzzDnsTransport>(
-            duplex, timeline,
-        ));
+        let mut hs_fut = Box::pin(handshake_h1_conn::<FuzzDuplex, FuzzDnsTransport>(duplex));
         let mut conn = match hs_fut.as_mut().poll(&mut cx) {
             Poll::Ready(Ok(c)) => Some(c),
             _ => {
@@ -1707,7 +1675,7 @@ pub(crate) mod fuzz_harness {
         };
         drop(hs_fut);
         if let Some(c) = conn.as_ref() {
-            assert!(!c.is_expired(timeline.at(fuzz_now()), Duration::from_secs(30)));
+            assert!(!c.is_expired(fuzz_now(), Duration::from_secs(30)));
         }
 
         for (idx, reply_kind) in replies.iter().take(6).enumerate() {
@@ -1864,10 +1832,7 @@ pub(crate) mod fuzz_harness {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        let timeline = Timeline::new(fuzz_now());
-        let mut hs_fut = Box::pin(handshake_inline_h2::<FuzzDuplex, FuzzDnsTransport>(
-            duplex, timeline,
-        ));
+        let mut hs_fut = Box::pin(handshake_inline_h2::<FuzzDuplex, FuzzDnsTransport>(duplex));
         let mut h2_opt = None;
         for _ in 0..32 {
             server.process_incoming(&server_view);
@@ -1949,7 +1914,7 @@ pub(crate) mod fuzz_harness {
                     // chunked pipe after DATA(END_STREAM) completed, then verify
                     // the idle handle refuses further reuse immediately.
                     for _ in 0..MAX_POLL_STEPS {
-                        if !next_conn.is_usable(timeline.at(fuzz_now()), Duration::from_secs(30)) {
+                        if !next_conn.is_usable(fuzz_now(), Duration::from_secs(30)) {
                             break;
                         }
                         if Pin::new(&mut next_conn.driver).poll(&mut cx).is_ready() {
@@ -1957,7 +1922,7 @@ pub(crate) mod fuzz_harness {
                         }
                     }
                     assert!(
-                        !next_conn.is_usable(timeline.at(fuzz_now()), Duration::from_secs(30)),
+                        !next_conn.is_usable(fuzz_now(), Duration::from_secs(30)),
                         "inline H2 remained usable after receiving and processing GOAWAY"
                     );
                     drop(next_conn);
@@ -2326,9 +2291,8 @@ mod unit_tests {
         use bytes::BytesMut;
 
         use super::{DohSendOutcome, execute_doh_inline_h2_reusable, handshake_inline_h2};
-        use crate::core::time::Timeline;
         use crate::dns::config::parse_doh_endpoint_url;
-        use crate::dns::driver::transport::{DnsTransport, TestAsyncIoTransport};
+        use crate::dns::driver::transport::TestAsyncIoTransport;
         use crate::h2_proto::frame::{self, Reason};
 
         struct CannedStream {
@@ -2382,14 +2346,10 @@ mod unit_tests {
         frame::encode_settings(&[], &mut goaway_wire);
         frame::encode_goaway(0, Reason::NoError, &mut goaway_wire);
         let res1 = smol::block_on(async {
-            let timeline = Timeline::new(TestAsyncIoTransport::now());
-            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(
-                CannedStream {
-                    incoming: goaway_wire.iter().copied().collect(),
-                    eof: true,
-                },
-                timeline,
-            )
+            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(CannedStream {
+                incoming: goaway_wire.iter().copied().collect(),
+                eof: true,
+            })
             .await
             .unwrap();
             execute_doh_inline_h2_reusable::<_, TestAsyncIoTransport>(
@@ -2413,14 +2373,10 @@ mod unit_tests {
         frame::encode_settings(&[], &mut rst_wire);
         frame::encode_rst_stream(1, Reason::InternalError, &mut rst_wire);
         let res2 = smol::block_on(async {
-            let timeline = Timeline::new(TestAsyncIoTransport::now());
-            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(
-                CannedStream {
-                    incoming: rst_wire.iter().copied().collect(),
-                    eof: false,
-                },
-                timeline,
-            )
+            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(CannedStream {
+                incoming: rst_wire.iter().copied().collect(),
+                eof: false,
+            })
             .await
             .unwrap();
             execute_doh_inline_h2_reusable::<_, TestAsyncIoTransport>(
@@ -2443,14 +2399,10 @@ mod unit_tests {
         let mut eof_wire = BytesMut::new();
         frame::encode_settings(&[], &mut eof_wire);
         let res3 = smol::block_on(async {
-            let timeline = Timeline::new(TestAsyncIoTransport::now());
-            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(
-                CannedStream {
-                    incoming: eof_wire.iter().copied().collect(),
-                    eof: true,
-                },
-                timeline,
-            )
+            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(CannedStream {
+                incoming: eof_wire.iter().copied().collect(),
+                eof: true,
+            })
             .await
             .unwrap();
             execute_doh_inline_h2_reusable::<_, TestAsyncIoTransport>(

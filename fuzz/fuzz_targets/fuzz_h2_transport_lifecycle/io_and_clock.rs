@@ -6,8 +6,9 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use aioduct::MonoTime;
 use aioduct::__fuzz::pool::FuzzConnectionMetrics;
 use aioduct::error::AioductError;
 use aioduct::mode::SendMode;
@@ -38,49 +39,35 @@ impl<T> FastMutex<T> {
 // ── Deterministic virtual clock & RuntimeCompletion ─────────────────────────
 
 pub(crate) struct VirtualClockState {
-    elapsed: Duration,
+    now: MonoTime,
     next_id: u64,
-    timers: BTreeMap<(Instant, u64), Waker>,
+    timers: BTreeMap<(MonoTime, u64), Waker>,
 }
 
 pub(crate) struct VirtualClock {
-    origin: Instant,
     state: Mutex<VirtualClockState>,
-}
-
-pub(crate) fn fixed_origin() -> Instant {
-    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *ORIGIN.get_or_init(Instant::now)
 }
 
 impl VirtualClock {
     pub(crate) fn new() -> Self {
         Self {
-            origin: fixed_origin(),
             state: Mutex::new(VirtualClockState {
-                elapsed: Duration::ZERO,
+                now: MonoTime::ZERO,
                 next_id: 1,
                 timers: BTreeMap::new(),
             }),
         }
     }
 
-    pub(crate) fn now(&self) -> Instant {
-        let elapsed = self.state.lock().unwrap_or_else(|e| e.into_inner()).elapsed;
-        self.origin.checked_add(elapsed).unwrap_or(self.origin)
+    pub(crate) fn now(&self) -> MonoTime {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).now
     }
 
     pub(crate) fn advance(&self, delta: Duration) {
         let wakers = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let next_elapsed = st.elapsed.saturating_add(delta);
-            let now = match self.origin.checked_add(next_elapsed) {
-                Some(t) => {
-                    st.elapsed = next_elapsed;
-                    t
-                }
-                None => self.origin.checked_add(st.elapsed).unwrap_or(self.origin),
-            };
+            st.now = st.now.saturating_add(delta);
+            let now = st.now;
             let mut due = Vec::new();
             while let Some((&(deadline, id), _)) = st.timers.first_key_value() {
                 if deadline <= now {
@@ -131,13 +118,13 @@ pub(crate) fn active_clock() -> Option<Arc<VirtualClock>> {
 
 pub(crate) struct VirtualSleep {
     clock: Option<Arc<VirtualClock>>,
-    deadline: Instant,
+    deadline: MonoTime,
     id: Option<u64>,
     done: bool,
 }
 
 impl VirtualSleep {
-    pub(crate) fn new(deadline: Instant) -> Self {
+    pub(crate) fn new(deadline: MonoTime) -> Self {
         Self {
             clock: active_clock(),
             deadline,
@@ -162,7 +149,7 @@ impl Future for VirtualSleep {
             return Poll::Ready(());
         };
         let mut st = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = clock.origin.checked_add(st.elapsed).unwrap_or(clock.origin);
+        let now = st.now;
         if this.deadline <= now {
             if let Some(id) = this.id.take() {
                 st.timers.remove(&(this.deadline, id));
@@ -205,15 +192,15 @@ impl RuntimeCompletion for FuzzRuntime {
 
     fn sleep(duration: Duration) -> Self::Sleep {
         let now = Self::now();
-        VirtualSleep::new(now.checked_add(duration).unwrap_or(now))
+        VirtualSleep::new(now.saturating_add(duration))
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         VirtualSleep::new(deadline)
     }
 
-    fn now() -> Instant {
-        active_clock().map_or_else(fixed_origin, |c| c.now())
+    fn now() -> MonoTime {
+        active_clock().map_or(MonoTime::ZERO, |c| c.now())
     }
 
     fn system_time() -> std::time::SystemTime {

@@ -11,9 +11,7 @@ use http::{HeaderMap, Method, StatusCode, Uri};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::clock::AttachedClock;
-#[cfg(any(test, feature = "__fuzz"))]
-use crate::clock::MonoClock;
-use crate::clock::{OnceMonoClock, SystemClock};
+use crate::clock::{MonoClock, SystemClock};
 use crate::core::time::{MonoTime, UnixTime};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime::RuntimeCompletion;
@@ -239,22 +237,22 @@ impl HttpCacheBuilder {
 
     /// Build an [`HttpCache`] backed by the process-global OS monotonic clock.
     pub fn build(self) -> HttpCache<SystemClock> {
-        HttpCache::from_parts(self.into_backend(), OnceMonoClock::system())
+        HttpCache::from_parts(self.into_backend(), MonoClock::system())
     }
 
-    /// Build an [`HttpCache`] lazily bound to runtime `R`'s monotonic clock.
+    /// Build an [`HttpCache`] bound to runtime `R`'s monotonic clock.
     ///
-    /// Clock anchoring is lazy: `R::now()` is not called until the cache first
-    /// samples time, so building succeeds outside an entered runtime context.
+    /// Building does not sample `R::now()`, so construction succeeds outside an
+    /// entered runtime context.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn build_for_runtime<R: RuntimeCompletion>(self) -> HttpCache<R> {
-        HttpCache::from_parts(self.into_backend(), OnceMonoClock::for_runtime::<R>())
+        HttpCache::from_parts(self.into_backend(), MonoClock::for_runtime::<R>())
     }
 }
 
 struct HttpCacheInner {
     backend: CacheBackend,
-    clock: OnceMonoClock,
+    clock: MonoClock,
 }
 
 /// HTTP response cache with pluggable storage.
@@ -345,31 +343,25 @@ impl HttpCache<SystemClock> {
     pub(crate) fn from_boxed_store_for_runtime<R: RuntimeCompletion>(
         store: Box<dyn CacheStore>,
     ) -> HttpCache<R> {
-        HttpCache::from_parts(
-            CacheBackend::Custom(store),
-            OnceMonoClock::for_runtime::<R>(),
-        )
+        HttpCache::from_parts(CacheBackend::Custom(store), MonoClock::for_runtime::<R>())
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn with_clock(config: CacheConfig, clock: MonoClock) -> Self {
         Self::from_parts(
             CacheBackend::InMemory(InMemoryCacheStore::new(config.max_entries)),
-            OnceMonoClock::fixed(clock),
+            clock,
         )
     }
 
     #[cfg(test)]
     pub(crate) fn with_store_and_clock(store: impl CacheStore, clock: MonoClock) -> Self {
-        Self::from_parts(
-            CacheBackend::Custom(Box::new(store)),
-            OnceMonoClock::fixed(clock),
-        )
+        Self::from_parts(CacheBackend::Custom(Box::new(store)), clock)
     }
 }
 
 impl<D> HttpCache<D> {
-    fn from_parts(backend: CacheBackend, clock: OnceMonoClock) -> Self {
+    fn from_parts(backend: CacheBackend, clock: MonoClock) -> Self {
         Self {
             inner: Arc::new(HttpCacheInner { backend, clock }),
             _clock: PhantomData,

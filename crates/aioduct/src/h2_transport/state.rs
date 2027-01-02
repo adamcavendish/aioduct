@@ -228,11 +228,11 @@ impl ControlState {
 
     fn evaluate_preface_for_probe(
         &self,
-        deadline: MonoTime,
+        deadline: Option<MonoTime>,
         now: MonoTime,
         timed_out: bool,
     ) -> Option<Result<MonoTime, AioductError>> {
-        let is_timely = |at: MonoTime| at < deadline;
+        let is_timely = |at: MonoTime| deadline.is_none_or(|deadline| at < deadline);
         match self.preface {
             PrefaceState::Valid { observed_at } => {
                 if !is_timely(observed_at) {
@@ -578,7 +578,7 @@ impl H2Control {
             );
         }
         self.bind_clock_opt(clock.control_clock());
-        let deadline = clock.now().saturating_add(timeout);
+        let deadline = clock.now().checked_add(timeout);
         let mut sleep: Option<C::Sleep> = None;
         loop {
             if let Some(decision) =
@@ -596,7 +596,11 @@ impl H2Control {
             {
                 return decision;
             }
-            let sleep = sleep.get_or_insert_with(|| clock.sleep_until(deadline));
+            let Some(deadline_at) = deadline else {
+                listener.await;
+                continue;
+            };
+            let sleep = sleep.get_or_insert_with(|| clock.sleep_until(deadline_at));
             let timed_out = poll_fn(|cx| {
                 if listener.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(false);

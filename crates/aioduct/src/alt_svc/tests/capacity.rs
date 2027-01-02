@@ -204,7 +204,7 @@ fn assert_managed_h3_watch_survives_renewal_and_wakes_on_partial_eviction<
     rt: &crate::runtime::fake::FakeHandle,
 ) {
     rt.block_on(async {
-        let cache = AltSvcCache::new_with_clock(LazyMonoClock::for_runtime::<R>());
+        let cache = AltSvcCache::new_with_clock(MonoClock::for_runtime::<R>());
         let a = https_origin("a.example");
         advertise(&cache, &a, r#"h3=":443""#);
         let mut lost = std::pin::pin!(cache.origin_h3_withdrawn::<R>(&a));

@@ -12,7 +12,7 @@ use http::header::{IF_RANGE, RANGE};
 use http_body::{Body, Frame, SizeHint};
 
 use crate::client::HttpEngine;
-use crate::core::time::{MonoTime, Timeline, UnixTime};
+use crate::core::time::{MonoTime, UnixTime};
 use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
@@ -175,7 +175,6 @@ type LocalRequestFut<'a, L> = Pin<
 pub struct EngineTransport<R, C, O, M: ExecutionMode, P> {
     provider: P,
     policy: PolicyCache,
-    timeline: OnceLock<Timeline>,
     _marker: EngineTypeMarker<R, C, O, M>,
 }
 
@@ -189,7 +188,6 @@ where
         Self {
             provider,
             policy: PolicyCache::default(),
-            timeline: OnceLock::new(),
             _marker: PhantomData,
         }
     }
@@ -198,16 +196,6 @@ where
         let lease = self.provider.checkout()?;
         self.policy.record_from_engine(&lease);
         Ok(lease)
-    }
-}
-
-impl<R, C, O, M, P> EngineTransport<R, C, O, M, P>
-where
-    R: RuntimeCompletion,
-    M: ExecutionMode,
-{
-    fn timeline(&self) -> Timeline {
-        *self.timeline.get_or_init(|| Timeline::new(R::now()))
     }
 }
 
@@ -393,11 +381,11 @@ where
     }
 
     fn mono_now(&self) -> MonoTime {
-        self.timeline().at(R::now())
+        R::now()
     }
 
     fn sleep_until(&self, deadline: MonoTime) -> Self::Sleep {
-        crate::runtime::time::SleepUntilMono::new(self.timeline(), deadline)
+        crate::runtime::time::SleepUntilMono::new(deadline)
     }
 
     fn wall_now(&self) -> UnixTime {

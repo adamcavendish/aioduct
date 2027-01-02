@@ -7,7 +7,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, HeaderMap, HeaderValue};
@@ -1900,7 +1900,7 @@ fn send_inner_drop_mid_backoff_and_mid_dispatch_preserve_cancellation_order_in_b
 fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup_in_both_modes() {
     struct SequenceStream {
         responses: Arc<Mutex<VecDeque<&'static [u8]>>>,
-        request_times: Arc<Mutex<Vec<Instant>>>,
+        request_times: Arc<Mutex<Vec<crate::core::time::MonoTime>>>,
         clock: FakeClock,
         keep_alive: bool,
         sent_response: bool,
@@ -1977,8 +1977,8 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
     #[derive(Clone)]
     struct ScriptedSequenceConnector {
         responses: Arc<Mutex<VecDeque<&'static [u8]>>>,
-        dial_times: Arc<Mutex<Vec<Instant>>>,
-        request_times: Arc<Mutex<Vec<Instant>>>,
+        dial_times: Arc<Mutex<Vec<crate::core::time::MonoTime>>>,
+        request_times: Arc<Mutex<Vec<crate::core::time::MonoTime>>>,
         clock: FakeClock,
         keep_alive: bool,
     }
@@ -2108,7 +2108,11 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
         cleanup_wall_jump: Duration,
         backoff_start_advance: Duration,
         reuse_connections: bool,
-    ) -> (Vec<Instant>, Vec<Instant>, Vec<RecordedAttemptEvent>)
+    ) -> (
+        Vec<crate::core::time::MonoTime>,
+        Vec<crate::core::time::MonoTime>,
+        Vec<RecordedAttemptEvent>,
+    )
     where
         R: RuntimeCompletion,
         M: RequestMode<R, ScriptedSequenceConnector>
@@ -2223,7 +2227,10 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
         );
         assert_eq!(dials.len(), 2);
         assert_eq!(reqs.len(), 2);
-        assert_eq!(dials[1].duration_since(dials[0]), Duration::from_secs(5));
+        assert_eq!(
+            dials[1].saturating_duration_since(dials[0]),
+            Duration::from_secs(5)
+        );
         assert_eq!(events, expected_retry_sequence(Duration::from_secs(3)));
 
         // 2. Retry-After: 2 with 3s cleanup (already elapsed):
@@ -2242,7 +2249,10 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
         );
         assert_eq!(dials.len(), 2);
         assert_eq!(reqs.len(), 2);
-        assert_eq!(dials[1].duration_since(dials[0]), Duration::from_secs(3));
+        assert_eq!(
+            dials[1].saturating_duration_since(dials[0]),
+            Duration::from_secs(3)
+        );
         assert_eq!(events, expected_retry_sequence(Duration::ZERO));
 
         // 3. HTTP-date Retry-After with 3s cleanup + NTP wall jump during cleanup + 1s Backoff(Started):
@@ -2263,7 +2273,10 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
         );
         assert_eq!(dials.len(), 2);
         assert_eq!(reqs.len(), 2);
-        assert_eq!(dials[1].duration_since(dials[0]), Duration::from_secs(10));
+        assert_eq!(
+            dials[1].saturating_duration_since(dials[0]),
+            Duration::from_secs(10)
+        );
         assert_eq!(events, expected_retry_sequence(Duration::from_secs(7)));
 
         // 4. Configured exponential backoff (no Retry-After) with 2s cleanup:
@@ -2282,7 +2295,10 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
         );
         assert_eq!(dials.len(), 2);
         assert_eq!(reqs.len(), 2);
-        assert_eq!(dials[1].duration_since(dials[0]), Duration::from_secs(7));
+        assert_eq!(
+            dials[1].saturating_duration_since(dials[0]),
+            Duration::from_secs(7)
+        );
         assert_eq!(events, expected_retry_sequence(Duration::from_secs(5)));
 
         // 5. Default HTTP/1.1 keep-alive empty-body 503 with Retry-After: 5 reuses the
@@ -2306,7 +2322,10 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
             "keep-alive retry must reuse the H1 connection"
         );
         assert_eq!(reqs.len(), 2);
-        assert_eq!(reqs[1].duration_since(reqs[0]), Duration::from_secs(5));
+        assert_eq!(
+            reqs[1].saturating_duration_since(reqs[0]),
+            Duration::from_secs(5)
+        );
         assert_eq!(events, expected_retry_sequence(Duration::from_secs(3)));
 
         // 6. Coalesced 421 recovery through RetryMachine + sleep_backoff:

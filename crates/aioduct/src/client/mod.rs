@@ -174,7 +174,7 @@ pub(crate) use replay::{
 pub(crate) use replay::{FinalizedCacheState, FinalizedRequestSnapshot};
 
 use crate::cache::HttpCache;
-use crate::clock::{AttachedClock, LazyMonoClock};
+use crate::clock::{AttachedClock, MonoClock};
 use crate::cookie::CookieJar;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
@@ -197,7 +197,7 @@ const DEFAULT_USER_AGENT: &str = concat!("aioduct/", env!("CARGO_PKG_VERSION"));
 /// - `SendMode` uses `B = BoxBodySend` (inner body is `Send`)
 /// - `LocalMode` uses `B = BoxBodyLocal` (inner body may be `!Send`)
 pub(crate) struct HttpEngineCore<B> {
-    pub(crate) clock: LazyMonoClock,
+    pub(crate) clock: MonoClock,
     pub(crate) pool: ConnectionPool<B>,
     pub(crate) wall_now: fn() -> std::time::SystemTime,
     pub(crate) fill_random: fn(&mut [u8]) -> Result<(), AioductError>,

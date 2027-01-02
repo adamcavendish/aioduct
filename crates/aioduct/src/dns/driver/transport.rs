@@ -9,11 +9,12 @@ use std::marker::PhantomData;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 use super::pool::DnsConnPool;
 #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
 use super::tls::DnsTlsConfig;
+use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::addr_select::{
     SourceAddressInfo, normalize_probe_target, source_info_from_probed_local,
@@ -160,17 +161,17 @@ pub(super) trait DnsTransport: 'static {
     /// DoH).
     type TcpStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static;
 
-    /// Return the current monotonic instant on this transport's clock.
+    /// Return the current monotonic timestamp on this transport's clock.
     ///
     /// Must share the exact same monotonic clock as [`Self::sleep_until`].
-    fn now() -> Instant;
+    fn now() -> MonoTime;
 
     /// Return the current UTC wall-clock time on this transport's clock
     /// (used for RFC 1982 DNSSEC RRSIG validity checks).
     fn system_time() -> SystemTime;
 
     /// Sleep until an absolute monotonic `deadline` on this transport's clock.
-    fn sleep_until(deadline: Instant) -> Self::Sleep;
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep;
 
     /// Bind a fresh ephemeral local UDP socket and `connect()` it to `server`
     /// so the OS selects a concrete local egress IP and enforces full 4-tuple
@@ -648,7 +649,7 @@ impl DnsTransport for TokioTransport {
     type Sleep = crate::runtime::tokio_rt::TokioSleep;
     type TcpStream = crate::runtime::tokio_rt::TokioIo<tokio::net::TcpStream>;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         <crate::runtime::TokioRuntime as crate::runtime::RuntimeCompletion>::now()
     }
 
@@ -656,7 +657,7 @@ impl DnsTransport for TokioTransport {
         <crate::runtime::TokioRuntime as crate::runtime::RuntimeCompletion>::system_time()
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         <crate::runtime::TokioRuntime as crate::runtime::RuntimeCompletion>::sleep_until(deadline)
     }
 
@@ -802,7 +803,7 @@ impl DnsTransport for SmolTransport {
     type Sleep = crate::runtime::smol_rt::SmolSleep;
     type TcpStream = crate::runtime::smol_rt::SmolIo<smol::net::TcpStream>;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         <crate::runtime::SmolRuntime as crate::runtime::RuntimeCompletion>::now()
     }
 
@@ -810,7 +811,7 @@ impl DnsTransport for SmolTransport {
         <crate::runtime::SmolRuntime as crate::runtime::RuntimeCompletion>::system_time()
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         <crate::runtime::SmolRuntime as crate::runtime::RuntimeCompletion>::sleep_until(deadline)
     }
 
@@ -958,7 +959,7 @@ impl DnsTransport for CompioTransport {
         compio_runtime::fd::PollFd<compio_net::SocketWithState>,
     >;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         <crate::runtime::CompioRuntime as crate::runtime::RuntimeCompletion>::now()
     }
 
@@ -966,7 +967,7 @@ impl DnsTransport for CompioTransport {
         <crate::runtime::CompioRuntime as crate::runtime::RuntimeCompletion>::system_time()
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         <crate::runtime::CompioRuntime as crate::runtime::RuntimeCompletion>::sleep_until(deadline)
     }
 
@@ -1151,7 +1152,7 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
     type Sleep = R::Sleep;
     type TcpStream = AsyncIoTcpStream;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         R::now()
     }
 
@@ -1159,7 +1160,7 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
         R::system_time()
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         R::sleep_until(deadline)
     }
 
@@ -1526,7 +1527,7 @@ mod tests {
             let start = FakeRuntime::now();
             assert_eq!(AsyncIoTransport::<FakeRuntime>::now(), start);
 
-            let deadline = start + Duration::from_secs(30);
+            let deadline = start.plus(Duration::from_secs(30));
             let mut sleep = pin!(AsyncIoTransport::<FakeRuntime>::sleep_until(deadline));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(sleep.as_mut().poll(&mut cx).is_pending());
@@ -1535,7 +1536,7 @@ mod tests {
             rt.advance(Duration::from_secs(29));
             assert_eq!(
                 AsyncIoTransport::<FakeRuntime>::now(),
-                start + Duration::from_secs(29)
+                start.plus(Duration::from_secs(29))
             );
             assert!(sleep.as_mut().poll(&mut cx).is_pending());
 
@@ -1547,7 +1548,7 @@ mod tests {
         FakeLocalRuntime::enter(|rt| {
             let start = FakeLocalRuntime::now();
             assert_eq!(AsyncIoTransport::<FakeLocalRuntime>::now(), start);
-            let deadline = start + Duration::from_secs(12);
+            let deadline = start.plus(Duration::from_secs(12));
             rt.block_on(AsyncIoTransport::<FakeLocalRuntime>::sleep_until(deadline));
             assert_eq!(FakeLocalRuntime::now(), deadline);
         });
@@ -1604,7 +1605,10 @@ mod tests {
             );
             assert!(err.is_timeout());
             assert!(err.is_dns());
-            assert_eq!(FakeRuntime::now(), resolve_start + Duration::from_secs(5));
+            assert_eq!(
+                FakeRuntime::now(),
+                resolve_start.plus(Duration::from_secs(5))
+            );
             assert_eq!(rt.pending_timers(), 0);
 
             // 2. Streaming `resolve_endpoints` with `timeout: None` likewise arms
@@ -1642,7 +1646,10 @@ mod tests {
                 "expected Failed(DnsError::TimedOut) answer from internal 5s endpoint discovery DNS timer, got {next_item:?}"
             );
             assert!(rt.block_on(stream.as_mut().next()).is_none());
-            assert_eq!(FakeRuntime::now(), endpoints_start + Duration::from_secs(5));
+            assert_eq!(
+                FakeRuntime::now(),
+                endpoints_start.plus(Duration::from_secs(5))
+            );
             assert_eq!(rt.pending_timers(), 0);
 
             // 3. Explicit per-request timeouts on `SansIo` plans (`resolve`,
@@ -1756,9 +1763,7 @@ mod tests {
 
         FakeRuntime::enter(|rt| {
             // `Some(Duration::ZERO)` times out immediately with ZERO `R::now()`
-            // reads and without anchoring the resolver's lazy runtime clock
-            // across all three entry points.
-            assert!(rt_resolver.anchored_timeline_for_test().is_none());
+            // reads across all three entry points.
             let reads_before = rt.mono_reads();
             let zero_err = rt
                 .block_on(
@@ -1808,17 +1813,11 @@ mod tests {
                 reads_before,
                 "zero-timeout resolve_service_binding must perform zero R::now() reads"
             );
-            assert!(
-                rt_resolver.anchored_timeline_for_test().is_none(),
-                "zero-timeout lookups must not anchor DnsResolver<R>'s lazy clock"
-            );
             assert_eq!(server.query_count(), 0);
 
             rt.advance(Duration::from_secs(60));
-            let expected_origin = FakeRuntime::now();
 
-            // 1. Cold resolve populates cache for 10s on FakeRuntime's timeline
-            //    and anchors the lazy clock at the post-advance instant.
+            // 1. Cold resolve populates cache for 10s on FakeRuntime's timeline.
             let addrs1 = poll_external_io(
                 rt_resolver.resolve(
                     ResolveRequest::new("rt-cache.example.test", 443)
@@ -1827,10 +1826,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!(addrs1, vec!["192.0.2.77:443".parse().unwrap()]);
-            assert_eq!(
-                rt_resolver.anchored_timeline_for_test().map(|t| t.origin()),
-                Some(expected_origin)
-            );
             assert_eq!(server.query_count(), 1);
 
             // 2. After +5s virtual time, direct `.resolve()` and `.resolve_endpoints()`
@@ -2227,7 +2222,6 @@ mod tests {
             .config(cfg)
             .build_for_runtime()
             .unwrap();
-        assert!(local_resolver.anchored_timeline_for_test().is_none());
 
         FakeLocalRuntime::enter(|rt| {
             let addrs1 = poll_external_io(
@@ -2558,7 +2552,7 @@ mod tests {
             let _ = futures_util::future::select(
                 std::pin::pin!(SmolTransport::udp_recv(&sock, Vec::with_capacity(64))),
                 std::pin::pin!(SmolTransport::sleep_until(
-                    SmolTransport::now() + Duration::from_millis(100)
+                    SmolTransport::now().plus(Duration::from_millis(100))
                 )),
             )
             .await;

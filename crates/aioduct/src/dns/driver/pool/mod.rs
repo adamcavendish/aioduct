@@ -67,7 +67,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(feature = "tokio")]
 use std::sync::Weak;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(all(
     any(feature = "doq", feature = "doh3"),
@@ -133,7 +133,15 @@ use super::transport::{
     AsyncIoTcpStream, AsyncIoTransport, DnsTransport, FramedDnsQuery, framed_dns_exchange,
     map_connect_error,
 };
-use crate::core::time::{MonoTime, Timeline};
+#[cfg(any(
+    feature = "doh",
+    feature = "dot",
+    all(
+        any(feature = "doq", feature = "doh3"),
+        any(feature = "tokio", feature = "smol", feature = "compio", test)
+    )
+))]
+use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 #[cfg(any(
     feature = "doh",
@@ -401,8 +409,6 @@ where
     framed: MuxPoolBucket<FramedServerKey, FramedMuxHandle, Arc<DialSlot>>,
     #[cfg(feature = "doh")]
     doh: DohPoolBucket<DohServerKey, PooledH2Handle, IdleH1Conn<TlsStream<S>>, Arc<DialSlot>>,
-    #[cfg(any(feature = "doh", feature = "doq", feature = "doh3"))]
-    timeline: Option<Timeline>,
     #[cfg(feature = "doq")]
     doq: MuxPoolBucket<DoqServerKey, DoqMuxHandle, Arc<DialSlot>>,
     #[cfg(feature = "doh3")]
@@ -421,8 +427,6 @@ where
             framed: MuxPoolBucket::new(),
             #[cfg(feature = "doh")]
             doh: DohPoolBucket::new(),
-            #[cfg(any(feature = "doh", feature = "doq", feature = "doh3"))]
-            timeline: None,
             #[cfg(feature = "doq")]
             doq: MuxPoolBucket::new(),
             #[cfg(feature = "doh3")]
@@ -430,16 +434,6 @@ where
             #[cfg(not(feature = "doh"))]
             _stream: std::marker::PhantomData,
         }
-    }
-
-    #[cfg(any(feature = "doh", feature = "doq", feature = "doh3"))]
-    fn timeline(&mut self, instant: Instant) -> Timeline {
-        *self.timeline.get_or_insert_with(|| Timeline::new(instant))
-    }
-
-    #[cfg(feature = "doh")]
-    fn at_instant(&mut self, instant: Instant) -> MonoTime {
-        self.timeline(instant).at(instant)
     }
 }
 
@@ -633,7 +627,6 @@ where
 {
     let evict_bucket = bucket.clone_access();
     let evict_key = key.clone();
-    let timeline = established.timeline;
     let (handle, driver) = new_doq_mux::<T, _>(
         established,
         config.encrypted_idle_timeout,
@@ -641,7 +634,7 @@ where
         shutdown,
         move |conn_id| evict_quic_id(&evict_bucket, &evict_key, conn_id),
     );
-    install_quic_handle(bucket, key, handle.clone(), timeline.at(T::now()), config);
+    install_quic_handle(bucket, key, handle.clone(), T::now(), config);
     (handle, driver)
 }
 
@@ -688,58 +681,55 @@ where
         addr: target.server,
         tls_server_name: Arc::from(target.tls_server_name.as_str()),
     };
-    let timeline = bucket.with_bucket(|b| b.timeline(T::now()));
     let mut policy = QuicAttemptPolicy::new();
 
     loop {
-        let (handle, reuse) =
-            match acquire_quic_from_bucket(bucket, &key, timeline.at(T::now()), config) {
-                MuxAcquireDecision::UseHandle(handle) => (handle, ConnReuse::Reused),
-                MuxAcquireDecision::WaitDial(slot) => match slot.wait().await {
-                    DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
-                    #[cfg(feature = "doh")]
-                    DialOutcome::NegotiatedHttp1 => continue,
-                    DialOutcome::Failed(err) => return Err(err),
-                },
-                MuxAcquireDecision::LeadDial(slot) => {
-                    let clear_bucket = bucket.clone_access();
-                    let clear_key = key.clone();
-                    let guard = DialLeaderGuard::new(slot, move |slot_id| {
-                        clear_quic_dial(&clear_bucket, &clear_key, slot_id);
-                    });
+        let (handle, reuse) = match acquire_quic_from_bucket(bucket, &key, T::now(), config) {
+            MuxAcquireDecision::UseHandle(handle) => (handle, ConnReuse::Reused),
+            MuxAcquireDecision::WaitDial(slot) => match slot.wait().await {
+                DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
+                #[cfg(feature = "doh")]
+                DialOutcome::NegotiatedHttp1 => continue,
+                DialOutcome::Failed(err) => return Err(err),
+            },
+            MuxAcquireDecision::LeadDial(slot) => {
+                let clear_bucket = bucket.clone_access();
+                let clear_key = key.clone();
+                let guard = DialLeaderGuard::new(slot, move |slot_id| {
+                    clear_quic_dial(&clear_bucket, &clear_key, slot_id);
+                });
 
-                    let established = match connect_doq::<T>(
-                        target.server,
-                        target.tls_server_name,
-                        target.tls_config,
-                        config.encrypted_idle_timeout,
-                        timeline,
-                    )
-                    .await
-                    {
-                        Ok(est) => est,
-                        Err(err) => {
-                            guard.complete(DialOutcome::Failed(err.clone()));
-                            return Err(err);
-                        }
-                    };
+                let established = match connect_doq::<T>(
+                    target.server,
+                    target.tls_server_name,
+                    target.tls_config,
+                    config.encrypted_idle_timeout,
+                )
+                .await
+                {
+                    Ok(est) => est,
+                    Err(err) => {
+                        guard.complete(DialOutcome::Failed(err.clone()));
+                        return Err(err);
+                    }
+                };
 
-                    let handle = spawner.install_and_spawn(
-                        established,
-                        bucket,
-                        &key,
-                        config,
-                        Arc::clone(shutdown),
-                    );
-                    guard.complete(DialOutcome::Ready);
-                    (handle, ConnReuse::Fresh)
-                }
-            };
+                let handle = spawner.install_and_spawn(
+                    established,
+                    bucket,
+                    &key,
+                    config,
+                    Arc::clone(shutdown),
+                );
+                guard.complete(DialOutcome::Ready);
+                (handle, ConnReuse::Fresh)
+            }
+        };
 
         match handle.send_query(framed_query.clone(), reuse).await {
             DoqSendOutcome::Reply(reply) => return Ok(reply),
             DoqSendOutcome::Failed { error, retry } => {
-                let action = policy.on_doq_failure(retry, handle.usability(timeline.at(T::now())));
+                let action = policy.on_doq_failure(retry, handle.usability(T::now()));
                 if action.eviction == ConnEviction::Evict {
                     evict_quic_id(bucket, &key, handle.id());
                 }
@@ -773,7 +763,6 @@ where
 {
     let evict_bucket = bucket.clone_access();
     let evict_key = key.clone();
-    let timeline = established.timeline;
     let (handle, driver) = new_doh3_mux::<T, _>(
         established,
         config.encrypted_idle_timeout,
@@ -781,7 +770,7 @@ where
         shutdown,
         move |conn_id| evict_quic_id(&evict_bucket, &evict_key, conn_id),
     );
-    install_quic_handle(bucket, key, handle.clone(), timeline.at(T::now()), config);
+    install_quic_handle(bucket, key, handle.clone(), T::now(), config);
     (handle, driver)
 }
 
@@ -821,53 +810,50 @@ where
     validate_doh_query_packet_len(&packet)?;
 
     let key = Doh3ServerKey::from_endpoint(target.server, target.endpoint);
-    let timeline = bucket.with_bucket(|b| b.timeline(T::now()));
     let mut policy = QuicAttemptPolicy::new();
 
     loop {
-        let (handle, reuse) =
-            match acquire_quic_from_bucket(bucket, &key, timeline.at(T::now()), config) {
-                MuxAcquireDecision::UseHandle(handle) => (handle, ConnReuse::Reused),
-                MuxAcquireDecision::WaitDial(slot) => match slot.wait().await {
-                    DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
-                    #[cfg(feature = "doh")]
-                    DialOutcome::NegotiatedHttp1 => continue,
-                    DialOutcome::Failed(err) => return Err(err),
-                },
-                MuxAcquireDecision::LeadDial(slot) => {
-                    let clear_bucket = bucket.clone_access();
-                    let clear_key = key.clone();
-                    let guard = DialLeaderGuard::new(slot, move |slot_id| {
-                        clear_quic_dial(&clear_bucket, &clear_key, slot_id);
-                    });
+        let (handle, reuse) = match acquire_quic_from_bucket(bucket, &key, T::now(), config) {
+            MuxAcquireDecision::UseHandle(handle) => (handle, ConnReuse::Reused),
+            MuxAcquireDecision::WaitDial(slot) => match slot.wait().await {
+                DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
+                #[cfg(feature = "doh")]
+                DialOutcome::NegotiatedHttp1 => continue,
+                DialOutcome::Failed(err) => return Err(err),
+            },
+            MuxAcquireDecision::LeadDial(slot) => {
+                let clear_bucket = bucket.clone_access();
+                let clear_key = key.clone();
+                let guard = DialLeaderGuard::new(slot, move |slot_id| {
+                    clear_quic_dial(&clear_bucket, &clear_key, slot_id);
+                });
 
-                    let established = match connect_doh3::<T>(
-                        target.server,
-                        target.endpoint.tls_server_name.as_str(),
-                        target.tls_config,
-                        config.encrypted_idle_timeout,
-                        timeline,
-                    )
-                    .await
-                    {
-                        Ok(est) => est,
-                        Err(err) => {
-                            guard.complete(DialOutcome::Failed(err.clone()));
-                            return Err(err);
-                        }
-                    };
+                let established = match connect_doh3::<T>(
+                    target.server,
+                    target.endpoint.tls_server_name.as_str(),
+                    target.tls_config,
+                    config.encrypted_idle_timeout,
+                )
+                .await
+                {
+                    Ok(est) => est,
+                    Err(err) => {
+                        guard.complete(DialOutcome::Failed(err.clone()));
+                        return Err(err);
+                    }
+                };
 
-                    let handle = spawner.install_and_spawn(
-                        established,
-                        bucket,
-                        &key,
-                        config,
-                        Arc::clone(shutdown),
-                    );
-                    guard.complete(DialOutcome::Ready);
-                    (handle, ConnReuse::Fresh)
-                }
-            };
+                let handle = spawner.install_and_spawn(
+                    established,
+                    bucket,
+                    &key,
+                    config,
+                    Arc::clone(shutdown),
+                );
+                guard.complete(DialOutcome::Ready);
+                (handle, ConnReuse::Fresh)
+            }
+        };
 
         match handle
             .send_query(Arc::clone(target.endpoint), packet.clone(), reuse)
@@ -875,7 +861,7 @@ where
         {
             Doh3SendOutcome::Reply(reply) => return Ok(reply),
             Doh3SendOutcome::Failed { error, retry } => {
-                let action = policy.on_doh3_failure(retry, handle.usability(timeline.at(T::now())));
+                let action = policy.on_doh3_failure(retry, handle.usability(T::now()));
                 if action.eviction == ConnEviction::Evict {
                     evict_quic_id(bucket, &key, handle.id());
                 }
@@ -924,7 +910,6 @@ where
     doh_h1_idle: IdlePoolBucket<DohServerKey, IdleH1Conn<TlsStream<S>>>,
     #[cfg(feature = "doh")]
     doh_h2_idle: IdlePoolBucket<DohServerKey, IdleInlineH2Conn<TlsStream<S>>>,
-    timeline: Option<Timeline>,
 }
 
 impl<S> InlineKeepAliveBucket<S>
@@ -940,16 +925,7 @@ where
             doh_h1_idle: IdlePoolBucket::new(),
             #[cfg(feature = "doh")]
             doh_h2_idle: IdlePoolBucket::new(),
-            timeline: None,
         }
-    }
-
-    fn timeline(&mut self, instant: Instant) -> Timeline {
-        *self.timeline.get_or_insert_with(|| Timeline::new(instant))
-    }
-
-    fn at_instant(&mut self, instant: Instant) -> MonoTime {
-        self.timeline(instant).at(instant)
     }
 }
 
@@ -1357,7 +1333,7 @@ where
     B: BucketAccess<S>,
 {
     let outcome = bucket.with_bucket(|b| {
-        let now = b.at_instant(T::now());
+        let now = T::now();
         b.doh.acquire(
             key,
             config.max_server_buckets,
@@ -1415,7 +1391,7 @@ fn park_idle_h1<S, T, B>(
         return;
     }
     let outcome = bucket.with_bucket(|b| {
-        let now = b.at_instant(T::now());
+        let now = T::now();
         h1.touch(now);
         b.doh.park_idle_h1(
             key,
@@ -1457,7 +1433,7 @@ fn install_h2_handle<S, T, B>(
     B: BucketAccess<S>,
 {
     let outcome = bucket.with_bucket(|b| {
-        let now = b.at_instant(T::now());
+        let now = T::now();
         b.doh.install_h2(
             key,
             h2,
@@ -1618,8 +1594,7 @@ where
                         }
                         DohHttpVersion::Http1 => {
                             guard.complete(DialOutcome::NegotiatedHttp1);
-                            let timeline = bucket.with_bucket(|b| b.timeline(T::now()));
-                            let h1 = handshake_h1_conn::<_, T>(tls_stream, timeline).await?;
+                            let h1 = handshake_h1_conn::<_, T>(tls_stream).await?;
                             let (reply, keep) = match execute_doh_h1_reusable::<_, T>(
                                 h1,
                                 endpoint,
@@ -2464,7 +2439,7 @@ where
         let reused = if policy.should_try_idle() {
             let outcome = {
                 let mut b = bucket.lock();
-                let now = b.at_instant(R::now());
+                let now = R::now();
                 select_idle(&mut b).pop_fresh(&key, now, idle_timeout)
             };
             drop(outcome.discarded);
@@ -2483,7 +2458,7 @@ where
                 if query.matches_reply_txid(&reply) {
                     let evicted = {
                         let mut b = bucket.lock();
-                        let now = b.at_instant(R::now());
+                        let now = R::now();
                         select_idle(&mut b).push(key, stream, now, config.idle_limits())
                     };
                     drop(evicted);
@@ -2616,7 +2591,7 @@ impl InlineDohPool<'_> {
     fn pop<R: RuntimeCompletion, C: InlineDohIdleConn>(&self) -> Option<C> {
         let outcome = {
             let mut b = self.bucket.lock();
-            let now = b.at_instant(R::now());
+            let now = R::now();
             C::idle_bucket_mut(&mut b).pop_usable(self.key, |conn, _| {
                 conn.is_reusable(now, self.config.encrypted_idle_timeout)
             })
@@ -2635,7 +2610,7 @@ impl InlineDohPool<'_> {
                 if let Some(mut idle) = keep {
                     let evicted = {
                         let mut b = self.bucket.lock();
-                        let now = b.at_instant(R::now());
+                        let now = R::now();
                         idle.touch_idle(now);
                         C::idle_bucket_mut(&mut b).push(
                             self.key.clone(),
@@ -2723,14 +2698,9 @@ pub(super) async fn async_io_doh_exchange<R: RuntimeCompletion>(
         )
         .await?;
         let version = verify_doh_alpn(tls_stream.tls_connection().alpn_protocol())?;
-        let timeline = {
-            let mut b = bucket.lock();
-            b.timeline(R::now())
-        };
         match version {
             DohHttpVersion::Http2 => {
-                let h2 =
-                    handshake_inline_h2::<_, AsyncIoTransport<R>>(tls_stream, timeline).await?;
+                let h2 = handshake_inline_h2::<_, AsyncIoTransport<R>>(tls_stream).await?;
                 let outcome = execute_doh_inline_h2_reusable::<_, AsyncIoTransport<R>>(
                     h2,
                     endpoint,
@@ -2745,7 +2715,7 @@ pub(super) async fn async_io_doh_exchange<R: RuntimeCompletion>(
                 }
             }
             DohHttpVersion::Http1 => {
-                let h1 = handshake_h1_conn::<_, AsyncIoTransport<R>>(tls_stream, timeline).await?;
+                let h1 = handshake_h1_conn::<_, AsyncIoTransport<R>>(tls_stream).await?;
                 let outcome = execute_doh_h1_reusable::<_, AsyncIoTransport<R>>(
                     h1,
                     endpoint,
@@ -2775,7 +2745,7 @@ pub(crate) mod fuzz_harness {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use parking_lot::Mutex;
 
@@ -2784,37 +2754,30 @@ pub(crate) mod fuzz_harness {
         DialLeaderGuard, DialOutcome, DialSlot, ShutdownSignal, ShutdownSubscription, reply_channel,
     };
     use super::{ConnReuse, IdlePoolBucket, RetryDisposition};
-    use crate::core::time::Timeline;
+    use crate::core::time::MonoTime;
     use crate::dns::DnsError;
     use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
     use crate::dns::proto::pool::IdlePoolLimits;
 
     thread_local! {
-        static DNS_POOL_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+        static DNS_POOL_CLOCK: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
     }
 
-    fn fuzz_now() -> Instant {
-        DNS_POOL_CLOCK.with(|cell| {
-            let current = cell.get().unwrap_or_else(Instant::now);
-            cell.set(Some(current));
-            current
-        })
+    fn fuzz_now() -> MonoTime {
+        DNS_POOL_CLOCK.with(Cell::get)
     }
 
     fn reset_clock() {
-        DNS_POOL_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+        DNS_POOL_CLOCK.with(|cell| cell.set(MonoTime::ZERO));
     }
 
     fn advance_clock(delta: Duration) {
         DNS_POOL_CLOCK.with(|cell| {
-            let base = cell.get().unwrap_or_else(Instant::now);
-            if let Some(next) = base.checked_add(delta) {
-                cell.set(Some(next));
-            }
+            cell.set(cell.get().saturating_add(delta));
         });
     }
 
-    struct FuzzSleep(Instant);
+    struct FuzzSleep(MonoTime);
 
     impl Future for FuzzSleep {
         type Output = ();
@@ -2970,7 +2933,7 @@ pub(crate) mod fuzz_harness {
         type UdpSocket = ();
         type TcpStream = FuzzMemoryDuplex;
 
-        fn now() -> Instant {
+        fn now() -> MonoTime {
             fuzz_now()
         }
 
@@ -2978,7 +2941,7 @@ pub(crate) mod fuzz_harness {
             UNIX_EPOCH + Duration::from_secs(1_700_000_000)
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
+        fn sleep_until(deadline: MonoTime) -> Self::Sleep {
             FuzzSleep(deadline)
         }
 
@@ -3324,7 +3287,6 @@ pub(crate) mod fuzz_harness {
         drop(sub);
 
         // 2. IdlePoolBucket LRU + expiry invariants.
-        let timeline = Timeline::new(fuzz_now());
         let max_idle = max_idle_per_key.min(6);
         let max_b = max_buckets.clamp(1, 6);
         let limits = IdlePoolLimits {
@@ -3337,11 +3299,10 @@ pub(crate) mod fuzz_harness {
         for &op in idle_ops.iter().take(48) {
             match op {
                 FuzzIdleOp::Push { key, conn } => {
-                    let _evicted = idle_bucket.push(key % 8, conn, timeline.at(fuzz_now()), limits);
+                    let _evicted = idle_bucket.push(key % 8, conn, fuzz_now(), limits);
                 }
                 FuzzIdleOp::Pop { key } => {
-                    let _outcome =
-                        idle_bucket.pop_fresh(&(key % 8), timeline.at(fuzz_now()), timeout);
+                    let _outcome = idle_bucket.pop_fresh(&(key % 8), fuzz_now(), timeout);
                 }
                 FuzzIdleOp::Advance { ms } => {
                     advance_clock(Duration::from_millis(ms.min(120_000)));

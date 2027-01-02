@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use http::Uri;
@@ -563,7 +563,7 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
         // reject enabled=true without TLS.
         let err =
             <SendMode as BuildEngineMode<FakeRuntime>>::build_h3_endpoint(super::H3BuildInputs {
-                clock: crate::clock::LazyMonoClock::for_runtime::<FakeRuntime>(),
+                clock: crate::clock::MonoClock::for_runtime::<FakeRuntime>(),
                 enabled: true,
                 tls: None,
                 local_address: None,
@@ -586,7 +586,7 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
         );
         let local_err = <LocalMode as BuildEngineMode<FakeLocalRuntime>>::build_h3_endpoint(
             super::H3BuildInputs {
-                clock: crate::clock::LazyMonoClock::for_runtime::<FakeLocalRuntime>(),
+                clock: crate::clock::MonoClock::for_runtime::<FakeLocalRuntime>(),
                 enabled: true,
                 tls: None,
                 local_address: None,
@@ -1633,7 +1633,7 @@ fn custom_runtime_supplies_the_default_and_static_fallback() {
         type Mode = SendMode;
         type Sleep = <FakeRuntime as RuntimeCompletion>::Sleep;
 
-        fn now() -> Instant {
+        fn now() -> crate::core::time::MonoTime {
             FakeRuntime::now()
         }
 
@@ -1645,7 +1645,7 @@ fn custom_runtime_supplies_the_default_and_static_fallback() {
             FakeRuntime::sleep(duration)
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
+        fn sleep_until(deadline: crate::core::time::MonoTime) -> Self::Sleep {
             FakeRuntime::sleep_until(deadline)
         }
 
@@ -2879,16 +2879,16 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
                 "HttpEngineBuilder::build() must not eagerly call R::now()"
             );
 
-            // Advancing time before first clock access must anchor all three
-            // components to the same post-advance origin on first resolution.
+            // Advancing time before first clock access must not trigger any
+            // eager anchor read; all components share `R`'s stateless MonoClock.
             rt.advance(Duration::from_secs(3));
             let core_clock = engine.inner.core.clock.clock_for_runtime::<R>();
-            assert_eq!(rt.mono_reads(), reads_before + 1);
+            assert_eq!(rt.mono_reads(), reads_before);
             let pool_clock = engine.inner.core.pool.clock();
             assert_eq!(
                 rt.mono_reads(),
-                reads_before + 1,
-                "pool must reuse the already-anchored LazyMonoClock without re-reading R::now()"
+                reads_before,
+                "pool must share the stateless MonoClock without eagerly reading R::now()"
             );
             core_clock.assert_same_timeline(pool_clock);
 
@@ -2928,8 +2928,8 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
                 None
             );
 
-            // Verify AltSvcCache shares the exact same LazyMonoClock (identical
-            // post-advance MonoTime anchor and runtime-coherent withdrawal).
+            // Verify AltSvcCache shares the exact same MonoClock (identical
+            // runtime MonoTime timeline and runtime-coherent withdrawal).
             #[cfg(all(feature = "http3", feature = "rustls"))]
             {
                 let reads_before_alt = rt.mono_reads();
@@ -2942,7 +2942,7 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
                 assert_eq!(
                     alt_now,
                     core_clock.now(),
-                    "alt_svc_cache must share HttpEngineCore.clock's already-anchored timeline"
+                    "alt_svc_cache must share HttpEngineCore.clock's runtime timeline"
                 );
 
                 let origin =
@@ -3078,11 +3078,9 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
                         max_per_key == 0,
                         "max_per_key={max_per_key} must select the expected Shared/Exclusive endpoint variant"
                     );
-                    // Anchor `HttpEngineCore.clock`, advance virtual time, then
-                    // read the QUIC runtime clock: a separate unshared
-                    // `LazyMonoClock` would anchor at `+7s` and return
-                    // `MonoTime::ZERO`, whereas sharing `HttpEngineCore.clock`
-                    // returns `MonoTime::ZERO + 7s`.
+                    // Advance virtual time, then read the QUIC runtime clock:
+                    // sharing `HttpEngineCore.clock` keeps QUIC aligned with
+                    // `MonoTime::ZERO + 7s`.
                     let core_clock = engine.inner.core.clock.clock_for_runtime::<R>();
                     assert_eq!(core_clock.now(), crate::core::time::MonoTime::ZERO);
                     rt.advance(Duration::from_secs(7));

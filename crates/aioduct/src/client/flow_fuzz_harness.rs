@@ -15,7 +15,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
@@ -38,6 +38,7 @@ use crate::auto_tune::AutoTuneConfig;
 use crate::bandwidth::BandwidthLimiter;
 use crate::cache::HttpCache;
 use crate::cookie::CookieJar;
+use crate::core::time::MonoTime;
 use crate::decompress::AcceptEncoding;
 use crate::digest_fields::{CONTENT_DIGEST, ContentDigestBody};
 use crate::dns::DnsError;
@@ -63,7 +64,6 @@ const DIGEST: HeaderName = HeaderName::from_static("digest");
 // ── Deterministic virtual-clock runtime ──────────────────────────────────────
 
 struct VirtualClockState {
-    base: Instant,
     elapsed_ns: u64,
     next_timer_id: u64,
     timers: BTreeMap<(u64, u64), Waker>,
@@ -80,7 +80,6 @@ struct VirtualClockGuard {
 impl VirtualClockGuard {
     fn enter() -> Self {
         let fresh = VirtualClockState {
-            base: Instant::now(),
             elapsed_ns: 0,
             next_timer_id: 0,
             timers: BTreeMap::new(),
@@ -139,10 +138,10 @@ impl Drop for VirtualClockGuard {
     }
 }
 
-fn virtual_now() -> Instant {
+fn virtual_now() -> MonoTime {
     VIRTUAL_CLOCK.with(|slot| {
-        slot.borrow().as_ref().map_or_else(Instant::now, |state| {
-            state.base + Duration::from_nanos(state.elapsed_ns)
+        slot.borrow().as_ref().map_or(MonoTime::ZERO, |state| {
+            MonoTime::ZERO.saturating_add(Duration::from_nanos(state.elapsed_ns))
         })
     })
 }
@@ -204,7 +203,7 @@ impl RuntimeCompletion for FuzzRuntime {
     type Mode = SendMode;
     type Sleep = VirtualSleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         virtual_now()
     }
 
@@ -232,7 +231,7 @@ impl RuntimeCompletion for FuzzRuntime {
         }
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         Self::sleep(deadline.saturating_duration_since(Self::now()))
     }
 
@@ -297,12 +296,12 @@ fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
 
 fn build_empty_core() -> HttpEngineCore<()> {
     FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
-    let clock = crate::clock::LazyMonoClock::for_runtime::<FuzzRuntime>();
+    let clock = crate::clock::MonoClock::for_runtime::<FuzzRuntime>();
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock.clone());
+    let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock);
     HttpEngineCore {
-        clock: clock.clone(),
-        pool: ConnectionPool::from_lazy_clock(clock.clone()),
+        clock,
+        pool: ConnectionPool::new_with_clock(clock),
         wall_now: FuzzRuntime::system_time,
         fill_random: fuzz_deterministic_random,
         base_url: None,
