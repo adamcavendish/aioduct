@@ -1,14 +1,21 @@
 #![no_main]
 
-use aioduct::__fuzz::client_flow_and_auto_tune::{
-    FuzzAddrKind, FuzzAddrSpec, FuzzAddressFamily, FuzzAutoTuneInput, FuzzBodyHintSpec,
-    FuzzFlowConfig, FuzzFlowMethod, FuzzFlowOp, FuzzProtocolHint, FuzzRedirectBody,
-    FuzzReplayInput, FuzzResolveErrorKind, FuzzResolveInput, FuzzVersionSpec,
-    check_address_family_invariants, check_auto_tune_invariants, check_request_replay_invariants,
-    check_resolve_invariants, run_request_flow_sequence,
-};
+mod auto_tune;
+mod request_flow;
+mod request_replay;
+mod resolve;
+mod virtual_clock;
+
+use aioduct::__fuzz::client_flow_and_auto_tune::FuzzFlowCoreConfig;
 use arbitrary::Unstructured;
+use auto_tune::{
+    FuzzAddrKind, FuzzAddrSpec, FuzzAddressFamily, FuzzAutoTuneInput, FuzzBodyHintSpec,
+    FuzzProtocolHint, FuzzVersionSpec, check_address_family_invariants, check_auto_tune_invariants,
+};
 use libfuzzer_sys::fuzz_target;
+use request_flow::{FuzzFlowMethod, FuzzFlowOp, FuzzRedirectBody, run_request_flow_sequence};
+use request_replay::{FuzzReplayInput, check_request_replay_invariants};
+use resolve::{FuzzResolveErrorKind, FuzzResolveInput, check_resolve_invariants};
 
 const HOSTS: &[&str] = &[
     "origin.example",
@@ -146,7 +153,6 @@ fuzz_target!(|data: &[u8]| {
     }
     let mut u = Unstructured::new(data);
 
-    // 1. AddressFamily invariants
     let family = pick_family(&mut u);
     let addr_count = u.int_in_range(0..=8).unwrap_or(0);
     let mut addrs = Vec::with_capacity(addr_count);
@@ -155,7 +161,6 @@ fuzz_target!(|data: &[u8]| {
     }
     check_address_family_invariants(family, &addrs);
 
-    // 2. AutoTuneConfig + client::auto_tune::select_protocol invariants
     let threshold = match u.int_in_range(0..=5).unwrap_or(0) {
         0 => 0,
         1 => 1,
@@ -196,7 +201,6 @@ fuzz_target!(|data: &[u8]| {
         body_hint,
     });
 
-    // 3. client::resolve invariants
     let resolve_error = match u.int_in_range(0..=5).unwrap_or(0) {
         0 => FuzzResolveErrorKind::None,
         1 => FuzzResolveErrorKind::Unsupported,
@@ -229,8 +233,7 @@ fuzz_target!(|data: &[u8]| {
         sleep_before_answer_ms: u.int_in_range(0..=20).unwrap_or(0),
     });
 
-    // 4. client::request_flow invariants
-    let flow_cfg = FuzzFlowConfig {
+    let flow_cfg = FuzzFlowCoreConfig {
         https_only: u.arbitrary().unwrap_or(false),
         referer: u.arbitrary().unwrap_or(false),
         enable_hsts: u.arbitrary().unwrap_or(false),
@@ -339,7 +342,6 @@ fuzz_target!(|data: &[u8]| {
     }
     run_request_flow_sequence(&flow_cfg, &ops);
 
-    // 5. client::request_replay invariants
     let replay_len = u.int_in_range(0..=32).unwrap_or(0);
     let replay_body = u.bytes(replay_len).unwrap_or(&[]).to_vec();
     let cl_header = match u.int_in_range(0..=3).unwrap_or(0) {

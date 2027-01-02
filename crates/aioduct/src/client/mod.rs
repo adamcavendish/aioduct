@@ -38,9 +38,12 @@ pub(crate) use execute_machine::fuzz_harness as execute_machine_fuzz_harness;
 pub(crate) use replay::AltSvcMisdirected;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use replay::ForbidZeroRtt;
-#[cfg(feature = "__fuzz")]
-#[doc(hidden)]
-pub(crate) mod flow_fuzz_harness;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod flow_core_fuzz_shim;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod flow_ops_fuzz_shim;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod replay_fuzz_shim;
 #[cfg(feature = "__fuzz")]
 pub(crate) use h2_peer_settings::fuzz_harness as h2_peer_settings_fuzz_harness;
 #[cfg(feature = "__fuzz")]

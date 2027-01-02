@@ -449,7 +449,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_client_flow_and_auto_tune"
-path = "fuzz_targets/fuzz_client_flow_and_auto_tune.rs"
+path = "fuzz_targets/fuzz_client_flow_and_auto_tune/main.rs"
 test = false
 doc = false
 bench = false

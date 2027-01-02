@@ -16,17 +16,14 @@ pub(super) const EXPORT_ROOT_FILES: &[&str] = &[
 const NEW_IN_CRATE_FUZZ_SHIM_MAX_LINES: usize = 250;
 
 /// Ratcheted total line ceiling across all non-root `*fuzz*.rs` files under `crates/*/src/`.
-const TOTAL_IN_CRATE_FUZZ_FILE_LINES_BUDGET: usize = 7_869;
+const TOTAL_IN_CRATE_FUZZ_FILE_LINES_BUDGET: usize = 6_773;
 
 /// Legacy in-crate `*fuzz*.rs` files currently exceeding `NEW_IN_CRATE_FUZZ_SHIM_MAX_LINES`.
 /// Entries may only decrease or be removed when migrated under `fuzz/`.
-const LEGACY_IN_CRATE_FUZZ_FILE_BUDGETS: &[(&str, usize)] = &[
-    (
-        "crates/aioduct/src/client/connection_lifecycle/fuzz_harness.rs",
-        3_091,
-    ),
-    ("crates/aioduct/src/client/flow_fuzz_harness.rs", 1_776),
-];
+const LEGACY_IN_CRATE_FUZZ_FILE_BUDGETS: &[(&str, usize)] = &[(
+    "crates/aioduct/src/client/connection_lifecycle/fuzz_harness.rs",
+    3_091,
+)];
 
 /// Ratcheted total line ceiling across all inline `mod fuzz_harness { ... }` blocks
 /// inside production source files.
