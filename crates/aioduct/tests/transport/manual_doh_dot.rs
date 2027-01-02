@@ -1,5 +1,5 @@
 //! Manual integration tests for DoH/DoT — require network access.
-//! Run: cargo test -p aioduct --features tokio,rustls,rustls-ring,doh,dot --test transport -- manual_doh_dot --ignored --nocapture
+//! Run: cargo test -p aioduct --features tokio,rustls,rustls-ring,doh,dot --test integration_transport -- manual_doh_dot --ignored --nocapture
 
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
@@ -11,6 +11,7 @@ fn builder() -> aioduct::HttpEngineBuilder<TokioRuntime, TcpConnector> {
         .timeout(std::time::Duration::from_secs(15))
 }
 
+#[cfg(feature = "doh")]
 #[tokio::test]
 #[ignore]
 async fn doh_cloudflare_resolves_httpbin() {
@@ -37,6 +38,7 @@ async fn doh_cloudflare_resolves_httpbin() {
     println!("[PASS] DoH via Cloudflare (1.1.1.1) resolved httpbin.org successfully");
 }
 
+#[cfg(feature = "doh")]
 #[tokio::test]
 #[ignore]
 async fn doh_google_resolves_httpbin() {
@@ -57,6 +59,7 @@ async fn doh_google_resolves_httpbin() {
     println!("[PASS] DoH via Google (8.8.8.8) resolved httpbin.org successfully");
 }
 
+#[cfg(feature = "dot")]
 #[tokio::test]
 #[ignore]
 async fn dot_cloudflare_resolves_httpbin() {
@@ -77,6 +80,7 @@ async fn dot_cloudflare_resolves_httpbin() {
     println!("[PASS] DoT via Cloudflare (1.1.1.1) resolved httpbin.org successfully");
 }
 
+#[cfg(feature = "dot")]
 #[tokio::test]
 #[ignore]
 async fn dot_google_resolves_httpbin() {

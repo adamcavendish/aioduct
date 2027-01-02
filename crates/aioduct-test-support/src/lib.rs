@@ -4,6 +4,57 @@ pub mod proxy_incoming_multipart;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tcp_race;
 
+/// Dedicated background Tokio `current_thread` host for loopback test servers.
+///
+/// Always bind and hold `LoopbackThread` **outside** the client runtime's
+/// `block_on(...)` scope so `Drop` joins the server thread after the client
+/// drops rather than blocking a single-threaded client executor (`compio` /
+/// `smol`).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct LoopbackThread {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LoopbackThread {
+    pub fn spawn<T: Send + 'static>(
+        server: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> (Self, T) {
+        let (ready, started) = std::sync::mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build loopback server runtime")
+                .block_on(async move {
+                    let info = server.await;
+                    let _ = ready.send(info);
+                    let _ = stopped.await;
+                });
+        });
+        let info = started.recv().expect("loopback server startup info");
+        (
+            Self {
+                stop: Some(stop),
+                thread: Some(thread),
+            },
+            info,
+        )
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for LoopbackThread {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Generates a fresh password for a loopback authentication test.
 pub fn random_password() -> String {
     let mut secret = [0u8; 16];

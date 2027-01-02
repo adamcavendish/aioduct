@@ -1069,6 +1069,136 @@ macro_rules! http2_config_contract {
                             .is_ok()
                     );
                 }
+
+                #[test]
+                fn h2_concurrent_requests() {
+                    use std::convert::Infallible;
+                    use std::sync::Arc;
+                    use std::sync::atomic::{AtomicU32, Ordering};
+
+                    use aioduct_test_server::h2::h2_server_with;
+                    use aioduct_test_support::LoopbackThread;
+                    use bytes::Bytes;
+                    use futures_util::future::join_all;
+                    use http_body_util::Full;
+                    use hyper::Response;
+
+                    let request_count = Arc::new(AtomicU32::new(0));
+                    let count_clone = Arc::clone(&request_count);
+                    let (_server, (addr, _counter)) = LoopbackThread::spawn(h2_server_with(
+                        move |_req| {
+                            let count = Arc::clone(&count_clone);
+                            async move {
+                                count.fetch_add(1, Ordering::SeqCst);
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("h2 ok"))))
+                            }
+                        },
+                    ));
+
+                    $runtime::block_on(async {
+                        let client = Client::builder().build().unwrap();
+                        let url = format!("http://{addr}/");
+                        let bodies = join_all((0..20).map(|_| {
+                            let client = client.clone();
+                            let url = url.clone();
+                            async move {
+                                let resp = client
+                                    .get(&url)
+                                    .unwrap()
+                                    .h2c_prior_knowledge()
+                                    .send()
+                                    .await
+                                    .unwrap();
+                                assert_eq!(resp.status(), StatusCode::OK);
+                                resp.text().await.unwrap()
+                            }
+                        }))
+                        .await;
+                        for body in bodies {
+                            assert_eq!(body, "h2 ok");
+                        }
+                    })
+                    .unwrap();
+
+                    assert_eq!(request_count.load(Ordering::SeqCst), 20);
+                }
+
+                #[test]
+                fn h2_post_with_body() {
+                    use std::convert::Infallible;
+
+                    use aioduct_test_server::h2::h2_server_with;
+                    use aioduct_test_support::LoopbackThread;
+                    use bytes::Bytes;
+                    use http_body_util::{BodyExt, Full};
+                    use hyper::Response;
+
+                    let (_server, (addr, _counter)) = LoopbackThread::spawn(h2_server_with(
+                        |req| async move {
+                            assert_eq!(req.method(), "POST");
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
+                                body.to_vec(),
+                            ))))
+                        },
+                    ));
+
+                    $runtime::block_on(async {
+                        let client = Client::builder().build().unwrap();
+                        let resp = client
+                            .post(&format!("http://{addr}/"))
+                            .unwrap()
+                            .h2c_prior_knowledge()
+                            .body("h2 body data")
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().await.unwrap(), "h2 body data");
+                    })
+                    .unwrap();
+                }
+
+                // H2ConnectGuard should clean up connecting_h2 state when connection fails,
+                // allowing subsequent requests to succeed instead of deadlocking.
+                #[test]
+                fn h2_connect_guard_cleans_up_on_failure() {
+                    use std::convert::Infallible;
+
+                    use aioduct_test_server::h2::h2_server_with;
+                    use aioduct_test_support::LoopbackThread;
+                    use bytes::Bytes;
+                    use http_body_util::Full;
+                    use hyper::Response;
+
+                    let (_server, (addr, _counter)) = LoopbackThread::spawn(h2_server_with(
+                        |_req| async {
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
+                        },
+                    ));
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .timeout(Duration::from_secs(2))
+                            .build()
+                            .unwrap();
+
+                        let bad_result = client.get("http://127.0.0.1:1/").unwrap().send().await;
+                        assert!(bad_result.is_err(), "connection to port 1 should fail");
+
+                        let resp = client
+                            .get(&format!("http://{addr}/"))
+                            .unwrap()
+                            .h2c_prior_knowledge()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().await.unwrap(), "ok");
+                    })
+                    .unwrap();
+                }
             }
         }
     };
