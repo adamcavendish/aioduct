@@ -1,4 +1,5 @@
-use std::net::SocketAddr;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::time::Duration;
 
 use aioduct::dns::{DnsConfig, LookupSource, NameServer};
@@ -65,6 +66,20 @@ fn dns_config(server: SocketAddr) -> DnsConfig {
         .with_attempts(1)
 }
 
+fn dual_stack_tcp_listeners() -> (StdTcpListener, StdTcpListener) {
+    let mut busy = Vec::new();
+    for _ in 0..64 {
+        let v4 = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = v4.local_addr().unwrap().port();
+        match StdTcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+            Ok(v6) => return (v4, v6),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => busy.push(v4),
+            Err(err) => panic!("failed to bind IPv6 TCP listener on port {port}: {err}"),
+        }
+    }
+    panic!("failed to reserve a dual-stack TCP port after 64 attempts");
+}
+
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 macro_rules! dns_contract_suite {
     ($name:ident, $runtime:ident, $client:ident) => {
@@ -90,14 +105,18 @@ macro_rules! dns_contract_suite {
                     ServiceBindingQuery, ServiceEndpoint, StaticResolver, SystemResolver,
                 };
                 use aioduct_test_server::h1::{H1Server, hello};
+                use aioduct_test_server::h2::h2_server_on_listener;
+                use aioduct_test_server::peer_runtime as peers;
                 use futures_util::StreamExt;
+                use futures_util::future::join_all;
                 use http::StatusCode;
 
                 use super::super::super::{
                     MockDnsServer, MockRecord, MockReply, RCODE_BADVERS, RCODE_FORMERR,
                     RCODE_SERVFAIL, ReplyGate, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_HTTPS,
                     TYPE_SVCB, TransportKind, assert_spoof_oracle, dns_config,
-                    encode_alpn_param_value, encode_svc_param_wire, endpoint_query,
+                    dual_stack_tcp_listeners, encode_alpn_param_value, encode_svc_param_wire,
+                    endpoint_query,
                 };
 
                 #[test]
@@ -1057,6 +1076,140 @@ macro_rules! dns_contract_suite {
                             withdrawn,
                             "corroborated NXDOMAIN refresh must withdraw LB endpoints within 4s"
                         );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn http_client_real_dns_rolling_dual_stack_endpoints_under_concurrency() {
+                    let (std_v4, std_v6) = dual_stack_tcp_listeners();
+                    std_v4.set_nonblocking(true).unwrap();
+                    std_v6.set_nonblocking(true).unwrap();
+                    let (v4_addr, v4_counter, v6_addr, v6_counter) = peers().block_on(async {
+                        let v4_listener = tokio::net::TcpListener::from_std(std_v4).unwrap();
+                        let v6_listener = tokio::net::TcpListener::from_std(std_v6).unwrap();
+                        let (v4_addr, v4_counter) =
+                            h2_server_on_listener(v4_listener, hello).await;
+                        let (v6_addr, v6_counter) =
+                            h2_server_on_listener(v6_listener, hello).await;
+                        (v4_addr, v4_counter, v6_addr, v6_counter)
+                    });
+                    assert_eq!(v4_addr.port(), v6_addr.port());
+                    let port = v4_addr.port();
+
+                    let phase = Arc::new(AtomicUsize::new(0));
+                    let phase_for_dns = Arc::clone(&phase);
+                    let dns = MockDnsServer::spawn(move |q| {
+                        let current = phase_for_dns.load(Ordering::SeqCst);
+                        match (q.qname_lower.as_str(), q.qtype, current) {
+                            ("rolling.dns.test.", TYPE_A, 0 | 1) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "rolling.dns.test.".to_owned(),
+                                    ttl: 0,
+                                    ip: Ipv4Addr::LOCALHOST,
+                                }])
+                            }
+                            ("rolling.dns.test.", TYPE_A, _) => {
+                                MockReply::nodata_with_soa("dns.test.", 0)
+                            }
+                            ("rolling.dns.test.", TYPE_AAAA, 1 | 2) => {
+                                MockReply::noerror(vec![MockRecord::Aaaa {
+                                    name: "rolling.dns.test.".to_owned(),
+                                    ttl: 0,
+                                    ip: Ipv6Addr::LOCALHOST,
+                                }])
+                            }
+                            ("rolling.dns.test.", TYPE_AAAA, _) => {
+                                MockReply::nodata_with_soa("dns.test.", 0)
+                            }
+                            _ => MockReply::nxdomain_with_soa("dns.test.", 60),
+                        }
+                    });
+
+                    let cfg = dns_config(dns.addr()).with_cache_max_entries(0);
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .dns(cfg)
+                            .client_side_load_balancing(
+                                ClientSideLoadBalancingConfig::default()
+                                    .min_refresh_interval(Duration::from_millis(25))
+                                    .refresh_interval(Duration::from_millis(25))
+                                    .max_stale(Duration::from_secs(5)),
+                            )
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let send_wave = |tag: &'static str, round: usize| {
+                            let client = &client;
+                            async move {
+                                join_all((0..8).map(|idx| async move {
+                                    let resp = client
+                                        .get(&format!(
+                                            "http://rolling.dns.test:{port}/{tag}/{round}/{idx}"
+                                        ))
+                                        .unwrap()
+                                        .h2c_prior_knowledge()
+                                        .send()
+                                        .await
+                                        .unwrap();
+                                    assert_eq!(resp.status(), StatusCode::OK);
+                                    let remote = resp.remote_addr().unwrap();
+                                    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+                                    remote
+                                }))
+                                .await
+                            }
+                        };
+
+                        // Phase 0: A-only view serves all concurrent requests on IPv4.
+                        let wave0 = send_wave("p0", 0).await;
+                        assert!(wave0.iter().all(|&addr| addr == v4_addr));
+                        assert_eq!(v6_counter.requests(), 0);
+
+                        // Phase 1: Expand to A + AAAA; wait for live DNS refresh so both
+                        // backends serve concurrent traffic.
+                        phase.store(1, Ordering::SeqCst);
+                        let mut saw_both = false;
+                        let expand_deadline = Instant::now() + Duration::from_secs(3);
+                        let mut round = 0usize;
+                        while Instant::now() < expand_deadline {
+                            $runtime::sleep(Duration::from_millis(15)).await;
+                            let remotes = send_wave("p1", round).await;
+                            round += 1;
+                            if remotes.contains(&v4_addr) && remotes.contains(&v6_addr) {
+                                saw_both = true;
+                                break;
+                            }
+                        }
+                        assert!(
+                            saw_both,
+                            "expected live DNS expansion to distribute traffic across IPv4 and IPv6"
+                        );
+
+                        // Phase 2: Withdraw A (NODATA) and keep AAAA; wait for traffic to
+                        // drain completely onto IPv6.
+                        phase.store(2, Ordering::SeqCst);
+                        let mut migrated_to_v6 = false;
+                        let drain_deadline = Instant::now() + Duration::from_secs(3);
+                        let mut round = 0usize;
+                        while Instant::now() < drain_deadline {
+                            $runtime::sleep(Duration::from_millis(15)).await;
+                            let remotes = send_wave("p2", round).await;
+                            round += 1;
+                            if remotes.iter().all(|&addr| addr == v6_addr) {
+                                migrated_to_v6 = true;
+                                break;
+                            }
+                        }
+                        assert!(
+                            migrated_to_v6,
+                            "expected live DNS A withdrawal to drain traffic 100% onto IPv6"
+                        );
+                        assert!(v4_counter.requests() >= 8);
+                        assert!(v6_counter.requests() >= 8);
+                        assert_eq!(client.pool_stats().waiters, 0);
                     })
                     .unwrap();
                 }
