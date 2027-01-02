@@ -147,14 +147,24 @@ fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
     Ok(())
 }
 
-pub(super) fn build_empty_core<R: RuntimeCompletion>() -> HttpEngineCore<()> {
-    FUZZ_RNG.with(|cell| cell.set(SplitMix64::new(FUZZ_ENTROPY_SEED)));
+pub(super) fn build_empty_core<R: RuntimeCompletion, B: 'static>(
+    no_reuse: bool,
+    without_reaper: bool,
+    seed: u64,
+) -> HttpEngineCore<B> {
+    FUZZ_RNG.with(|cell| cell.set(SplitMix64::new(seed)));
     let clock = crate::clock::MonoClock::for_runtime::<R>();
+    let pool = ConnectionPool::new_with_clock(clock);
+    let pool = if without_reaper {
+        pool.without_reaper()
+    } else {
+        pool
+    };
     #[cfg(all(feature = "http3", feature = "rustls"))]
     let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock);
     HttpEngineCore {
         clock,
-        pool: ConnectionPool::new_with_clock(clock),
+        pool,
         wall_now: R::system_time,
         fill_random: fuzz_deterministic_random,
         base_url: None,
@@ -175,7 +185,7 @@ pub(super) fn build_empty_core<R: RuntimeCompletion>() -> HttpEngineCore<()> {
         https_only: false,
         https_service_binding: true,
         referer: false,
-        no_connection_reuse: false,
+        no_connection_reuse: no_reuse,
         tcp_fast_open: false,
         accept_encoding: AcceptEncoding::default(),
         accept_encoding_header: None,

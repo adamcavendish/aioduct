@@ -1,11 +1,18 @@
 #![no_main]
 
-use aioduct::__fuzz::client_connection_lifecycle::{
-    FuzzDeadlineOp, FuzzDurationSpec, FuzzH1ConnMode, FuzzH1Frame, FuzzH1PollOp,
-    FuzzLifecycleErrorKind, FuzzLifecycleOp, FuzzReplayReason, run_connection_deadline_sequence,
-    run_h1_body_lifecycle_sequence, run_h1_wire_lifecycle_scenario, run_lifecycle_helpers_sequence,
-};
+mod deadline;
+mod h1_lifecycle;
+mod helpers;
+mod virtual_clock;
+
+use aioduct::__fuzz::client_connection_lifecycle::FuzzReplayReason;
 use arbitrary::Unstructured;
+use deadline::{FuzzDeadlineOp, FuzzDurationSpec, run_connection_deadline_sequence};
+use h1_lifecycle::{
+    FuzzH1ConnMode, FuzzH1Frame, FuzzH1PollOp, run_h1_body_lifecycle_sequence,
+    run_h1_wire_lifecycle_scenario,
+};
+use helpers::{FuzzLifecycleErrorKind, FuzzLifecycleOp, run_lifecycle_helpers_sequence};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_INPUT_LEN: usize = 8192;
@@ -140,7 +147,6 @@ fuzz_target!(|data: &[u8]| {
 
     match mode {
         0 => {
-            // Track A: connection_deadline.rs state machine & overflow/expiry invariants.
             let connect = pick_duration_spec(&mut u);
             let total = pick_duration_spec(&mut u);
             let initial_fb = pick_duration_spec(&mut u);
@@ -196,7 +202,6 @@ fuzz_target!(|data: &[u8]| {
             run_connection_deadline_sequence(connect, total, initial_fb, &ops);
         }
         1 => {
-            // Track B: H1Body / H1Terminal / SendH1Returns / LocalH1Returns scripted frames.
             let local_mode = u.arbitrary().unwrap_or(false);
             let conn_mode = match u.int_in_range(0..=5).unwrap_or(0) {
                 0 => FuzzH1ConnMode::Ready,
@@ -243,7 +248,6 @@ fuzz_target!(|data: &[u8]| {
             );
         }
         2 => {
-            // Track B: H1Body wrapping real Hyper HTTP/1.1 wire responses.
             let response_kind = u.arbitrary().unwrap_or(0);
             let wait_for_ready_on_eof = u.arbitrary().unwrap_or(false);
             let drop_after_first_frame = u.arbitrary().unwrap_or(false);
@@ -258,7 +262,6 @@ fuzz_target!(|data: &[u8]| {
             );
         }
         _ => {
-            // Track C: observation, H2Recovery, error classifiers, target prep, and mux sharing.
             let interest_bits = u.arbitrary().unwrap_or(3);
             let op_count = u.int_in_range(1..=24).unwrap_or(8);
             let mut ops = Vec::with_capacity(op_count);

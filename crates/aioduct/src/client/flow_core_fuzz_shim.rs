@@ -68,7 +68,7 @@ impl FuzzFlowCore {
         client_side_load_balancing: bool,
         resolver: Option<Arc<dyn Resolve>>,
     ) -> Self {
-        let mut core = build_empty_core::<R>();
+        let mut core = build_empty_core::<R, ()>(false, false, 0xF100_F022_0000_0001);
         core.address_family = address_family;
         core.client_side_load_balancing = client_side_load_balancing;
         core.resolver = resolver;
@@ -79,7 +79,7 @@ impl FuzzFlowCore {
     pub fn for_flow<R: RuntimeCompletion<Mode = SendMode> + RuntimePoll>(
         cfg: &FuzzFlowCoreConfig,
     ) -> Self {
-        let mut core = build_empty_core::<R>();
+        let mut core = build_empty_core::<R, ()>(false, false, 0xF100_F022_0000_0001);
         core.https_only = cfg.https_only;
         core.referer = cfg.referer;
         core.client_side_load_balancing = cfg.client_side_load_balancing;

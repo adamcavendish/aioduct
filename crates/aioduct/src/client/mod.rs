@@ -28,9 +28,12 @@ mod tcp_dial;
 
 pub use builder::HttpEngineBuilder;
 pub(crate) use connection_deadline::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
-#[cfg(feature = "__fuzz")]
-pub(crate) use connection_lifecycle::fuzz_harness as connection_lifecycle_fuzz_harness;
 pub(crate) use connection_lifecycle::{H1Body, LocalH1Returns, SendH1Returns};
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) use connection_lifecycle::{
+    conn_fuzz_shim, deadline_fuzz_shim, h1_fuzz_shim, helpers_fuzz_shim, mock_io_fuzz_shim,
+    observe_fuzz_shim,
+};
 #[cfg(feature = "__fuzz")]
 pub(crate) use dispatch_machine::fuzz_harness as dispatch_machine_fuzz_harness;
 pub(crate) use dyn_io::DynIoLocal;
