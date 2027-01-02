@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use aioduct::{AioductError, RuntimeCompletion};
+use aioduct::{AioductError, ProxyConfig, RuntimeCompletion};
 use aioduct_test_server::ConnectionCounter;
 use futures_channel::oneshot as futures_oneshot;
 use http::StatusCode;
@@ -419,8 +419,8 @@ macro_rules! http1_contract {
                 use http_body_util::Empty;
 
                 use super::super::super::{
-                    RawScriptedPeer, RuntimeCompletion, WireInspectorPeer, assert_clean_response,
-                    assert_invalid_header,
+                    AioductError, ProxyConfig, RawScriptedPeer, RuntimeCompletion,
+                    WireInspectorPeer, assert_clean_response, assert_invalid_header,
                 };
 
                 //= references/rfc/rfc9112.txt#section-6.3
@@ -822,6 +822,124 @@ macro_rules! http1_contract {
                         peer.connections(),
                         0,
                         "rejected outbound framing requests must never open a TCP connection"
+                    );
+                }
+
+                #[test]
+                fn url_crlf_and_control_chars_rejected_before_wire_with_and_without_base_url() {
+                    let peer = WireInspectorPeer::spawn();
+                    let base = peer.url("/v1/");
+                    let redirect_peer = RawScriptedPeer::spawn_first_then_followup(
+                        b"HTTP/1.1 302 Found\r\n\
+                          Location: /a\tb\r\n\
+                          Content-Length: 0\r\n\
+                          \r\n",
+                        b"HTTP/1.1 200 OK\r\n\
+                          Content-Length: 2\r\n\
+                          \r\n\
+                          ok",
+                    );
+                    let redirect_url = redirect_peer.url("/start");
+
+                    $runtime::block_on(async {
+                        // 1. base_url rejects raw CR/LF/HTAB/NUL/DEL before WHATWG stripping.
+                        for bad_base in [
+                            "http://ex\r\nample.com/v1/",
+                            "http://example.com/v1\t/",
+                            "http://example.com/v1\0/",
+                        ] {
+                            let err = Client::builder().base_url(bad_base).unwrap_err();
+                            assert!(
+                                matches!(err, AioductError::InvalidUrl(_)),
+                                "expected InvalidUrl for base_url {bad_base:?}, got {err:?}"
+                            );
+                        }
+
+                        // 2. Direct requests (without base_url) reject control chars before any TCP connect.
+                        let direct = Client::builder()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        for bad_direct in [
+                            peer.url("/a\r\nX-Injected: 1"),
+                            peer.url("/a\tb"),
+                            peer.url("/a\0b"),
+                        ] {
+                            let err = direct.get(&bad_direct).unwrap_err();
+                            assert!(
+                                matches!(err, AioductError::InvalidUrl(_)),
+                                "expected InvalidUrl for direct URL {bad_direct:?}, got {err:?}"
+                            );
+                        }
+
+                        // 3. Requests with base_url reject control chars in relative & absolute overrides.
+                        let with_base = Client::builder()
+                            .base_url(&base)
+                            .unwrap()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        for bad_rel in [
+                            "/a\r\nX-Injected: 1",
+                            "items\tb",
+                            "items\0b",
+                            "http://ex\r\nample.com/override",
+                            "http://ex\tample.com/override",
+                        ] {
+                            let err = with_base.get(bad_rel).unwrap_err();
+                            assert!(
+                                matches!(err, AioductError::InvalidUrl(_)),
+                                "expected InvalidUrl for base_url request {bad_rel:?}, got {err:?}"
+                            );
+                        }
+
+                        // 4. Proxied requests (HTTP forward proxy) also reject control-char URLs
+                        //    before opening a TCP connection to the proxy.
+                        let proxied = Client::builder()
+                            .proxy(ProxyConfig::http(&peer.url("")).unwrap())
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        for bad_proxied in [
+                            "http://example.com/a\r\nX-Injected: 1",
+                            "http://ex\r\nample.com/path",
+                            "http://example.com/a\tb",
+                            "https://example.com/a\0b",
+                        ] {
+                            let err = proxied.get(bad_proxied).unwrap_err();
+                            assert!(
+                                matches!(err, AioductError::InvalidUrl(_)),
+                                "expected InvalidUrl for proxied URL {bad_proxied:?}, got {err:?}"
+                            );
+                        }
+
+                        // 5. Redirect Location containing an embedded HTAB is rejected instead of
+                        //    being silently stripped by WHATWG url::Url::join.
+                        let err = direct
+                            .get(&redirect_url)
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            matches!(
+                                err.inner().unwrap_or(&err),
+                                AioductError::InvalidUrl(_)
+                            ),
+                            "expected InvalidUrl for Location with embedded HTAB, got {err:?}"
+                        );
+                    })
+                    .unwrap();
+
+                    assert_eq!(
+                        peer.connections(),
+                        0,
+                        "rejected CRLF/control-char URLs must never open a TCP connection"
+                    );
+                    assert_eq!(
+                        redirect_peer.requests(),
+                        1,
+                        "redirect with embedded HTAB in Location must fail before following"
                     );
                 }
 

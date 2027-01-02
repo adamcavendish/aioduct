@@ -1562,6 +1562,90 @@ macro_rules! tls_contract {
                 }
 
                 #[test]
+                fn hsts_trailing_dot_symmetry_and_max_age_zero_eviction() {
+                    let origin = TlsOriginFixture::spawn_with_options(
+                        vec!["hsts-dot-a.test".into(), "hsts-dot-b.test".into()],
+                        vec![b"http/1.1".to_vec()],
+                        false,
+                        false,
+                        |req| match req.path.as_str() {
+                            "/set" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("strict-transport-security", "max-age=3600")
+                                .body(Full::new(Bytes::from_static(b"hsts-set")))
+                                .unwrap(),
+                            "/clear" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("strict-transport-security", "max-age=0")
+                                .body(Full::new(Bytes::from_static(b"hsts-clear")))
+                                .unwrap(),
+                            _ => Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"https-upgraded")))
+                                .unwrap(),
+                        },
+                    );
+                    let addr = origin.addr;
+                    let port = addr.port();
+
+                    $runtime::block_on(async {
+                        let hsts = HstsStore::for_runtime();
+                        let client = Client::builder()
+                            .add_root_certificates(&[origin.ca_certificate()])
+                            .hsts(hsts.clone())
+                            .resolver(
+                                move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) },
+                            )
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        // Exercise both directions:
+                        // - Store without trailing dot -> HTTP request WITH trailing dot upgrades
+                        //   and max-age=0 via trailing-dot spelling evicts both.
+                        // - Store WITH trailing dot -> HTTP request without trailing dot upgrades
+                        //   and max-age=0 via non-trailing-dot spelling evicts both.
+                        for (store_host, opposite_host) in [
+                            ("hsts-dot-a.test", "hsts-dot-a.test."),
+                            ("hsts-dot-b.test.", "hsts-dot-b.test"),
+                        ] {
+                            let resp = client
+                                .get(&format!("https://{store_host}:{port}/set"))
+                                .unwrap()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            assert_eq!(resp.text().await.unwrap(), "hsts-set");
+
+                            let upgraded = client
+                                .get(&format!("http://{opposite_host}:{port}/check"))
+                                .unwrap()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(upgraded.status(), StatusCode::OK);
+                            assert_eq!(upgraded.url().scheme_str(), Some("https"));
+                            assert_eq!(upgraded.text().await.unwrap(), "https-upgraded");
+
+                            let clear = client
+                                .get(&format!("https://{opposite_host}:{port}/clear"))
+                                .unwrap()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(clear.status(), StatusCode::OK);
+                            assert_eq!(clear.text().await.unwrap(), "hsts-clear");
+                            assert!(!hsts.should_upgrade(store_host));
+                            assert!(!hsts.should_upgrade(opposite_host));
+                        }
+                    })
+                    .unwrap();
+
+                    assert_eq!(origin.request_count(), 6);
+                }
+
+                #[test]
                 fn https_keepalive_reuses_single_tls_connection() {
                     let origin = TlsOriginFixture::spawn_h1();
 

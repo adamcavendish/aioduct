@@ -4,6 +4,8 @@ use std::path::Path;
 use aioduct::Response;
 use http::StatusCode;
 
+use crate::download::filename::from_url_with_fallback;
+
 fn version_string(v: http::Version) -> &'static str {
     match v {
         http::Version::HTTP_09 => "0.9",
@@ -86,22 +88,7 @@ pub fn print_write_out(fmt: &str, status: http::StatusCode) {
 }
 
 pub fn filename_from_url(url: &str) -> String {
-    let path = url
-        .split('?')
-        .next()
-        .unwrap_or(url)
-        .split('#')
-        .next()
-        .unwrap_or(url);
-
-    let name = path.rsplit('/').next().unwrap_or("output");
-    let name = name.trim();
-
-    if name.is_empty() {
-        "output".to_string()
-    } else {
-        name.to_string()
-    }
+    from_url_with_fallback(url, "output")
 }
 
 fn atty_stdout() -> bool {
@@ -120,6 +107,34 @@ mod tests {
         );
         assert_eq!(filename_from_url("https://example.com/"), "output");
         assert_eq!(filename_from_url("https://example.com/dl?v=1"), "dl");
+    }
+
+    #[test]
+    fn filename_from_url_sanitizes_traversal_colons_reserved_and_controls() {
+        assert_eq!(filename_from_url("https://example.com"), "output");
+        assert_eq!(filename_from_url("https://example.com:8080"), "output");
+        assert_eq!(
+            filename_from_url("https://example.com:8080?v=1#top"),
+            "output"
+        );
+        assert_eq!(
+            filename_from_url("https://example.com/C:evil.txt"),
+            "C_evil.txt"
+        );
+        assert_eq!(filename_from_url("https://example.com/foo:bar"), "foo_bar");
+        assert_eq!(filename_from_url("https://example.com/.."), "output");
+        assert_eq!(filename_from_url("https://example.com/."), "output");
+        assert_eq!(
+            filename_from_url("https://example.com/dir\\..\\evil.txt"),
+            "evil.txt"
+        );
+        assert_eq!(filename_from_url("https://example.com/CON.txt"), "_CON.txt");
+        assert_eq!(filename_from_url("https://example.com/NUL"), "_NUL");
+        assert_eq!(
+            filename_from_url("https://example.com/a\0b\r\nc.txt"),
+            "a_b__c.txt"
+        );
+        assert_eq!(filename_from_url("https://example.com/\0..\0"), "output");
     }
 
     #[test]

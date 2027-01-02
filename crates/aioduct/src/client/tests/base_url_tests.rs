@@ -1,3 +1,5 @@
+use crate::error::AioductError;
+
 use super::{extract_fragment, resolve_request_url};
 
 fn join(base: &str, input: &str) -> String {
@@ -105,6 +107,37 @@ fn invalid_relative_against_base_is_an_error() {
 }
 
 #[test]
+fn resolve_request_url_rejects_ascii_control_chars_with_and_without_base() {
+    let base = url::Url::parse("https://api.example.com/v1/").unwrap();
+    for bad in [
+        "/a\r\nX-Injected: 1",
+        "/a\nb",
+        "/a\rb",
+        "/a\tb",
+        "/a\0b",
+        "/a\x1fb",
+        "/a\x7fb",
+        "http://ex\r\nample.com/path",
+        "https://ex\tample.com/path",
+    ] {
+        assert!(
+            matches!(
+                resolve_request_url(Some(&base), bad),
+                Err(AioductError::InvalidUrl(_))
+            ),
+            "with base_url, expected InvalidUrl for {bad:?}"
+        );
+        assert!(
+            matches!(
+                resolve_request_url(None, bad),
+                Err(AioductError::InvalidUrl(_))
+            ),
+            "without base_url, expected InvalidUrl for {bad:?}"
+        );
+    }
+}
+
+#[test]
 fn extract_fragment_matches_url_parser_across_edge_cases() {
     let cases = [
         ("http://example.com/path", None),
@@ -132,6 +165,7 @@ fn extract_fragment_matches_url_parser_across_edge_cases() {
 
 mod builder_validation {
     use crate::client::HttpEngineSend;
+    use crate::error::AioductError;
     use crate::runtime::fake::{FakeRuntime, NoopSendConnector};
 
     #[test]
@@ -147,6 +181,24 @@ mod builder_validation {
         let result =
             HttpEngineSend::<FakeRuntime, NoopSendConnector>::builder().base_url("http://");
         assert!(result.is_err(), "hostless base_url should be rejected");
+    }
+
+    #[test]
+    fn rejects_ascii_control_chars_in_base_url() {
+        for bad in [
+            "https://ex\r\nample.com/",
+            "https://example.com/\r\nX-Injected: 1",
+            "https://example.com/v1\t/",
+            "https://example.com/v1\0/",
+            "https://example.com/v1\x1f/",
+            "https://example.com/v1\x7f/",
+        ] {
+            let result = HttpEngineSend::<FakeRuntime, NoopSendConnector>::builder().base_url(bad);
+            assert!(
+                matches!(result, Err(AioductError::InvalidUrl(_))),
+                "expected InvalidUrl for base_url {bad:?}"
+            );
+        }
     }
 
     #[test]

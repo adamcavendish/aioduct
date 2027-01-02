@@ -379,6 +379,17 @@ pub(crate) fn resolve_redirect(
     base.authority()
         .ok_or_else(|| AioductError::InvalidUrl("missing authority in base".into()))?;
 
+    // Strip RFC 9112 §5.1 optional whitespace symmetrically around the Location
+    // field value, then reject any remaining ASCII control characters (including
+    // CR, LF, embedded HTAB, NUL, DEL) before invoking `url::Url::join`, which
+    // otherwise silently strips `\r`, `\n`, and `\t` per WHATWG URL parsing.
+    let location = location.trim_matches([' ', '\t']);
+    if location.bytes().any(|b| b.is_ascii_control()) {
+        return Err(AioductError::InvalidUrl(
+            "invalid redirect URL: must not contain ASCII control characters".into(),
+        ));
+    }
+
     //= references/rfc/rfc9110.txt#section-4.2.4
     //# Before making use of an "http" or "https" URI reference received from
     //# an untrusted source, a recipient SHOULD parse for userinfo and treat
@@ -856,6 +867,43 @@ mod tests {
         let ipv6_base: Uri = "http://[0:0:0:0:0:0:0:1]:8080/start".parse().unwrap();
         let (ipv6_next, _) = resolve_redirect(&ipv6_base, "/next", None).unwrap();
         assert!(same_origin(&ipv6_base, &ipv6_next));
+    }
+
+    #[test]
+    fn resolve_redirect_rejects_ascii_control_characters() {
+        let base: Uri = "https://origin.example/dir/page".parse().unwrap();
+        for location in [
+            "/a\r\nX-Injected: 1",
+            "/a\nb",
+            "/a\rb",
+            "/a\tb",
+            "/a\0b",
+            "/a\x1fb",
+            "/a\x7fb",
+            "https://ex\r\nample.com/next",
+            "https://ex\tample.com/next",
+            "\r\nhttps://origin.example/next",
+            "https://origin.example/next\r\n",
+        ] {
+            let err = resolve_redirect(&base, location, None).unwrap_err();
+            assert!(
+                matches!(err, AioductError::InvalidUrl(_)),
+                "expected InvalidUrl for {location:?}, got {err:?}"
+            );
+        }
+
+        // RFC 9112 §5.1 surrounding OWS (SP / HTAB) is accepted symmetrically.
+        for ows_location in [
+            " https://origin.example/next ",
+            "\thttps://origin.example/next\t",
+            " \t/relative/next\t ",
+        ] {
+            let (resolved, _) = resolve_redirect(&base, ows_location, None).unwrap();
+            assert!(
+                resolved.path().ends_with("/next"),
+                "expected OWS-trimmed Location to resolve: {ows_location:?} -> {resolved}"
+            );
+        }
     }
 
     #[test]

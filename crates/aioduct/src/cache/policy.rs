@@ -261,7 +261,7 @@ pub(super) fn same_origin(a: &Uri, b: &Uri) -> bool {
 /// target URI and return it only if its RFC 9110 §4.3.1 origin matches `base`.
 pub(super) fn resolve_same_origin_invalidation_uri(base: &Uri, reference: &str) -> Option<Uri> {
     let reference = reference.trim_matches([' ', '\t']);
-    if reference.is_empty() {
+    if reference.is_empty() || reference.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
     let base_url = url::Url::parse(&base.to_string()).ok()?;

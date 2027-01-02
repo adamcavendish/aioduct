@@ -285,10 +285,10 @@ pub(crate) fn encode_connect_request(
     proxy: &ProxyConfig,
     target: &str,
 ) -> Result<Vec<u8>, ProxyError> {
-    if target.is_empty() || target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if target.is_empty() || target.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
         return Err(ProxyError::InvalidUrl {
             message:
-                "HTTP CONNECT target must be a non-empty authority without whitespace or control characters"
+                "HTTP CONNECT target must be a non-empty ASCII authority without whitespace or control characters"
                     .to_owned(),
         });
     }
@@ -560,7 +560,7 @@ pub(crate) mod fuzz_harness {
             }
         }
 
-        let target_invalid = target.is_empty() || target.bytes().any(|b| b <= 0x20 || b == 0x7f);
+        let target_invalid = target.is_empty() || target.bytes().any(|b| b <= 0x20 || b >= 0x7f);
         let auth_invalid = proxy
             .auth
             .as_ref()
@@ -1039,7 +1039,9 @@ mod tests {
             "origin.example:443\r\nX-Injected: 1",
             "origin.example:443\n",
             "origin.example:443\t",
+            "origin.example:443\0",
             "origin.example:443\x7f",
+            "origin.\u{00e9}xample:443",
         ] {
             assert!(
                 matches!(

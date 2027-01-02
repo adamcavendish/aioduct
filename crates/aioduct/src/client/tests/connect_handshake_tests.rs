@@ -5,7 +5,9 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use crate::client::proxy_connect::do_connect_handshake;
+    use crate::error::AioductError;
     use crate::proxy::connect_proto::parse_connect_response;
+    use crate::proxy::{ProxyConfig, ProxyError};
 
     struct PendingAfterBytesStream {
         response: Vec<u8>,
@@ -203,7 +205,7 @@ mod tests {
 
     #[test]
     fn do_connect_handshake_rejects_leading_crlf_and_bare_line_endings_without_hanging() {
-        let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
+        let proxy = ProxyConfig::http("http://proxy:8080").unwrap();
 
         for malformed in [
             &b"\r\nHTTP/1.1 200 OK\r\n\r\n"[..],
@@ -226,6 +228,66 @@ mod tests {
                 }
                 Poll::Pending => {
                     panic!("CONNECT handshake stalled on malformed bytes: {malformed:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn do_connect_handshake_rejects_control_char_targets_without_writing_bytes() {
+        #[derive(Debug)]
+        struct PanicOnIoStream;
+
+        impl hyper::rt::Write for PanicOnIoStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                panic!("malformed CONNECT target must be rejected before writing to proxy stream");
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                panic!("malformed CONNECT target must not flush proxy stream");
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl hyper::rt::Read for PanicOnIoStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                panic!("malformed CONNECT target must not read from proxy stream");
+            }
+        }
+
+        let proxy = ProxyConfig::http("http://proxy:8080").unwrap();
+        for bad_target in [
+            "",
+            "target.example:443\r\nX-Injected: 1",
+            "target.example:443\n",
+            "target.example:443\t",
+            "target.example:443\0",
+            "target.example:443\x7f",
+            "target.example:443 HTTP/1.1",
+            "target.\u{00e9}xample:443",
+        ] {
+            let outcome = poll_once(do_connect_handshake(PanicOnIoStream, &proxy, bad_target));
+            match outcome {
+                Poll::Ready(Err(AioductError::Proxy(ProxyError::InvalidUrl { .. }))) => {}
+                other => {
+                    panic!("expected ProxyError::InvalidUrl for {bad_target:?}, got {other:?}")
                 }
             }
         }

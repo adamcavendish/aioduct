@@ -51,8 +51,9 @@ Strict-Transport-Security: max-age=31536000; includeSubDomains
 
 The client considers only the first header field. It ignores malformed
 policies and duplicate directives, including repeated `max-age`. A malformed
-policy leaves the existing entry intact. IP literals (IPv4 and IPv6) are
-excluded from both storage and upgrade checks.
+policy leaves the existing entry intact. IP literals (IPv4 and IPv6, including
+shorthand, hex/integer, percent-encoded, and fullwidth forms) are excluded from
+both storage and upgrade checks per RFC 6797 §8.1.1.
 
 ## Subdomain Matching
 
@@ -64,7 +65,7 @@ When `includeSubDomains` is set for `example.com`:
 
 Without `includeSubDomains`, only the exact domain is upgraded.
 
-Host matching is case-insensitive. `HstsStore` also canonicalizes host inputs with a single port suffix, so storing `Example.Com:443` matches later checks for `example.com`, `example.com:80`, and subdomains when `includeSubDomains` is present.
+Host matching normalizes domains via UTS #46 / IDNA (matching `url::Host` parsing): ASCII case, Unicode/Punycode spellings (e.g. `bücher.example` and `xn--bcher-kva.example`), non-ASCII dot separators (`U+3002`, `U+FF0E`, `U+FF61`), a single trailing dot (`example.com.` and `example.com`), and a single valid `:port` suffix all map to the same canonical entry. Double dots, leading dots, and invalid Punycode are rejected.
 
 ## Shared State & Clock Domains
 

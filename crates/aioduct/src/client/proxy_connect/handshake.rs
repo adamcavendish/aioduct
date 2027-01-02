@@ -581,7 +581,7 @@ pub(crate) mod fuzz_harness {
             spec.write_zero_at.is_some() || spec.write_err_at.is_some() || spec.flush_err.is_some();
         let has_io_fault = has_write_fault || spec.read_err_at.is_some();
         let target_invalid =
-            spec.target.is_empty() || spec.target.bytes().any(|b| b <= 0x20 || b == 0x7f);
+            spec.target.is_empty() || spec.target.bytes().any(|b| b <= 0x20 || b >= 0x7f);
         let auth_invalid = proxy
             .auth
             .as_ref()

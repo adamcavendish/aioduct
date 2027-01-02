@@ -18,6 +18,14 @@ const QUOTED_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789 ;=,\"\\-._
 const IP_LITERAL_HOSTS: &[&str] = &[
     "127.0.0.1",
     "127.0.0.1:443",
+    "127.0.0.1.",
+    "0.0.1",
+    "127.1",
+    "2130706433",
+    "0x7f000001",
+    "127.0.0.%31",
+    "１２７.０.０.１",
+    "１２７。０。０。１",
     "::1",
     "[::1]",
     "[::1]:443",
@@ -29,11 +37,18 @@ const INVALID_HOSTS: &[&str] = &[
     ".",
     "..",
     ".example.com",
+    "。example.com",
     "example.com..",
+    "example.com。。",
     "sub..example.com",
+    "sub。。example.com",
     "example.com:+443",
     "example.com..:443",
-    "127.0.0.1.",
+    "ex\r\nample.com",
+    "example.com\r\n",
+    "\r\nexample.com",
+    "\texample.com\n",
+    " example.com ",
 ];
 
 fuzz_target!(|data: &[u8]| {
@@ -64,7 +79,6 @@ fn fuzz_raw_hsts(data: &[u8]) {
 fn exercise_raw_headers(headers: &HeaderMap, raw: &[u8]) {
     let store = HstsStore::new();
     store.store_from_response("example.com", headers);
-    store.store_from_response("0.0.1", headers);
 
     for ip in IP_LITERAL_HOSTS {
         store.store_from_response(ip, headers);
@@ -84,6 +98,10 @@ fn exercise_raw_headers(headers: &HeaderMap, raw: &[u8]) {
     let upgraded = store.should_upgrade("example.com");
     assert_eq!(store.should_upgrade("EXAMPLE.COM"), upgraded);
     assert_eq!(store.should_upgrade("example.com."), upgraded);
+    assert_eq!(store.should_upgrade("example。com"), upgraded);
+    assert_eq!(store.should_upgrade("example．com"), upgraded);
+    assert_eq!(store.should_upgrade("example｡com"), upgraded);
+    assert_eq!(store.should_upgrade("example.com。"), upgraded);
     assert_eq!(store.should_upgrade("example.com:80"), upgraded);
 
     if upgraded {
@@ -92,10 +110,10 @@ fn exercise_raw_headers(headers: &HeaderMap, raw: &[u8]) {
             STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=0"),
         );
-        store.store_from_response("example.com", &clear);
+        store.store_from_response("example.com.", &clear);
         assert!(
             !store.should_upgrade("example.com"),
-            "max-age=0 must remove stored HSTS policy"
+            "max-age=0 via trailing-dot spelling must remove stored HSTS policy"
         );
     }
 

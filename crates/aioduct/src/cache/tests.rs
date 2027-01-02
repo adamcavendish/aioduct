@@ -2948,3 +2948,36 @@ fn for_runtime_tokio_cache_advances_under_paused_clock() {
         ));
     });
 }
+
+#[test]
+fn resolve_same_origin_invalidation_uri_rejects_control_chars_and_accepts_ows() {
+    let base: Uri = "https://origin.example/items/1".parse().unwrap();
+
+    for bad in [
+        "/items/2\r\nX-Injected: 1",
+        "/items/\t2",
+        "/items/2\n",
+        "/items/2\r",
+        "/items/2\0",
+        "/items/2\x7f",
+        "\r\n/items/2",
+        "https://ori\tgin.example/items/2",
+    ] {
+        assert!(
+            resolve_same_origin_invalidation_uri(&base, bad).is_none(),
+            "expected None for control-character reference {bad:?}"
+        );
+    }
+
+    for valid in [
+        " /items/2 ",
+        "\t/items/2\t",
+        " \thttps://origin.example/items/2\t ",
+    ] {
+        assert_eq!(
+            resolve_same_origin_invalidation_uri(&base, valid),
+            Some("https://origin.example/items/2".parse().unwrap()),
+            "expected OWS-trimmed same-origin reference to resolve: {valid:?}"
+        );
+    }
+}
