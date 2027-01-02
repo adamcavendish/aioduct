@@ -1314,11 +1314,14 @@ mod tests {
         use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
 
         fn check<R: RuntimeCompletion>(rt: &crate::runtime::fake::FakeHandle) {
+            let mono_start = R::now();
             let coarse_start = TimingPrecision::Coarse.now();
             let precise_start = TimingPrecision::Precise.now();
             assert_eq!(coarse_start.precision(), TimingPrecision::Coarse);
             assert_eq!(precise_start.precision(), TimingPrecision::Precise);
-            assert_eq!(precise_start.as_precise(), Some(R::now()));
+            let raw_start = precise_start
+                .as_precise()
+                .expect("precise timestamp must carry std::time::Instant");
 
             rt.advance(Duration::from_millis(125));
 
@@ -1326,7 +1329,17 @@ mod tests {
             let precise_end = TimingPrecision::Precise.now();
             assert!(coarse_start < coarse_end);
             assert!(precise_start < precise_end);
-            assert_eq!(precise_end.as_precise(), Some(R::now()));
+            let raw_end = precise_end
+                .as_precise()
+                .expect("precise timestamp must carry std::time::Instant");
+            assert_eq!(
+                raw_end.saturating_duration_since(raw_start),
+                Duration::from_millis(125)
+            );
+            assert_eq!(
+                R::now().saturating_duration_since(mono_start),
+                Duration::from_millis(125)
+            );
             assert_eq!(
                 coarse_end.checked_duration_since(coarse_start),
                 Some(Duration::from_millis(125))

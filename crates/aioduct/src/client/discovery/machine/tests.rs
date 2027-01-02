@@ -58,7 +58,7 @@ fn cold(machine: &mut Machine) -> LookupPlan {
 fn sessions_share_one_round_and_the_batch_keeps_its_original_route() {
     let mut m = machine();
     let plan = cold(&mut m);
-    assert_eq!(plan.end, at(5));
+    assert_eq!(plan.end, Some(at(5)));
     assert_eq!(plan.selection, EndpointSelection::Initial);
     assert_eq!(plan.family, AddressFamily::PreferIpv6);
     let other = Uri::from_static("https://infer.test/other");
@@ -96,7 +96,7 @@ fn last_leave_releases_the_batch_but_only_last_driver_cancels_the_round() {
 
     assert!(m.enter(3));
     assert_eq!(m.admit(&route(), at(0)), Admission::Lead);
-    assert_eq!(m.next(3, at(0), false), DriverStep::Sleep(at(1)));
+    assert_eq!(m.next(3, at(0), false), DriverStep::Sleep(Some(at(1))));
     let new = start(&mut m, 3, at(1));
     assert_ne!(old.id, new.id);
     assert!(m.observe(old.id, at(1), Ok(positive(Both))).is_none());
@@ -128,7 +128,7 @@ fn a_pinned_empty_view_waits_only_for_a_due_recheck() {
         Admission::Ready(Outcome::Unavailable(_))
     ));
     m.finish(plan.id, at(0), None).unwrap();
-    assert_eq!(m.next(1, at(0), false), DriverStep::Sleep(at(1)));
+    assert_eq!(m.next(1, at(0), false), DriverStep::Sleep(Some(at(1))));
     assert_eq!(m.admit(&route(), at(1)), Admission::Lead);
     let pinned = start(&mut m, 1, at(1));
     assert!(matches!(pinned.selection, EndpointSelection::Pinned(_)));
@@ -175,7 +175,7 @@ fn an_idle_session_gets_one_due_refresh_and_a_cached_connection_keeps_it_alive()
     let refresh = start(&mut m, 2, at(1));
     m.observe(refresh.id, at(1), Ok(positive(Both))).unwrap();
     m.finish(refresh.id, at(1), None).unwrap();
-    assert_eq!(m.next(2, at(1), true), DriverStep::Sleep(at(2)));
+    assert_eq!(m.next(2, at(1), true), DriverStep::Sleep(Some(at(2))));
     assert_eq!(m.next(2, at(2), false), DriverStep::Stop);
 }
 
@@ -184,10 +184,9 @@ fn deadline_discards_late_answers_and_replays_retry_jitter_from_the_seed() {
     fn retry() -> MonoTime {
         let mut m = machine();
         let plan = cold(&mut m);
-        assert!(m.observe(plan.id, plan.end, Ok(positive(Both))).is_none());
-        let update = m
-            .finish(plan.id, plan.end, Some(AioductError::Timeout))
-            .unwrap();
+        let end = plan.end.expect("normal cold lookup deadline");
+        assert!(m.observe(plan.id, end, Ok(positive(Both))).is_none());
+        let update = m.finish(plan.id, end, Some(AioductError::Timeout)).unwrap();
         assert!(matches!(
             update.completion.unwrap().into_result(),
             Err(AioductError::EndpointDiscovery {
@@ -202,7 +201,7 @@ fn deadline_discards_late_answers_and_replays_retry_jitter_from_the_seed() {
                 error: EndpointDiscoveryErrorKind::Timeout,
             }))
         );
-        let DriverStep::Sleep(due) = m.next(1, plan.end, false) else {
+        let DriverStep::Sleep(Some(due)) = m.next(1, end, false) else {
             panic!("expected retry backoff");
         };
         assert!((at(6)..at(7)).contains(&due));

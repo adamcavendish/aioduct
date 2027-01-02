@@ -5,11 +5,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use aioduct::__fuzz::clock::{MonoTime, Timeline};
+use aioduct::__fuzz::clock::MonoTime;
 use aioduct::error::AioductError;
 use aioduct::mode::SendMode;
 use aioduct::runtime::{RuntimeCompletion, RuntimePoll};
@@ -36,13 +36,7 @@ pub(crate) type Mutex<T> = FastMutex<T>;
 
 // ── Deterministic virtual-clock runtime (no real sleeps or sockets) ──────
 
-pub(crate) fn fuzz_timeline() -> Timeline {
-    static ORIGIN: OnceLock<Timeline> = OnceLock::new();
-    *ORIGIN.get_or_init(|| Timeline::new(Instant::now()))
-}
-
 pub(crate) struct FuzzClockState {
-    timeline: Timeline,
     now: MonoTime,
     next_id: u64,
     timers: BTreeMap<(MonoTime, u64), Waker>,
@@ -57,7 +51,6 @@ impl FuzzClock {
     pub(crate) fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(FuzzClockState {
-                timeline: fuzz_timeline(),
                 now: MonoTime::ZERO,
                 next_id: 0,
                 timers: BTreeMap::new(),
@@ -65,23 +58,8 @@ impl FuzzClock {
         }
     }
 
-    pub(crate) fn timeline(&self) -> Timeline {
-        self.state.lock().timeline
-    }
-
     pub(crate) fn now_mono(&self) -> MonoTime {
         self.state.lock().now
-    }
-
-    pub(crate) fn now_instant(&self) -> Instant {
-        let state = self.state.lock();
-        let exact = state.timeline.to_instant(state.now);
-        assert!(
-            exact.is_some(),
-            "FuzzClock virtual time {:?} exceeded host Instant range",
-            state.now
-        );
-        exact.unwrap_or_else(|| state.timeline.origin())
     }
 
     pub(crate) fn advance_to(&self, target: MonoTime) {
@@ -123,9 +101,8 @@ impl FuzzClock {
         self.sleep_until_mono(target)
     }
 
-    pub(crate) fn sleep_until(&self, deadline: Instant) -> FuzzSleep {
-        let target = self.timeline().at(deadline);
-        self.sleep_until_mono(target)
+    pub(crate) fn sleep_until(&self, deadline: MonoTime) -> FuzzSleep {
+        self.sleep_until_mono(deadline)
     }
 
     pub(crate) fn sleep_until_mono(&self, target: MonoTime) -> FuzzSleep {
@@ -353,13 +330,13 @@ impl RuntimeCompletion for FuzzRuntime {
     type Mode = SendMode;
     type Sleep = FuzzSleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         let ctx = current_ctx();
         assert!(
             ctx.is_some(),
             "FuzzRuntime::now called outside FuzzRuntime::enter"
         );
-        ctx.map_or_else(|| fuzz_timeline().origin(), |ctx| ctx.clock.now_instant())
+        ctx.map_or(MonoTime::ZERO, |ctx| ctx.clock.now_mono())
     }
 
     fn system_time() -> std::time::SystemTime {
@@ -376,7 +353,7 @@ impl RuntimeCompletion for FuzzRuntime {
             .sleep(duration)
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         let ctx = current_ctx();
         assert!(
             ctx.is_some(),

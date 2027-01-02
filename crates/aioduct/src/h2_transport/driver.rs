@@ -12,8 +12,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-#[cfg(any(test, feature = "__fuzz", feature = "doh"))]
-use std::time::Instant;
 
 use bytes::{Buf, Bytes};
 use http_body::Body;
@@ -21,8 +19,6 @@ use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
-#[cfg(any(test, feature = "__fuzz", feature = "doh"))]
-use crate::core::time::Timeline;
 use crate::entropy::non_crypto_random_bytes;
 use crate::error::{AioductError, HttpProtocolError};
 use crate::h2_proto::client::{
@@ -310,25 +306,14 @@ impl H2Clock for ErasedRuntimeH2ClockLocal {
 #[cfg(any(test, feature = "__fuzz", feature = "doh"))]
 #[derive(Clone, Copy)]
 pub(crate) struct FnNowH2Clock {
-    timeline: Timeline,
-    now: fn() -> Instant,
+    now: fn() -> MonoTime,
 }
 
 #[cfg(any(test, feature = "__fuzz", feature = "doh"))]
 impl FnNowH2Clock {
-    #[cfg(any(test, feature = "__fuzz"))]
     #[inline]
-    pub(crate) fn new(now: fn() -> Instant) -> Self {
-        Self {
-            timeline: Timeline::new(now()),
-            now,
-        }
-    }
-
-    #[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-    #[inline]
-    pub(crate) const fn with_timeline(timeline: Timeline, now: fn() -> Instant) -> Self {
-        Self { timeline, now }
+    pub(crate) const fn new(now: fn() -> MonoTime) -> Self {
+        Self { now }
     }
 }
 
@@ -339,7 +324,7 @@ impl H2Clock for FnNowH2Clock {
 
     #[inline]
     fn now(&self) -> MonoTime {
-        self.timeline.at((self.now)())
+        (self.now)()
     }
 
     #[inline]
@@ -617,7 +602,9 @@ impl<C: H2Clock> H2TimerOps for H2Timers<C> {
         }
         let now = self.clock.now();
         if self.terminal_flush_sleep.is_none() {
-            let deadline = now.saturating_add(TERMINAL_FLUSH_TIMEOUT);
+            let Some(deadline) = now.checked_add(TERMINAL_FLUSH_TIMEOUT) else {
+                return false;
+            };
             self.terminal_flush_sleep = Some((deadline, self.clock.sleep_until(deadline)));
         }
         if let Some((deadline, sleep)) = self.terminal_flush_sleep.as_mut()

@@ -503,14 +503,13 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    #[should_panic(expected = "MonoClock instances must belong to the same RuntimeCompletion")]
     fn recovery_deadline_rejects_mismatched_first_byte_timeline_in_debug_builds() {
         use http_body_util::BodyExt;
 
-        FakeRuntime::enter(|rt| {
+        FakeRuntime::enter(|_rt| {
             let clock_a = MonoClock::for_runtime::<FakeRuntime>();
-            rt.advance(Duration::from_millis(1));
-            let clock_b = MonoClock::for_runtime::<FakeRuntime>();
+            let clock_b = MonoClock::for_runtime::<crate::runtime::fake::FakeLocalRuntime>();
             let timeouts = AttemptTimeouts::with_clock(clock_a, None, Some(Duration::from_secs(5)));
             let fb = crate::timeout::FirstByte::with_clock(clock_b, Duration::from_secs(1));
             let req = http::Request::new(crate::body::box_send_body(
@@ -523,12 +522,11 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    #[should_panic(expected = "MonoClock instances must belong to the same RuntimeCompletion")]
     fn start_connection_for_rejects_mismatched_recovery_timeline_in_debug_builds() {
-        FakeRuntime::enter(|rt| {
+        FakeRuntime::enter(|_rt| {
             let clock_a = MonoClock::for_runtime::<FakeRuntime>();
-            rt.advance(Duration::from_millis(1));
-            let clock_b = MonoClock::for_runtime::<FakeRuntime>();
+            let clock_b = MonoClock::for_runtime::<crate::runtime::fake::FakeLocalRuntime>();
             let timeouts_a =
                 AttemptTimeouts::with_clock(clock_a, Some(Duration::from_secs(1)), None);
             let timeouts_b =
@@ -606,14 +604,14 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                assert_eq!(FakeRuntime::now(), start + Duration::from_millis(40));
+                assert_eq!(FakeRuntime::now(), start.plus(Duration::from_millis(40)));
 
                 let result = deadline
                     .run::<FakeRuntime, _, ()>(std::future::pending())
                     .await;
 
                 assert!(matches!(result, Err(AioductError::ConnectTimeout)));
-                assert_eq!(FakeRuntime::now(), start + Duration::from_millis(200));
+                assert_eq!(FakeRuntime::now(), start.plus(Duration::from_millis(200)));
             });
             assert_eq!(rt.pending_timers(), 0);
         });
@@ -642,7 +640,7 @@ mod tests {
                 preserved,
                 Err(AioductError::Dns(DnsError::TimedOut))
             ));
-            assert_eq!(FakeRuntime::now(), start + Duration::from_millis(50));
+            assert_eq!(FakeRuntime::now(), start.plus(Duration::from_millis(50)));
 
             // 2. Inner DNS Connect(TimedOut) completing at exact outer connect deadline expiry
             //    is promoted to the phase timeout (ConnectTimeout).

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -173,6 +173,59 @@ const PURE_SANS_IO_TARGETS: &[BoundaryTarget] = &[
 const RUNTIME_ISOLATED_TARGETS: &[BoundaryTarget] =
     &[BoundaryTarget::runtime_isolated("dns/driver/pool")];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InstantAllowEntry {
+    /// Path relative to `crates/aioduct/src/`.
+    rel_path: &'static str,
+    /// `true` if this file may sample ambient `std::time::Instant::now()` or
+    /// `tokio::time::Instant::now()`. `false` restricts the file to type-only
+    /// references (value conversions or third-party QUIC/observer boundaries)
+    /// with zero ambient `now()` / `elapsed()` reads.
+    allow_ambient_now: bool,
+}
+
+impl InstantAllowEntry {
+    const fn ambient_now(rel_path: &'static str) -> Self {
+        Self {
+            rel_path,
+            allow_ambient_now: true,
+        }
+    }
+
+    const fn type_only(rel_path: &'static str) -> Self {
+        Self {
+            rel_path,
+            allow_ambient_now: false,
+        }
+    }
+}
+
+/// Exhaustive, sorted allowlist of production files under `crates/aioduct/src/`
+/// permitted to reference `std::time::Instant` or `tokio::time::Instant`.
+///
+/// Every other production module must stay on `MonoTime` / `MonoClock` /
+/// `RuntimeCompletion::now()`. Stale or over-broad entries fail the gate so
+/// this boundary only tightens over time.
+const PRODUCTION_INSTANT_ALLOWLIST: &[InstantAllowEntry] = &[
+    // Clock foundation and process-global monotonic timeline
+    InstantAllowEntry::ambient_now("clock/mod.rs"),
+    InstantAllowEntry::ambient_now("clock/mono.rs"),
+    // Pure `Timeline` value adapter (type-only; ambient reads forbidden)
+    InstantAllowEntry::type_only("core/time.rs"),
+    // `quinn-proto` boundary fields in DNS-over-QUIC/DoH3 driver (type-only)
+    InstantAllowEntry::type_only("dns/driver/quic.rs"),
+    // Public `observer::Instant::as_precise() -> Option<std::time::Instant>`
+    // (ambient sampling routes through `crate::clock::precise_now()`)
+    InstantAllowEntry::type_only("observer.rs"),
+    // `quinn-proto` monotonic bridge & connection/endpoint boundary
+    InstantAllowEntry::ambient_now("quic/bridge.rs"),
+    InstantAllowEntry::type_only("quic/connection.rs"),
+    InstantAllowEntry::type_only("quic/endpoint.rs"),
+    // Built-in OS/Tokio monotonic timer adapters
+    InstantAllowEntry::ambient_now("runtime/time.rs"),
+    InstantAllowEntry::ambient_now("runtime/tokio_rt.rs"),
+];
+
 pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut root = PathBuf::from(".");
 
@@ -199,8 +252,9 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
 
     let (pure_summary, driver_summary) =
         check_all_repo_boundaries(&root, PURE_SANS_IO_TARGETS, RUNTIME_ISOLATED_TARGETS)?;
+    let instant_summary = check_instant_allowlist(&root, PRODUCTION_INSTANT_ALLOWLIST)?;
     println!(
-        "verified {} pure Sans-IO {} ({} production {}) and {} runtime-isolated driver {} ({} production {})",
+        "verified {} pure Sans-IO {} ({} production {}), {} runtime-isolated driver {} ({} production {}), and {} Instant-boundary {} ({} ambient-now, {} type-only) across {} production {}",
         pure_summary.targets_checked,
         plural(pure_summary.targets_checked, "target", "targets"),
         pure_summary.files_checked,
@@ -209,6 +263,12 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
         plural(driver_summary.targets_checked, "target", "targets"),
         driver_summary.files_checked,
         plural(driver_summary.files_checked, "file", "files"),
+        instant_summary.allowlisted_files,
+        plural(instant_summary.allowlisted_files, "file", "files"),
+        instant_summary.ambient_now_files,
+        instant_summary.type_only_files,
+        instant_summary.production_files_checked,
+        plural(instant_summary.production_files_checked, "file", "files"),
     );
     Ok(())
 }
@@ -222,9 +282,9 @@ fn print_help() {
         "\
 Usage: cargo xtask check-sans-io-boundaries [--root <PATH>]
 
-Verify registered boundary-checked modules under `crates/aioduct/src/`
-(scanning production code and excluding `#[cfg(test)]`,
-`#[cfg(feature = \"__fuzz\")]`, and test/fuzz files):
+Verify registered boundary-checked modules and crate-wide `Instant`
+quarantine under `crates/aioduct/src/` (scanning production code and
+excluding `#[cfg(test)]`, `#[cfg(feature = \"__fuzz\")]`, and test/fuzz files):
   1. Pure Sans-IO modules: exist on disk with no duplicate or overlapping
      registry entries, explicitly declare leading `#![forbid(unsafe_code)]`,
      and contain no `unsafe`, ambient clocks, ambient entropy, async runtimes,
@@ -235,7 +295,13 @@ Verify registered boundary-checked modules under `crates/aioduct/src/`
      `#![forbid(unsafe_code)]`, and contain no `unsafe`, `#[path]` / `#![path]`,
      `include!`, unscanned external submodules, or direct async
      runtime/reactor/blocking crate references (`tokio*`, `smol`, `compio*`,
-     `async_io`, `async_net`, `blocking`)."
+     `async_io`, `async_net`, `blocking`).
+  3. Crate-wide `std::time::Instant` / `tokio::time::Instant` quarantine:
+     walks every production module reachable from `crates/aioduct/src/lib.rs`,
+     rejects any production `std::time::Instant` or `tokio::time::Instant`
+     import or path outside `PRODUCTION_INSTANT_ALLOWLIST`, forbids ambient
+     `::now` / `::elapsed` / `.elapsed()` in type-only allowlisted files, and
+     rejects stale or over-broad allowlist entries."
     );
 }
 
@@ -275,6 +341,14 @@ fn check_all_repo_boundaries(
 struct BoundaryCheckSummary {
     targets_checked: usize,
     files_checked: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InstantAuditSummary {
+    production_files_checked: usize,
+    allowlisted_files: usize,
+    ambient_now_files: usize,
+    type_only_files: usize,
 }
 
 struct ResolvedTarget {
@@ -1629,7 +1703,18 @@ struct ScanContext<'a> {
 struct UsePath {
     segments: Vec<String>,
     aliased: bool,
+    alias: Option<String>,
     line: usize,
+}
+
+impl UsePath {
+    fn bound_name(&self) -> Option<&str> {
+        if let Some(alias) = self.alias.as_deref() {
+            return (alias != "_").then_some(alias);
+        }
+        let last = self.segments.last()?.as_str();
+        (last != "*").then_some(last)
+    }
 }
 
 fn scan_production_tokens(
@@ -2193,6 +2278,7 @@ fn parse_use_tree(tokens: &[Token], i: &mut usize, prefix: &[String], out: &mut 
             out.push(UsePath {
                 segments: current,
                 aliased: false,
+                alias: None,
                 line,
             });
             return;
@@ -2212,17 +2298,22 @@ fn parse_use_tree(tokens: &[Token], i: &mut usize, prefix: &[String], out: &mut 
                 continue;
             }
             let mut aliased = false;
+            let mut alias = None;
             if tokens.get(*i).is_some_and(|t| t.is_keyword("as")) {
                 aliased = true;
                 *i += 1;
-                if *i < tokens.len() {
+                if let Some(alias_tok) = tokens.get(*i) {
+                    alias = Some(alias_tok.ident_text().unwrap_or("_").to_owned());
                     *i += 1;
+                } else {
+                    alias = Some("_".to_owned());
                 }
             }
             if !current.is_empty() {
                 out.push(UsePath {
                     segments: current,
                     aliased,
+                    alias,
                     line,
                 });
             }
@@ -2490,6 +2581,674 @@ fn forbidden_crate_reason(name: &str) -> Option<String> {
         other if other.starts_with("hyper_") => {
             Some(format!("forbidden HTTP runtime crate `{other}`"))
         }
+        _ => None,
+    }
+}
+
+// ── Crate-wide production `std::time::Instant` / `tokio::time::Instant` gate ─
+
+fn check_instant_allowlist(
+    root: &Path,
+    allowlist: &[InstantAllowEntry],
+) -> Result<InstantAuditSummary, String> {
+    let src_root = root.join(AIODUCT_SRC_REL);
+    let mut violations = Vec::new();
+
+    let allow_map = validate_instant_allowlist(allowlist, &mut violations);
+    let prod_files = discover_production_module_files(&src_root, &mut violations)?;
+
+    for &rel_path in allow_map.keys() {
+        if !prod_files.contains_key(rel_path) {
+            violations.push(format!(
+                "{AIODUCT_SRC_REL}/{rel_path}:1: allowlisted Instant-boundary file is not a reachable production module under `{AIODUCT_SRC_REL}/lib.rs`"
+            ));
+        }
+    }
+
+    let mut ambient_now_files = 0usize;
+    let mut type_only_files = 0usize;
+
+    for (rel_path, prod_tokens) in &prod_files {
+        let display_file = format!("{AIODUCT_SRC_REL}/{rel_path}");
+        let allow = allow_map.get(rel_path.as_str()).copied();
+        let findings =
+            scan_file_platform_instant(&display_file, prod_tokens, allow, &mut violations);
+        if let Some(entry) = allow {
+            if entry.allow_ambient_now {
+                ambient_now_files += 1;
+            } else {
+                type_only_files += 1;
+            }
+            if !findings.saw_platform_instant {
+                violations.push(format!(
+                    "{display_file}:1: stale Instant allowlist entry (no production `std::time::Instant` or `tokio::time::Instant` reference found; remove it from `PRODUCTION_INSTANT_ALLOWLIST`)"
+                ));
+            } else if entry.allow_ambient_now && !findings.saw_ambient_now {
+                violations.push(format!(
+                    "{display_file}:1: over-broad Instant allowlist entry (`allow_ambient_now` is set, but no production ambient `::now`/`::elapsed` call was found; downgrade to `type_only`)"
+                ));
+            }
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(InstantAuditSummary {
+            production_files_checked: prod_files.len(),
+            allowlisted_files: allow_map.len(),
+            ambient_now_files,
+            type_only_files,
+        })
+    } else {
+        violations.sort();
+        violations.dedup();
+        Err(format!(
+            "Production `Instant` allowlist check failed with {} violation(s):\n  - {}",
+            violations.len(),
+            violations.join("\n  - ")
+        ))
+    }
+}
+
+fn validate_instant_allowlist(
+    allowlist: &[InstantAllowEntry],
+    violations: &mut Vec<String>,
+) -> BTreeMap<&'static str, InstantAllowEntry> {
+    let mut map = BTreeMap::new();
+    let mut prev: Option<&str> = None;
+
+    for &entry in allowlist {
+        let rel = entry.rel_path;
+        if rel.is_empty()
+            || !rel.ends_with(".rs")
+            || Path::new(rel)
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            violations.push(format!(
+                "{AIODUCT_SRC_REL}/{rel}:1: invalid Instant allowlist path"
+            ));
+            continue;
+        }
+        if let Some(prev_rel) = prev {
+            if rel == prev_rel {
+                violations.push(format!(
+                    "{AIODUCT_SRC_REL}/{rel}:1: duplicate Instant allowlist entry"
+                ));
+                continue;
+            }
+            if rel < prev_rel {
+                violations.push(format!(
+                    "{AIODUCT_SRC_REL}/{rel}:1: `PRODUCTION_INSTANT_ALLOWLIST` must be sorted ascending (comes after `{prev_rel}`)"
+                ));
+            }
+        }
+        prev = Some(rel);
+        if map.insert(rel, entry).is_some() {
+            violations.push(format!(
+                "{AIODUCT_SRC_REL}/{rel}:1: duplicate Instant allowlist entry"
+            ));
+        }
+    }
+
+    map
+}
+
+fn discover_production_module_files(
+    src_root: &Path,
+    violations: &mut Vec<String>,
+) -> Result<BTreeMap<String, Vec<Token>>, String> {
+    let lib_rs = src_root.join("lib.rs");
+    if !lib_rs.is_file() {
+        violations.push(format!(
+            "{AIODUCT_SRC_REL}/lib.rs:1: missing crate root `lib.rs`"
+        ));
+        return Ok(BTreeMap::new());
+    }
+
+    let mut discovered: BTreeMap<String, Vec<Token>> = BTreeMap::new();
+    let mut queued: BTreeSet<String> = BTreeSet::new();
+    let mut worklist: VecDeque<(PathBuf, String)> = VecDeque::new();
+
+    queued.insert("lib.rs".to_owned());
+    worklist.push_back((lib_rs, "lib.rs".to_owned()));
+
+    while let Some((file_path, rel_path)) = worklist.pop_front() {
+        let content = fs::read_to_string(&file_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", file_path.display()))?;
+        let display_file = format!("{AIODUCT_SRC_REL}/{rel_path}");
+        let tokens = tokenize_rust(&content);
+        let prod_tokens = filter_production_tokens(&tokens);
+
+        let mut mod_stack = file_module_path(src_root, &file_path);
+        let mut brace_pushed_mod: Vec<bool> = Vec::new();
+        let mut pending_inline_mod: Option<String> = None;
+        let len = prod_tokens.len();
+        let mut i = 0usize;
+
+        while i < len {
+            if prod_tokens[i].is_punct('{') {
+                if let Some(name) = pending_inline_mod.take() {
+                    mod_stack.push(name);
+                    brace_pushed_mod.push(true);
+                } else {
+                    brace_pushed_mod.push(false);
+                }
+                i += 1;
+                continue;
+            }
+            if prod_tokens[i].is_punct('}') {
+                if brace_pushed_mod.pop() == Some(true) {
+                    mod_stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+
+            if prod_tokens[i].is_punct('#') && i + 1 < len && prod_tokens[i + 1].is_punct('[') {
+                let attr_end = skip_balanced(&prod_tokens, i + 1, len, '[', ']');
+                if attr_end > i + 2 && prod_tokens[attr_end - 1].is_punct(']') {
+                    if attr_contains_path_override(&prod_tokens[i + 2..attr_end - 1]) {
+                        violations.push(format!(
+                            "{display_file}:{}: forbidden `#[path]` attribute in production module",
+                            prod_tokens[i].line
+                        ));
+                    }
+                    i = attr_end;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if prod_tokens[i].is_punct('#')
+                && i + 2 < len
+                && prod_tokens[i + 1].is_punct('!')
+                && prod_tokens[i + 2].is_punct('[')
+            {
+                let attr_end = skip_balanced(&prod_tokens, i + 2, len, '[', ']');
+                i = attr_end.max(i + 1);
+                continue;
+            }
+
+            // Skip `macro_rules! name { ... }` / `(...)` / `[...]` bodies so
+            // template tokens never register fake external modules.
+            if prod_tokens[i].is_keyword("macro_rules")
+                && prod_tokens.get(i + 1).is_some_and(|t| t.is_punct('!'))
+                && prod_tokens.get(i + 2).and_then(Token::ident_text).is_some()
+                && let Some(delim) = prod_tokens.get(i + 3)
+            {
+                if delim.is_punct('{') {
+                    i = skip_balanced(&prod_tokens, i + 3, len, '{', '}');
+                    continue;
+                }
+                if delim.is_punct('(') {
+                    i = skip_balanced(&prod_tokens, i + 3, len, '(', ')');
+                    continue;
+                }
+                if delim.is_punct('[') {
+                    i = skip_balanced(&prod_tokens, i + 3, len, '[', ']');
+                    continue;
+                }
+            }
+
+            if prod_tokens[i].is_punct('(') {
+                i = skip_balanced(&prod_tokens, i, len, '(', ')');
+                continue;
+            }
+            if prod_tokens[i].is_punct('[') {
+                i = skip_balanced(&prod_tokens, i, len, '[', ']');
+                continue;
+            }
+
+            if prod_tokens[i].ident_text() == Some("include")
+                && prod_tokens.get(i + 1).is_some_and(|t| t.is_punct('!'))
+            {
+                violations.push(format!(
+                    "{display_file}:{}: forbidden `include!` macro in production module",
+                    prod_tokens[i].line
+                ));
+                i += 2;
+                continue;
+            }
+
+            if prod_tokens[i].is_keyword("mod")
+                && let Some(name_tok) = prod_tokens.get(i + 1)
+                && let Some(mod_name) = name_tok.ident_text()
+            {
+                if prod_tokens.get(i + 2).is_some_and(|t| t.is_punct(';')) {
+                    let mut mod_dir = src_root.to_path_buf();
+                    for seg in &mod_stack {
+                        mod_dir.push(seg);
+                    }
+                    let file_candidate = mod_dir.join(format!("{mod_name}.rs"));
+                    let dir_candidate = mod_dir.join(mod_name).join("mod.rs");
+                    let resolved = if file_candidate.is_file() {
+                        Some(file_candidate)
+                    } else if dir_candidate.is_file() {
+                        Some(dir_candidate)
+                    } else {
+                        None
+                    };
+                    if let Some(child_path) = resolved {
+                        let child_rel = child_path
+                            .strip_prefix(src_root)
+                            .unwrap_or(&child_path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if queued.insert(child_rel.clone()) {
+                            worklist.push_back((child_path, child_rel));
+                        }
+                    } else {
+                        violations.push(format!(
+                            "{display_file}:{}: production `mod {mod_name};` target file not found",
+                            name_tok.line
+                        ));
+                    }
+                    i += 3;
+                    continue;
+                }
+                if prod_tokens.get(i + 2).is_some_and(|t| t.is_punct('{')) {
+                    pending_inline_mod = Some(mod_name.to_owned());
+                    i += 2;
+                    continue;
+                }
+            }
+
+            i += 1;
+        }
+
+        discovered.insert(rel_path, prod_tokens);
+    }
+
+    Ok(discovered)
+}
+
+#[derive(Default)]
+struct InstantFileFindings {
+    saw_platform_instant: bool,
+    saw_ambient_now: bool,
+}
+
+fn scan_file_platform_instant(
+    display_file: &str,
+    tokens: &[Token],
+    allow: Option<InstantAllowEntry>,
+    violations: &mut Vec<String>,
+) -> InstantFileFindings {
+    let mut findings = InstantFileFindings::default();
+    let mut crate_aliases: BTreeSet<String> =
+        ["std".to_owned(), "tokio".to_owned()].into_iter().collect();
+    let mut time_mod_aliases: BTreeSet<String> = BTreeSet::new();
+    let mut instant_aliases: BTreeSet<String> = BTreeSet::new();
+
+    // Pass 1: collect all `extern crate` and `use` statements (and local
+    // `type Alias = ...Instant;`) until fixpoint so import ordering inside a
+    // file can never evade detection.
+    let mut all_use_paths: Vec<UsePath> = Vec::new();
+    let len = tokens.len();
+    let mut i = 0usize;
+    while i < len {
+        if let Some(next_i) = skip_attr_if_present(tokens, i) {
+            i = next_i;
+            continue;
+        }
+
+        if tokens[i].is_keyword("extern")
+            && tokens.get(i + 1).is_some_and(|t| t.is_keyword("crate"))
+            && let Some(crate_tok) = tokens.get(i + 2)
+            && let Some(name) = crate_tok.ident_text()
+        {
+            if matches!(name, "std" | "tokio") {
+                if tokens.get(i + 3).is_some_and(|t| t.is_keyword("as"))
+                    && let Some(alias_tok) = tokens.get(i + 4)
+                    && let Some(alias) = alias_tok.ident_text()
+                    && alias != "_"
+                {
+                    crate_aliases.insert(alias.to_owned());
+                    i += 5;
+                    continue;
+                }
+                crate_aliases.insert(name.to_owned());
+            }
+            i += 3;
+            continue;
+        }
+
+        if tokens[i].is_keyword("use")
+            && tokens.get(i + 1).is_some_and(|next| {
+                matches!(
+                    next.kind,
+                    TokenKind::ColonColon | TokenKind::Ident { .. } | TokenKind::Punct('{')
+                )
+            })
+        {
+            i += 1;
+            parse_use_tree(tokens, &mut i, &[], &mut all_use_paths);
+            if tokens.get(i).is_some_and(|t| t.is_punct(';')) {
+                i += 1;
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    // Resolve chained `use` bindings to fixpoint (`use std as s; use s::time as t; use t::Instant as I;`).
+    loop {
+        let mut changed = false;
+        for path in &all_use_paths {
+            let segs: Vec<&str> = path.segments.iter().map(String::as_str).collect();
+            if segs.is_empty() {
+                continue;
+            }
+            if crate_aliases.contains(segs[0]) {
+                match segs.as_slice() {
+                    [_krate] => {
+                        if let Some(bound) = path.bound_name() {
+                            changed |= crate_aliases.insert(bound.to_owned());
+                        }
+                    }
+                    [_krate, "time"] => {
+                        if let Some(bound) = path.bound_name() {
+                            changed |= time_mod_aliases.insert(bound.to_owned());
+                        }
+                    }
+                    [_krate, "time", "Instant"] => {
+                        findings.saw_platform_instant = true;
+                        if let Some(bound) = path.bound_name() {
+                            changed |= instant_aliases.insert(bound.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            } else if time_mod_aliases.contains(segs[0]) {
+                match segs.as_slice() {
+                    [_t] => {
+                        if let Some(bound) = path.bound_name() {
+                            changed |= time_mod_aliases.insert(bound.to_owned());
+                        }
+                    }
+                    [_t, "Instant"] => {
+                        findings.saw_platform_instant = true;
+                        if let Some(bound) = path.bound_name() {
+                            changed |= instant_aliases.insert(bound.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            } else if instant_aliases.contains(segs[0]) && segs.len() == 1 {
+                findings.saw_platform_instant = true;
+                if let Some(bound) = path.bound_name() {
+                    changed |= instant_aliases.insert(bound.to_owned());
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Validate all collected `use` paths once bindings are resolved.
+    for path in &all_use_paths {
+        let segs: Vec<&str> = path.segments.iter().map(String::as_str).collect();
+        let line = path.line;
+        if segs.is_empty() {
+            continue;
+        }
+        if crate_aliases.contains(segs[0]) {
+            match segs.as_slice() {
+                [krate, "*"] => {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden glob import `{krate}::*` in production module"
+                    ));
+                }
+                [krate, "time", "*"] => {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden glob import `{krate}::time::*` in production module"
+                    ));
+                }
+                [krate, "time", "Instant"] => {
+                    findings.saw_platform_instant = true;
+                    if allow.is_none() {
+                        violations.push(format!(
+                            "{display_file}:{line}: forbidden platform clock import `{krate}::time::Instant` outside `PRODUCTION_INSTANT_ALLOWLIST` (use `MonoTime`, `MonoClock`, or `RuntimeCompletion::now()`)"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        } else if time_mod_aliases.contains(segs[0]) {
+            match segs.as_slice() {
+                [t, "*"] => {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden glob import `{t}::*` in production module"
+                    ));
+                }
+                [t, "Instant"] => {
+                    findings.saw_platform_instant = true;
+                    if allow.is_none() {
+                        violations.push(format!(
+                            "{display_file}:{line}: forbidden platform clock import `{t}::Instant` outside `PRODUCTION_INSTANT_ALLOWLIST` (use `MonoTime`, `MonoClock`, or `RuntimeCompletion::now()`)"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Collect local `type <Name> = [::]<platform_instant>;` aliases to fixpoint.
+    loop {
+        let mut changed = false;
+        let mut idx = 0usize;
+        while idx < len {
+            if let Some(next_idx) = skip_attr_if_present(tokens, idx) {
+                idx = next_idx;
+                continue;
+            }
+            if tokens[idx].is_keyword("type")
+                && let Some(alias_tok) = tokens.get(idx + 1)
+                && let Some(alias_name) = alias_tok.ident_text()
+                && tokens.get(idx + 2).is_some_and(|t| t.is_punct('='))
+            {
+                let mut rhs = idx + 3;
+                if tokens
+                    .get(rhs)
+                    .is_some_and(|t| t.kind == TokenKind::ColonColon)
+                {
+                    rhs += 1;
+                }
+                if let Some(end_idx) = match_platform_instant_path(
+                    tokens,
+                    rhs,
+                    &crate_aliases,
+                    &time_mod_aliases,
+                    &instant_aliases,
+                ) && tokens.get(end_idx + 1).is_some_and(|t| t.is_punct(';'))
+                {
+                    findings.saw_platform_instant = true;
+                    changed |= instant_aliases.insert(alias_name.to_owned());
+                }
+            }
+            idx += 1;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Pass 2: scan all non-attribute, non-`use` tokens for qualified paths,
+    // imported aliases, ambient `::now` / `::elapsed`, and `.elapsed()`.
+    let mut i = 0usize;
+    while i < len {
+        if let Some(next_i) = skip_attr_if_present(tokens, i) {
+            i = next_i;
+            continue;
+        }
+
+        // Skip `use ...;` statements already checked in Pass 1.
+        if tokens[i].is_keyword("use")
+            && tokens.get(i + 1).is_some_and(|next| {
+                matches!(
+                    next.kind,
+                    TokenKind::ColonColon | TokenKind::Ident { .. } | TokenKind::Punct('{')
+                )
+            })
+        {
+            i += 1;
+            let mut scratch = Vec::new();
+            parse_use_tree(tokens, &mut i, &[], &mut scratch);
+            if tokens.get(i).is_some_and(|t| t.is_punct(';')) {
+                i += 1;
+            }
+            continue;
+        }
+
+        // In type-only allowlisted files that import a platform `Instant` type,
+        // forbid `.elapsed()` method calls so ambient clock reads cannot sneak
+        // in via `instant.elapsed()`.
+        if allow.is_some_and(|entry| !entry.allow_ambient_now)
+            && !instant_aliases.is_empty()
+            && tokens[i].is_punct('.')
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.ident_text() == Some("elapsed"))
+            && tokens.get(i + 2).is_some_and(|t| t.is_punct('('))
+        {
+            violations.push(format!(
+                "{display_file}:{}: forbidden ambient clock read `.elapsed()` in type-only Instant boundary file",
+                tokens[i + 1].line
+            ));
+            i += 3;
+            continue;
+        }
+
+        let prev_is_member_access = i > 0
+            && (tokens[i - 1].is_punct('.')
+                || (tokens[i - 1].kind == TokenKind::ColonColon
+                    && i >= 2
+                    && tokens[i - 2].ident_text().is_some()));
+
+        if !prev_is_member_access
+            && let Some(end_idx) = match_platform_instant_path(
+                tokens,
+                i,
+                &crate_aliases,
+                &time_mod_aliases,
+                &instant_aliases,
+            )
+        {
+            let line = tokens[i].line;
+            findings.saw_platform_instant = true;
+
+            if let Some((member, after_idx)) = following_assoc_clock_call(tokens, end_idx) {
+                findings.saw_ambient_now = true;
+                match allow {
+                    Some(entry) if entry.allow_ambient_now => {}
+                    Some(_) => {
+                        violations.push(format!(
+                            "{display_file}:{line}: forbidden ambient platform clock `Instant::{member}` in type-only Instant boundary file"
+                        ));
+                    }
+                    None => {
+                        violations.push(format!(
+                            "{display_file}:{line}: forbidden ambient platform clock `Instant::{member}` outside `PRODUCTION_INSTANT_ALLOWLIST` (use `MonoTime`, `MonoClock`, or `RuntimeCompletion::now()`)"
+                        ));
+                    }
+                }
+                i = after_idx;
+                continue;
+            }
+
+            if allow.is_none() {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden platform clock type `std::time::Instant` / `tokio::time::Instant` outside `PRODUCTION_INSTANT_ALLOWLIST` (use `MonoTime` or `MonoClock`)"
+                ));
+            }
+            i = end_idx + 1;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    findings
+}
+
+fn skip_attr_if_present(tokens: &[Token], i: usize) -> Option<usize> {
+    let len = tokens.len();
+    if tokens[i].is_punct('#') && i + 1 < len && tokens[i + 1].is_punct('[') {
+        let attr_end = skip_balanced(tokens, i + 1, len, '[', ']');
+        return Some(attr_end.max(i + 1));
+    }
+    if tokens[i].is_punct('#')
+        && i + 2 < len
+        && tokens[i + 1].is_punct('!')
+        && tokens[i + 2].is_punct('[')
+    {
+        let attr_end = skip_balanced(tokens, i + 2, len, '[', ']');
+        return Some(attr_end.max(i + 1));
+    }
+    None
+}
+
+/// Match `<crate_alias>::time::Instant`, `<time_mod_alias>::Instant`, or a
+/// bare imported `<instant_alias>` starting at `start`, returning the inclusive
+/// index of the final identifier token.
+fn match_platform_instant_path(
+    tokens: &[Token],
+    start: usize,
+    crate_aliases: &BTreeSet<String>,
+    time_mod_aliases: &BTreeSet<String>,
+    instant_aliases: &BTreeSet<String>,
+) -> Option<usize> {
+    let first = tokens.get(start)?.ident_text()?;
+
+    if crate_aliases.contains(first)
+        && tokens
+            .get(start + 1)
+            .is_some_and(|t| t.kind == TokenKind::ColonColon)
+        && tokens.get(start + 2).and_then(Token::ident_text) == Some("time")
+        && tokens
+            .get(start + 3)
+            .is_some_and(|t| t.kind == TokenKind::ColonColon)
+        && tokens.get(start + 4).and_then(Token::ident_text) == Some("Instant")
+    {
+        return Some(start + 4);
+    }
+
+    if time_mod_aliases.contains(first)
+        && tokens
+            .get(start + 1)
+            .is_some_and(|t| t.kind == TokenKind::ColonColon)
+        && tokens.get(start + 2).and_then(Token::ident_text) == Some("Instant")
+    {
+        return Some(start + 2);
+    }
+
+    if instant_aliases.contains(first) {
+        return Some(start);
+    }
+
+    None
+}
+
+/// Check whether `tokens[end_idx]` is immediately followed by `::now` or
+/// `::elapsed` (or `>::now` / `>::elapsed` for angle-bracketed `<Instant>::now`).
+fn following_assoc_clock_call(tokens: &[Token], end_idx: usize) -> Option<(&'static str, usize)> {
+    let mut cursor = end_idx + 1;
+    if tokens.get(cursor).is_some_and(|t| t.is_punct('>')) {
+        cursor += 1;
+    }
+    if !tokens
+        .get(cursor)
+        .is_some_and(|t| t.kind == TokenKind::ColonColon)
+    {
+        return None;
+    }
+    let member = tokens.get(cursor + 1)?.ident_text()?;
+    match member {
+        "now" => Some(("now", cursor + 2)),
+        "elapsed" => Some(("elapsed", cursor + 2)),
         _ => None,
     }
 }
@@ -3869,6 +4628,185 @@ pub fn bad_cfg_attr() {}
         ] {
             assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_repository_passes_instant_allowlist() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask lives directly under the workspace root");
+        let summary = check_instant_allowlist(repo_root, PRODUCTION_INSTANT_ALLOWLIST)
+            .expect("production Instant allowlist in repository must pass cleanly");
+        assert_eq!(
+            summary.allowlisted_files,
+            PRODUCTION_INSTANT_ALLOWLIST.len()
+        );
+        assert_eq!(summary.ambient_now_files, 5);
+        assert_eq!(summary.type_only_files, 5);
+        assert!(summary.production_files_checked > 100);
+    }
+
+    #[test]
+    fn instant_gate_rejects_unauthorized_std_and_tokio_instant_and_aliases() {
+        let root = temp_repo_root("instant-unauthorized");
+        write_src(
+            &root,
+            "lib.rs",
+            "mod direct;\nmod imported;\nmod aliased;\nmod tokio_use;\nmod glob_use;\nmod observer;\n",
+        );
+        write_src(
+            &root,
+            "direct.rs",
+            "pub fn f() { let _ = std::time::Instant::now(); let _: Option<::std::time::Instant> = None; }\n",
+        );
+        write_src(
+            &root,
+            "imported.rs",
+            "use std::time::{Duration, Instant};\npub fn f(t: Instant) -> Duration { t.elapsed() }\n",
+        );
+        write_src(
+            &root,
+            "aliased.rs",
+            "use std as s;\nuse s::time as t;\nuse t::Instant as ClockInst;\npub fn f() { let _ = <ClockInst>::now(); }\n",
+        );
+        write_src(
+            &root,
+            "tokio_use.rs",
+            "pub fn f() { let _ = tokio::time::Instant::now(); }\n",
+        );
+        write_src(&root, "glob_use.rs", "use std::time::*;\npub fn f() {}\n");
+        // `observer::Instant` (custom struct, not `std::time::Instant`) must NOT false-positive.
+        write_src(
+            &root,
+            "observer/mod.rs",
+            "mod child;\npub struct Instant;\nimpl Instant { pub fn now() -> Self { Self } }\n",
+        );
+        write_src(
+            &root,
+            "observer/child.rs",
+            "use super::Instant;\npub fn sample() -> Instant { Instant::now() }\n",
+        );
+
+        let err = check_instant_allowlist(&root, &[]).unwrap_err();
+        for expected in [
+            "direct.rs:1: forbidden ambient platform clock `Instant::now`",
+            "imported.rs:1: forbidden platform clock import `std::time::Instant`",
+            "aliased.rs:3: forbidden platform clock import `t::Instant`",
+            "aliased.rs:4: forbidden ambient platform clock `Instant::now`",
+            "tokio_use.rs:1: forbidden ambient platform clock `Instant::now`",
+            "glob_use.rs:1: forbidden glob import `std::time::*`",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+        assert!(
+            !err.contains("observer/"),
+            "custom observer::Instant must not trigger platform Instant gate:\n{err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instant_gate_enforces_type_only_boundary_and_ratchets_stale_or_overbroad_entries() {
+        let root = temp_repo_root("instant-type-only-and-ratchet");
+        write_src(
+            &root,
+            "lib.rs",
+            "mod type_only_bad;\nmod type_alias_bad;\nmod elapsed_bad;\nmod observer_ok;\nmod stale;\nmod overbroad;\n#[cfg(test)]\nmod fake_test;\n",
+        );
+        write_src(
+            &root,
+            "type_only_bad.rs",
+            "use std::time::Instant;\npub fn f() -> Instant { Instant::now() }\n",
+        );
+        write_src(
+            &root,
+            "type_alias_bad.rs",
+            "use std::time::Instant;\ntype Raw = Instant;\npub fn f() -> Raw { Raw::now() }\n",
+        );
+        write_src(
+            &root,
+            "elapsed_bad.rs",
+            "use std::time::Instant;\npub fn f(t: Instant) { let _ = t.elapsed(); }\n",
+        );
+        write_src(
+            &root,
+            "observer_ok.rs",
+            "pub struct Instant(std::time::Instant);\nimpl Instant {\n    pub fn now() -> Self { unimplemented!() }\n    pub fn as_precise(self) -> std::time::Instant { self.0 }\n}\n",
+        );
+        write_src(&root, "stale.rs", "pub fn ok() -> usize { 1 }\n");
+        write_src(
+            &root,
+            "overbroad.rs",
+            "use std::time::Instant;\npub fn id(i: Instant) -> Instant { i }\n",
+        );
+        write_src(
+            &root,
+            "fake_test.rs",
+            "pub fn f() { let _ = std::time::Instant::now(); }\n",
+        );
+
+        let allow = [
+            InstantAllowEntry::type_only("elapsed_bad.rs"),
+            InstantAllowEntry::type_only("observer_ok.rs"),
+            InstantAllowEntry::ambient_now("overbroad.rs"),
+            InstantAllowEntry::type_only("stale.rs"),
+            InstantAllowEntry::type_only("type_alias_bad.rs"),
+            InstantAllowEntry::type_only("type_only_bad.rs"),
+        ];
+        let err = check_instant_allowlist(&root, &allow).unwrap_err();
+        for expected in [
+            "type_only_bad.rs:2: forbidden ambient platform clock `Instant::now` in type-only Instant boundary file",
+            "type_alias_bad.rs:3: forbidden ambient platform clock `Instant::now` in type-only Instant boundary file",
+            "elapsed_bad.rs:2: forbidden ambient clock read `.elapsed()` in type-only Instant boundary file",
+            "stale.rs:1: stale Instant allowlist entry",
+            "overbroad.rs:1: over-broad Instant allowlist entry",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+        assert!(
+            !err.contains("observer_ok.rs"),
+            "observer-style qualified type-only Instant must pass:\n{err}"
+        );
+        assert!(
+            !err.contains("fake_test.rs"),
+            "#[cfg(test)] module must not be scanned as production:\n{err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instant_gate_ignores_cfg_test_and_fuzz_and_rejects_unsorted_or_missing_allowlist() {
+        let root = temp_repo_root("instant-cfg-and-hygiene");
+        write_src(&root, "lib.rs", "mod a_ok;\nmod b_ok;\n");
+        write_src(
+            &root,
+            "a_ok.rs",
+            "pub fn prod() -> usize { 1 }\n#[cfg(test)]\nmod tests { use std::time::Instant; fn t() { let _ = Instant::now(); } }\n#[cfg(feature = \"__fuzz\")]\nfn fuzz() { let _ = std::time::Instant::now(); }\n",
+        );
+        write_src(
+            &root,
+            "b_ok.rs",
+            "use std::time::Instant;\npub fn now() -> Instant { Instant::now() }\n",
+        );
+
+        assert!(
+            check_instant_allowlist(&root, &[InstantAllowEntry::ambient_now("b_ok.rs")]).is_ok()
+        );
+
+        let bad_allow = [
+            InstantAllowEntry::ambient_now("b_ok.rs"),
+            InstantAllowEntry::type_only("a_missing.rs"),
+        ];
+        let err = check_instant_allowlist(&root, &bad_allow).unwrap_err();
+        assert!(err.contains("must be sorted ascending"), "{err}");
+        assert!(
+            err.contains("is not a reachable production module"),
+            "{err}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

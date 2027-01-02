@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use compio_driver::{ToSharedFd, op::Connect};
 use compio_runtime::FutureExt;
@@ -18,6 +18,7 @@ use super::{
     BlockingRuntime, ConnectorLocal, EndpointPlan, EndpointQuery, Resolve, ResolvePlan,
     ResolveRequest, RuntimeCompletion, RuntimeLocal, TransportLifetime,
 };
+use crate::core::time::MonoTime;
 
 type CompioPollFd = compio_runtime::fd::PollFd<compio_net::SocketWithState>;
 
@@ -34,8 +35,8 @@ impl RuntimeCompletion for CompioRuntime {
     type Mode = crate::mode::LocalMode;
     type Sleep = CompioSleep;
 
-    fn now() -> Instant {
-        Instant::now()
+    fn now() -> MonoTime {
+        crate::clock::MonoClock::system().now()
     }
 
     fn system_time() -> SystemTime {
@@ -48,9 +49,9 @@ impl RuntimeCompletion for CompioRuntime {
         }
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         CompioSleep {
-            inner: super::time::SegmentedAsyncIoSleep::until(deadline),
+            inner: super::time::SegmentedAsyncIoSleep::until_mono(deadline),
         }
     }
 
@@ -689,7 +690,8 @@ mod tests {
                     >= Duration::from_millis(10)
             );
 
-            let deadline = <CompioRuntime as RuntimeCompletion>::now() + Duration::from_millis(5);
+            let deadline =
+                <CompioRuntime as RuntimeCompletion>::now().plus(Duration::from_millis(5));
             <CompioRuntime as RuntimeCompletion>::sleep_until(deadline).await;
             assert!(<CompioRuntime as RuntimeCompletion>::now() >= deadline);
 
@@ -841,8 +843,8 @@ mod tests {
         use std::pin::pin;
         use std::task::{Context, Waker};
 
+        use crate::core::time::MonoTime;
         use crate::runtime::RuntimeCompletion;
-        use crate::runtime::fake::FakeClock;
 
         compio_runtime::Runtime::new().unwrap().block_on(async {
             let start = std::time::Instant::now();
@@ -854,16 +856,12 @@ mod tests {
             let mut max_rel = pin!(CompioRuntime::sleep(Duration::MAX));
             assert!(max_rel.as_mut().poll(&mut cx).is_pending());
 
-            if let Some(hundred_years) =
-                std::time::Instant::now().checked_add(Duration::from_secs(3_000_000_000))
-            {
-                let mut far_abs = pin!(CompioRuntime::sleep_until(hundred_years));
-                assert!(far_abs.as_mut().poll(&mut cx).is_pending());
-            }
+            let hundred_years =
+                CompioRuntime::now().saturating_add(Duration::from_secs(3_000_000_000));
+            let mut far_abs = pin!(CompioRuntime::sleep_until(hundred_years));
+            assert!(far_abs.as_mut().poll(&mut cx).is_pending());
 
-            let clock = FakeClock::new();
-            clock.advance(Duration::MAX);
-            let mut max_abs = pin!(CompioRuntime::sleep_until(clock.now()));
+            let mut max_abs = pin!(CompioRuntime::sleep_until(MonoTime::MAX));
             assert!(max_abs.as_mut().poll(&mut cx).is_pending());
         });
     }

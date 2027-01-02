@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aioduct_test_server::TokioIo;
 use bytes::Bytes;
@@ -17,7 +17,7 @@ use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::response::{Response, ResponseBody};
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
-use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
+use crate::runtime::{MonoTime, RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
 type BoxSendTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 type BoxLocalTask = Pin<Box<dyn Future<Output = ()>>>;
@@ -36,7 +36,7 @@ impl RuntimeCompletion for CountingRuntime {
     type Mode = crate::mode::SendMode;
     type Sleep = <crate::runtime::resolve_plan::TestRuntime as RuntimeCompletion>::Sleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         crate::runtime::resolve_plan::TestRuntime::now()
     }
 
@@ -48,7 +48,7 @@ impl RuntimeCompletion for CountingRuntime {
         crate::runtime::resolve_plan::TestRuntime::sleep(duration)
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         crate::runtime::resolve_plan::TestRuntime::sleep_until(deadline)
     }
 

@@ -13,7 +13,7 @@ use http::Version;
 use lru::LruCache;
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-use crate::clock::{LazyMonoClock, MonoClock};
+use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use crate::core::time::UnixTime;
@@ -146,7 +146,7 @@ impl AltSvcEntry {
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 pub(crate) struct AltSvcCache {
     inner: OnceLock<Mutex<Advertisements>>,
-    clock: LazyMonoClock,
+    clock: MonoClock,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
@@ -156,16 +156,16 @@ impl AltSvcCache {
         Self::new_with_clock(MonoClock::system())
     }
 
-    pub(crate) fn new_with_clock(clock: impl Into<LazyMonoClock>) -> Self {
+    pub(crate) fn new_with_clock(clock: MonoClock) -> Self {
         Self {
             inner: OnceLock::new(),
-            clock: clock.into(),
+            clock,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_clock(mut self, clock: impl Into<LazyMonoClock>) -> Self {
-        self.clock = clock.into();
+    pub(crate) fn with_clock(mut self, clock: MonoClock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -1422,8 +1422,8 @@ mod tests {
         use crate::runtime::fake::FakeRuntime;
 
         FakeRuntime::enter(|rt| {
-            let clock = LazyMonoClock::for_runtime::<FakeRuntime>();
-            let cache = AltSvcCache::new().with_clock(clock.clone());
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
+            let cache = AltSvcCache::new().with_clock(clock);
             let origin = PoolOrigin::new(http::uri::Scheme::HTTPS, &"example.com".parse().unwrap());
             let entries =
                 parse_alt_svc_headers_at([r#"h3=":8443"; ma=30"#], Duration::ZERO, cache.now())
@@ -1563,7 +1563,7 @@ mod tests {
             // `Instant::now()` read diverges visibly.
             rt.advance(Duration::from_secs(60));
 
-            let cache = AltSvcCache::new_with_clock(LazyMonoClock::for_runtime::<FakeRuntime>());
+            let cache = AltSvcCache::new_with_clock(MonoClock::for_runtime::<FakeRuntime>());
             let authority: http::uri::Authority = "example.com".parse().unwrap();
             let origin = PoolOrigin::new(http::uri::Scheme::HTTPS, &authority);
             let wakes = Arc::new(CountingWaker::default());
@@ -1594,7 +1594,7 @@ mod tests {
             rt.advance(Duration::from_secs(1));
             assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
             assert!(withdrawn.as_mut().poll(&mut cx).is_ready());
-            assert_eq!(FakeRuntime::now(), start + Duration::from_secs(30));
+            assert_eq!(FakeRuntime::now(), start.plus(Duration::from_secs(30)));
             assert_eq!(rt.pending_timers(), 0);
             assert!(!cache.still_advertises_origin_h3(&origin));
             assert_eq!(cache.origin_h3_port(&origin), None);

@@ -73,7 +73,7 @@ use crate::{AddressFamily, AioductError};
 ///         selection: EndpointSelection::Initial,
 ///         timeout: Some(Duration::from_secs(2)),
 ///     })
-///     .drive::<DevPollRuntime>();
+///     .drive::<TokioRuntime>();
 /// # Ok(())
 /// # }
 /// ```
@@ -940,7 +940,7 @@ mod tests {
                 )
                 .unwrap_err();
             assert!(matches!(err, AioductError::Timeout));
-            assert_eq!(FakeRuntime::now(), start + Duration::from_millis(10));
+            assert_eq!(FakeRuntime::now(), start.plus(Duration::from_millis(10)));
             assert_eq!(fallback_calls.load(Ordering::Relaxed), 0);
             assert_eq!(rt.pending_timers(), 0);
         });

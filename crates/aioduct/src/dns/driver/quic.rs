@@ -46,7 +46,7 @@ use quinn_proto::{
 use windows_sys::Win32::Networking::WinSock::{WSAEMSGSIZE, WSAENOBUFS};
 
 use super::transport::{DnsTransport, UDP_RECV_BUF_LEN, map_connect_error, map_io_error};
-use crate::core::time::{MonoTime, Timeline};
+use crate::core::time::MonoTime;
 use crate::dns::proto::pool_conn::clamp_dns_quic_idle_timeout;
 use crate::dns::{DnsError, DnsQuicKind, DnsTlsKind};
 use crate::error::HttpProtocolError;
@@ -141,7 +141,6 @@ pub(super) fn read_dns_quic_chunk(proto: &mut DnsQuicProto, id: StreamId) -> Dns
 pub(super) struct CloseOnDropQuic<T: DnsTransport> {
     pub(super) sock: T::UdpSocket,
     pub(super) proto: DnsQuicProto,
-    pub(super) timeline: Timeline,
     pub(super) close_code: VarInt,
     pub(super) closed: bool,
 }
@@ -156,7 +155,6 @@ impl<T: DnsTransport> Drop for CloseOnDropQuic<T> {
             close_and_try_flush_dns_quic_sync::<T>(
                 &self.sock,
                 &mut self.proto,
-                self.timeline,
                 self.close_code,
                 b"cancelled",
             );
@@ -951,13 +949,11 @@ impl DnsQuicProto {
     }
 }
 
-/// Established QUIC connection paired with its connected runtime UDP socket
-/// and shared monotonic [`Timeline`].
+/// Established QUIC connection paired with its connected runtime UDP socket.
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 pub(super) struct EstablishedDnsQuic<T: DnsTransport> {
     pub(super) sock: T::UdpSocket,
     pub(super) proto: DnsQuicProto,
-    pub(super) timeline: Timeline,
 }
 
 /// Protocol-specific callback hooks driven by [`drive_dns_quic`].
@@ -1010,17 +1006,11 @@ pub(super) async fn connect_dns_quic<T: DnsTransport>(
     server_addr: SocketAddr,
     server_name: &str,
     client_config: ClientConfig,
-    timeline: Timeline,
 ) -> Result<EstablishedDnsQuic<T>, DnsError> {
     let sock = T::udp_connect(server_addr)
         .await
         .map_err(map_connect_error)?;
-    let mut proto = DnsQuicProto::new_client(
-        timeline.at(T::now()),
-        server_addr,
-        server_name,
-        client_config,
-    )?;
+    let mut proto = DnsQuicProto::new_client(T::now(), server_addr, server_name, client_config)?;
 
     struct HandshakeHandler;
     impl QuicSessionHandler for HandshakeHandler {
@@ -1063,21 +1053,16 @@ pub(super) async fn connect_dns_quic<T: DnsTransport>(
     }
 
     let mut handler = HandshakeHandler;
-    let res = drive_dns_quic::<T, _>(&sock, &mut proto, timeline, &mut handler).await;
+    let res = drive_dns_quic::<T, _>(&sock, &mut proto, &mut handler).await;
     match res {
         Ok(()) => {
             // Flush any TLS Finished / handshake ACK datagrams immediately
             // before handing the established connection to the session driver.
-            flush_pending_transmits::<T>(&sock, &mut proto, timeline, 4).await;
-            Ok(EstablishedDnsQuic {
-                sock,
-                proto,
-                timeline,
-            })
+            flush_pending_transmits::<T>(&sock, &mut proto, 4).await;
+            Ok(EstablishedDnsQuic { sock, proto })
         }
         Err(err) => {
-            flush_pending_transmits::<T>(&sock, &mut proto, timeline, MAX_CLOSE_FLUSH_PACKETS)
-                .await;
+            flush_pending_transmits::<T>(&sock, &mut proto, MAX_CLOSE_FLUSH_PACKETS).await;
             Err(err)
         }
     }
@@ -1089,12 +1074,11 @@ pub(super) async fn connect_dns_quic<T: DnsTransport>(
 pub(super) async fn close_and_flush_dns_quic<T: DnsTransport>(
     sock: &T::UdpSocket,
     proto: &mut DnsQuicProto,
-    timeline: Timeline,
     error_code: VarInt,
     reason: &[u8],
 ) {
-    proto.close_local(timeline.at(T::now()), error_code, reason);
-    flush_pending_transmits::<T>(sock, proto, timeline, MAX_CLOSE_FLUSH_PACKETS).await;
+    proto.close_local(T::now(), error_code, reason);
+    flush_pending_transmits::<T>(sock, proto, MAX_CLOSE_FLUSH_PACKETS).await;
 }
 
 /// Best-effort synchronous close and non-blocking transmit used inside `Drop`
@@ -1104,14 +1088,13 @@ pub(super) async fn close_and_flush_dns_quic<T: DnsTransport>(
 pub(super) fn close_and_try_flush_dns_quic_sync<T: DnsTransport>(
     sock: &T::UdpSocket,
     proto: &mut DnsQuicProto,
-    timeline: Timeline,
     error_code: VarInt,
     reason: &[u8],
 ) {
-    proto.close_local(timeline.at(T::now()), error_code, reason);
+    proto.close_local(T::now(), error_code, reason);
     for _ in 0..MAX_CLOSE_FLUSH_PACKETS {
         proto.pump_endpoint_events();
-        let Some(pkt) = proto.next_transmit(timeline.at(T::now())) else {
+        let Some(pkt) = proto.next_transmit(T::now()) else {
             break;
         };
         let res = T::udp_try_send(sock, &pkt);
@@ -1126,12 +1109,11 @@ pub(super) fn close_and_try_flush_dns_quic_sync<T: DnsTransport>(
 pub(super) async fn flush_pending_transmits<T: DnsTransport>(
     sock: &T::UdpSocket,
     proto: &mut DnsQuicProto,
-    timeline: Timeline,
     max_packets: usize,
 ) {
     for _ in 0..max_packets {
         proto.pump_endpoint_events();
-        let Some(pkt) = proto.next_transmit(timeline.at(T::now())) else {
+        let Some(pkt) = proto.next_transmit(T::now()) else {
             break;
         };
         let (res, buf) = T::udp_send(sock, pkt).await;
@@ -1236,12 +1218,11 @@ const MAX_STUCK_BACKOFF_SHIFT: u8 = 10;
 pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
     sock: &T::UdpSocket,
     proto: &mut DnsQuicProto,
-    timeline: Timeline,
     handler: &mut H,
 ) -> H::Output {
     let mut recv_slot = pin!(None);
     let mut send_slot = pin!(None);
-    let mut timer_slot = pin!(ArmedTimer::<T::Sleep>::new(timeline));
+    let mut timer_slot = pin!(ArmedTimer::<T::Sleep>::new());
     let mut spare_recv_buf = Some(Vec::with_capacity(UDP_RECV_BUF_LEN));
     let mut flush_before_overflow_drain = false;
 
@@ -1256,11 +1237,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                 if let Err(err) = res
                     && let Some(fatal) = classify_udp_send_error(err, proto.connected)
                 {
-                    return Poll::Ready(handler.on_terminal_error(
-                        proto,
-                        fatal,
-                        timeline.at(T::now()),
-                    ));
+                    return Poll::Ready(handler.on_terminal_error(proto, fatal, T::now()));
                 }
             }
         }
@@ -1269,7 +1246,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
             .poll_existing(T::now, T::sleep_until, cx);
 
         for pass in 0..MAX_QUIC_DRIVER_PASSES {
-            let now = timeline.at(T::now());
+            let now = T::now();
             if timer_slot.as_mut().take_if_due(now) {
                 timeout_due = true;
             }
@@ -1293,7 +1270,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                 recv_slot.set(None);
                 match res {
                     Ok(n) => {
-                        let recv_now = timeline.at(T::now());
+                        let recv_now = T::now();
                         proto.handle_datagram(recv_now, &buf[..n.min(buf.len())]);
                         buf.clear();
                         spare_recv_buf = Some(buf);
@@ -1305,11 +1282,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                         buf.clear();
                         spare_recv_buf = Some(buf);
                         if let Some(fatal) = classify_udp_recv_error(err, proto.connected) {
-                            return Poll::Ready(handler.on_terminal_error(
-                                proto,
-                                fatal,
-                                timeline.at(T::now()),
-                            ));
+                            return Poll::Ready(handler.on_terminal_error(proto, fatal, T::now()));
                         }
                         progressed = true;
                     }
@@ -1318,7 +1291,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
 
             // 2. Drive due QUIC timers (loss detection, PTO, handshake, idle,
             //    and previously latched overflowed-close timers).
-            let timer_now = timeline.at(T::now());
+            let timer_now = T::now();
             let (ran_timeout, raw_stuck) = proto.handle_timeout_if_due(timer_now, timeout_due);
             timeout_due = false;
             let stuck_timeout_quinn_now = if ran_timeout && !received_datagram {
@@ -1336,7 +1309,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
             // 4. Drain connection-level and stream-level events.
             while let Some(ev) = proto.conn.poll() {
                 progressed = true;
-                let ev_now = timeline.at(T::now());
+                let ev_now = T::now();
                 match ev {
                     Event::HandshakeDataReady => {}
                     Event::Connected => {
@@ -1367,7 +1340,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                 return Poll::Ready(handler.on_terminal_error(
                     proto,
                     map_quic_connection_error(&ConnectionError::LocallyClosed),
-                    timeline.at(T::now()),
+                    T::now(),
                 ));
             }
 
@@ -1377,7 +1350,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
             let mut tx_progressed = false;
             if send_slot.is_none() {
                 proto.pump_endpoint_events();
-                if let Some(pkt) = proto.next_transmit(timeline.at(T::now())) {
+                if let Some(pkt) = proto.next_transmit(T::now()) {
                     send_slot.set(Some(T::udp_send(sock, pkt)));
                 }
             }
@@ -1389,11 +1362,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
                 if let Err(err) = res
                     && let Some(fatal) = classify_udp_send_error(err, proto.connected)
                 {
-                    return Poll::Ready(handler.on_terminal_error(
-                        proto,
-                        fatal,
-                        timeline.at(T::now()),
-                    ));
+                    return Poll::Ready(handler.on_terminal_error(proto, fatal, T::now()));
                 }
                 progressed = true;
                 tx_progressed = true;
@@ -1404,7 +1373,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
             //    loss-detection / idle / overflowed-close deadlines are ALWAYS
             //    registered before returning `Poll::Pending`, while guarding
             //    against stuck `deadline_quinn <= handled_quinn_now` spinning.
-            let arm_now = timeline.at(T::now());
+            let arm_now = T::now();
             let timer_context = if tx_progressed {
                 TimerContext::TxProgressed
             } else if tx_blocked {
@@ -1469,13 +1438,12 @@ enum TimerAction {
 }
 
 pin_project! {
-    /// Pinned monotonic timer state paired with its session [`Timeline`] and
-    /// target [`MonoTime`] deadline so QUIC driver loops re-arm only when the
-    /// deadline changes, while routing sleeps through
-    /// [`poll_until_mono_deadline`] (bounded by `MAX_SLEEP_SEGMENT` with
-    /// early-wake protection, zero `unsafe`, and zero heap allocation).
+    /// Pinned monotonic timer state carrying its target [`MonoTime`] deadline
+    /// so QUIC driver loops re-arm only when the deadline changes, while
+    /// routing sleeps through [`poll_until_mono_deadline`] (bounded by
+    /// `MAX_SLEEP_SEGMENT` with early-wake protection, zero `unsafe`, and zero
+    /// heap allocation).
     struct ArmedTimer<S> {
-        timeline: Timeline,
         deadline: Option<MonoTime>,
         #[pin]
         sleep: Option<S>,
@@ -1484,9 +1452,8 @@ pin_project! {
 }
 
 impl<S: Future> ArmedTimer<S> {
-    const fn new(timeline: Timeline) -> Self {
+    const fn new() -> Self {
         Self {
-            timeline,
             deadline: None,
             sleep: None,
             stuck_shift: 0,
@@ -1507,16 +1474,15 @@ impl<S: Future> ArmedTimer<S> {
 
     fn poll_existing(
         self: Pin<&mut Self>,
-        now: impl FnMut() -> Instant,
-        arm: impl FnMut(Instant) -> S,
+        now: impl FnMut() -> MonoTime,
+        arm: impl FnMut(MonoTime) -> S,
         cx: &mut Context<'_>,
     ) -> bool {
         let mut this = self.project();
         let Some(target) = *this.deadline else {
             return false;
         };
-        let ready =
-            poll_until_mono_deadline(now, arm, *this.timeline, target, this.sleep.as_mut(), cx);
+        let ready = poll_until_mono_deadline(now, arm, target, this.sleep.as_mut(), cx);
         if ready.is_ready() {
             *this.deadline = None;
             return true;
@@ -1539,8 +1505,8 @@ impl<S: Future> ArmedTimer<S> {
     fn poll_deadline(
         self: Pin<&mut Self>,
         deadline: MonoTime,
-        now: impl FnMut() -> Instant,
-        arm: impl FnMut(Instant) -> S,
+        now: impl FnMut() -> MonoTime,
+        arm: impl FnMut(MonoTime) -> S,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
         let mut this = self.project();
@@ -1548,8 +1514,7 @@ impl<S: Future> ArmedTimer<S> {
             *this.deadline = Some(deadline);
             this.sleep.set(None);
         }
-        let ready =
-            poll_until_mono_deadline(now, arm, *this.timeline, deadline, this.sleep.as_mut(), cx);
+        let ready = poll_until_mono_deadline(now, arm, deadline, this.sleep.as_mut(), cx);
         if ready.is_ready() {
             *this.deadline = None;
         }
@@ -1564,8 +1529,8 @@ impl<S: Future> ArmedTimer<S> {
         now_mono: MonoTime,
         min_backoff: Duration,
         max_backoff: Duration,
-        now: impl FnMut() -> Instant,
-        arm: impl FnMut(Instant) -> S,
+        now: impl FnMut() -> MonoTime,
+        arm: impl FnMut(MonoTime) -> S,
         cx: &mut Context<'_>,
     ) -> bool {
         let mut this = self.project();
@@ -1573,14 +1538,7 @@ impl<S: Future> ArmedTimer<S> {
             && existing > now_mono
             && existing <= now_mono.saturating_add(max_backoff)
         {
-            let ready = poll_until_mono_deadline(
-                now,
-                arm,
-                *this.timeline,
-                existing,
-                this.sleep.as_mut(),
-                cx,
-            );
+            let ready = poll_until_mono_deadline(now, arm, existing, this.sleep.as_mut(), cx);
             if ready.is_ready() {
                 *this.deadline = None;
                 return true;
@@ -1603,8 +1561,7 @@ impl<S: Future> ArmedTimer<S> {
         let target = now_mono.saturating_add(backoff);
         *this.deadline = Some(target);
         this.sleep.set(None);
-        let ready =
-            poll_until_mono_deadline(now, arm, *this.timeline, target, this.sleep.as_mut(), cx);
+        let ready = poll_until_mono_deadline(now, arm, target, this.sleep.as_mut(), cx);
         if ready.is_ready() {
             *this.deadline = None;
             true
@@ -1722,8 +1679,8 @@ pub(super) mod virtual_quic_test {
     };
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-    use super::{ArmedTimer, DnsTransport};
-    use crate::core::time::Timeline;
+    use super::{ArmedTimer, DnsTransport, QuinnInstantBridge};
+    use crate::core::time::MonoTime;
     use crate::dns::DnsError;
     use crate::dns::driver::tls::DnsTlsConfig;
     use crate::dns::driver::transport::FramedDnsQuery;
@@ -1964,7 +1921,7 @@ pub(super) mod virtual_quic_test {
         type UdpSocket = VirtualUdpSocket;
         type TcpStream = crate::dns::driver::transport::AsyncIoTcpStream;
 
-        fn now() -> Instant {
+        fn now() -> MonoTime {
             FakeRuntime::now()
         }
 
@@ -1972,7 +1929,7 @@ pub(super) mod virtual_quic_test {
             FakeRuntime::system_time()
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
+        fn sleep_until(deadline: MonoTime) -> Self::Sleep {
             FakeRuntime::sleep_until(deadline)
         }
 
@@ -2262,8 +2219,8 @@ pub(super) mod virtual_quic_test {
         let mut early_replied_streams: HashSet<(ConnectionHandle, StreamId)> = HashSet::new();
         let mut response_buf = Vec::new();
         let mut tx_buf = Vec::new();
-        let server_timeline = Timeline::new(FakeRuntime::now());
-        let mut timer_slot = pin!(ArmedTimer::<FakeSleep>::new(server_timeline));
+        let server_bridge = QuinnInstantBridge::new(FakeRuntime::now());
+        let mut timer_slot = pin!(ArmedTimer::<FakeSleep>::new());
 
         poll_fn::<(), _>(|cx| {
             for _ in 0..32 {
@@ -2284,7 +2241,7 @@ pub(super) mod virtual_quic_test {
                         break;
                     };
                     progressed = true;
-                    let now = FakeRuntime::now();
+                    let now = server_bridge.to_quinn(FakeRuntime::now());
                     response_buf.clear();
                     match endpoint.handle(
                         now,
@@ -2331,7 +2288,7 @@ pub(super) mod virtual_quic_test {
                         continue;
                     };
                     let remote = *remote;
-                    let now = FakeRuntime::now();
+                    let now = server_bridge.to_quinn(FakeRuntime::now());
                     if let Some(dl) = conn.poll_timeout() {
                         if dl <= now {
                             conn.handle_timeout(now);
@@ -2431,7 +2388,11 @@ pub(super) mod virtual_quic_test {
 
                     loop {
                         tx_buf.clear();
-                        if let Some(tx) = conn.poll_transmit(FakeRuntime::now(), 1, &mut tx_buf) {
+                        if let Some(tx) = conn.poll_transmit(
+                            server_bridge.to_quinn(FakeRuntime::now()),
+                            1,
+                            &mut tx_buf,
+                        ) {
                             let end = tx.size.min(tx_buf.len());
                             if end > 0 {
                                 fabric.send_s2c(remote, tx_buf[..end].to_vec());
@@ -2460,7 +2421,7 @@ pub(super) mod virtual_quic_test {
                     if timer_slot
                         .as_mut()
                         .poll_deadline(
-                            server_timeline.at(dl),
+                            server_bridge.to_mono_checked(dl).unwrap_or(MonoTime::MAX),
                             FakeRuntime::now,
                             FakeRuntime::sleep_until,
                             cx,
@@ -2562,6 +2523,7 @@ pub(super) mod virtual_quic_test {
         stream_bufs: &'a mut HashMap<(ConnectionHandle, StreamId), Vec<u8>>,
         held_replies: &'a mut HashMap<(ConnectionHandle, StreamId), Vec<u8>>,
         stats: &'a VirtualServerStats,
+        bridge: QuinnInstantBridge,
         on_query: &'a mut F,
     }
 
@@ -2571,10 +2533,11 @@ pub(super) mod virtual_quic_test {
         fabric: &VirtualUdpFabric,
         remote: SocketAddr,
         tx_buf: &mut Vec<u8>,
+        bridge: QuinnInstantBridge,
     ) {
         loop {
             tx_buf.clear();
-            if let Some(tx) = conn.poll_transmit(FakeRuntime::now(), 1, tx_buf) {
+            if let Some(tx) = conn.poll_transmit(bridge.to_quinn(FakeRuntime::now()), 1, tx_buf) {
                 let end = tx.size.min(tx_buf.len());
                 if end > 0 {
                     fabric.send_s2c(remote, tx_buf[..end].to_vec());
@@ -2649,7 +2612,13 @@ pub(super) mod virtual_quic_test {
                     let headers_only =
                         encode_virtual_h3_response(&[], VirtualH3ResponseOpts::default());
                     let _ = conn.send_stream(id).write(&headers_only);
-                    flush_virtual_server_tx(conn, state.fabric, state.remote, state.tx_buf);
+                    flush_virtual_server_tx(
+                        conn,
+                        state.fabric,
+                        state.remote,
+                        state.tx_buf,
+                        state.bridge,
+                    );
                     let _ = conn
                         .send_stream(id)
                         .reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
@@ -2692,10 +2661,16 @@ pub(super) mod virtual_quic_test {
                         && let Some(goaway) = encode_goaway_frame(last_stream_id)
                     {
                         let _ = conn.send_stream(ctrl).write(&goaway);
-                        flush_virtual_server_tx(conn, state.fabric, state.remote, state.tx_buf);
+                        flush_virtual_server_tx(
+                            conn,
+                            state.fabric,
+                            state.remote,
+                            state.tx_buf,
+                            state.bridge,
+                        );
                     }
                     conn.close(
-                        FakeRuntime::now(),
+                        state.bridge.to_quinn(FakeRuntime::now()),
                         VarInt::from_u64(close_code).unwrap_or(VarInt::MAX),
                         Bytes::from_static(b"goaway and close"),
                     );
@@ -2705,17 +2680,23 @@ pub(super) mod virtual_quic_test {
                         let _ = conn
                             .send_stream(push_id)
                             .write(&[PUSH_STREAM_TYPE as u8, 0x00]);
-                        flush_virtual_server_tx(conn, state.fabric, state.remote, state.tx_buf);
+                        flush_virtual_server_tx(
+                            conn,
+                            state.fabric,
+                            state.remote,
+                            state.tx_buf,
+                            state.bridge,
+                        );
                     }
                     conn.close(
-                        FakeRuntime::now(),
+                        state.bridge.to_quinn(FakeRuntime::now()),
                         VarInt::from_u64(close_code).unwrap_or(VarInt::MAX),
                         Bytes::from_static(b"push and close"),
                     );
                 }
                 VirtualDoh3Action::CloseConnection(code) => {
                     conn.close(
-                        FakeRuntime::now(),
+                        state.bridge.to_quinn(FakeRuntime::now()),
                         VarInt::from_u64(code).unwrap_or(VarInt::MAX),
                         Bytes::from_static(b"virtual doh3 close"),
                     );
@@ -2751,8 +2732,8 @@ pub(super) mod virtual_quic_test {
         let mut early_replied_streams: HashSet<(ConnectionHandle, StreamId)> = HashSet::new();
         let mut response_buf = Vec::new();
         let mut tx_buf = Vec::new();
-        let server_timeline = Timeline::new(FakeRuntime::now());
-        let mut timer_slot = pin!(ArmedTimer::<FakeSleep>::new(server_timeline));
+        let server_bridge = QuinnInstantBridge::new(FakeRuntime::now());
+        let mut timer_slot = pin!(ArmedTimer::<FakeSleep>::new());
 
         poll_fn::<(), _>(|cx| {
             for _ in 0..32 {
@@ -2772,7 +2753,7 @@ pub(super) mod virtual_quic_test {
                         break;
                     };
                     progressed = true;
-                    let now = FakeRuntime::now();
+                    let now = server_bridge.to_quinn(FakeRuntime::now());
                     response_buf.clear();
                     match endpoint.handle(
                         now,
@@ -2839,7 +2820,7 @@ pub(super) mod virtual_quic_test {
                         continue;
                     };
                     let remote = *remote;
-                    let now = FakeRuntime::now();
+                    let now = server_bridge.to_quinn(FakeRuntime::now());
                     if let Some(dl) = conn.poll_timeout() {
                         if dl <= now {
                             conn.handle_timeout(now);
@@ -2868,7 +2849,13 @@ pub(super) mod virtual_quic_test {
                                     // immediately send 1-RTT CONNECTION_CLOSE(code) so the
                                     // client observes `Event::Connected` with
                                     // `conn.is_closed() == true` before `Event::ConnectionLost`.
-                                    flush_virtual_server_tx(conn, &fabric, remote, &mut tx_buf);
+                                    flush_virtual_server_tx(
+                                        conn,
+                                        &fabric,
+                                        remote,
+                                        &mut tx_buf,
+                                        server_bridge,
+                                    );
                                     conn.close(
                                         now,
                                         VarInt::from_u64(code).unwrap_or(VarInt::MAX),
@@ -2970,6 +2957,7 @@ pub(super) mod virtual_quic_test {
                                         stream_bufs: &mut stream_bufs,
                                         held_replies: &mut held_replies,
                                         stats: &stats,
+                                        bridge: server_bridge,
                                         on_query: &mut on_query,
                                     };
                                     drain_virtual_doh3_stream(
@@ -3008,6 +2996,7 @@ pub(super) mod virtual_quic_test {
                                     stream_bufs: &mut stream_bufs,
                                     held_replies: &mut held_replies,
                                     stats: &stats,
+                                    bridge: server_bridge,
                                     on_query: &mut on_query,
                                 };
                                 drain_virtual_doh3_stream(
@@ -3041,7 +3030,11 @@ pub(super) mod virtual_quic_test {
 
                     loop {
                         tx_buf.clear();
-                        if let Some(tx) = conn.poll_transmit(FakeRuntime::now(), 1, &mut tx_buf) {
+                        if let Some(tx) = conn.poll_transmit(
+                            server_bridge.to_quinn(FakeRuntime::now()),
+                            1,
+                            &mut tx_buf,
+                        ) {
                             let end = tx.size.min(tx_buf.len());
                             if end > 0 {
                                 fabric.send_s2c(remote, tx_buf[..end].to_vec());
@@ -3071,7 +3064,7 @@ pub(super) mod virtual_quic_test {
                     if timer_slot
                         .as_mut()
                         .poll_deadline(
-                            server_timeline.at(dl),
+                            server_bridge.to_mono_checked(dl).unwrap_or(MonoTime::MAX),
                             FakeRuntime::now,
                             FakeRuntime::sleep_until,
                             cx,
@@ -3341,9 +3334,8 @@ mod tests {
     fn armed_timer_mono_time_past_future_rearm_segmentation_and_early_wake() {
         // 1. Past deadline resolves immediately with zero timer arms.
         FakeRuntime::enter(|rt| {
-            let timeline = Timeline::new(FakeRuntime::now());
             let arm_count = AtomicUsize::new(0);
-            let mut timer = pin!(ArmedTimer::new(timeline));
+            let mut timer = pin!(ArmedTimer::new());
             let mut cx = Context::from_waker(Waker::noop());
 
             assert!(
@@ -3381,9 +3373,8 @@ mod tests {
         // 2. Future deadline + re-arming to later and earlier MonoTime targets.
         FakeRuntime::enter(|rt| {
             let start = FakeRuntime::now();
-            let timeline = Timeline::new(start);
             let arm_count = AtomicUsize::new(0);
-            let mut timer = pin!(ArmedTimer::new(timeline));
+            let mut timer = pin!(ArmedTimer::new());
             let mut cx = Context::from_waker(Waker::noop());
 
             let d1 = MonoTime::ZERO.plus(Duration::from_secs(10));
@@ -3404,7 +3395,7 @@ mod tests {
             assert_eq!(arm_count.load(Ordering::SeqCst), 1);
             assert_eq!(
                 rt.clock().next_deadline(),
-                Some(start + Duration::from_secs(10))
+                Some(start.plus(Duration::from_secs(10)))
             );
 
             // Polling with the same deadline must NOT re-arm.
@@ -3443,7 +3434,7 @@ mod tests {
             assert_eq!(arm_count.load(Ordering::SeqCst), 2);
             assert_eq!(
                 rt.clock().next_deadline(),
-                Some(start + Duration::from_secs(4))
+                Some(start.plus(Duration::from_secs(4)))
             );
 
             // Re-arming to a later deadline replaces the sleep again.
@@ -3465,7 +3456,7 @@ mod tests {
             assert_eq!(arm_count.load(Ordering::SeqCst), 3);
             assert_eq!(
                 rt.clock().next_deadline(),
-                Some(start + Duration::from_secs(7))
+                Some(start.plus(Duration::from_secs(7)))
             );
 
             rt.advance(Duration::from_secs(4));
@@ -3489,9 +3480,8 @@ mod tests {
         //    firing prematurely.
         FakeRuntime::enter(|rt| {
             let start = FakeRuntime::now();
-            let timeline = Timeline::new(start);
             let target = MonoTime::ZERO.plus(MAX_SLEEP_SEGMENT + Duration::from_secs(30));
-            let mut timer = pin!(ArmedTimer::new(timeline));
+            let mut timer = pin!(ArmedTimer::new());
             let mut cx = Context::from_waker(Waker::noop());
 
             assert!(
@@ -3500,7 +3490,10 @@ mod tests {
                     .poll_deadline(target, FakeRuntime::now, FakeRuntime::sleep_until, &mut cx)
                     .is_pending()
             );
-            assert_eq!(rt.clock().next_deadline(), Some(start + MAX_SLEEP_SEGMENT));
+            assert_eq!(
+                rt.clock().next_deadline(),
+                Some(start.plus(MAX_SLEEP_SEGMENT))
+            );
 
             rt.advance(MAX_SLEEP_SEGMENT);
             assert!(
@@ -3512,7 +3505,7 @@ mod tests {
             );
             assert_eq!(
                 rt.clock().next_deadline(),
-                Some(start + MAX_SLEEP_SEGMENT + Duration::from_secs(30))
+                Some(start.plus(MAX_SLEEP_SEGMENT + Duration::from_secs(30)))
             );
 
             rt.advance(Duration::from_secs(30));
@@ -3527,9 +3520,8 @@ mod tests {
         // 4. Early-waking mock sleep future re-arms once and cooperatively
         //    yields instead of prematurely firing or busy-spinning.
         FakeRuntime::enter(|rt| {
-            let timeline = Timeline::new(FakeRuntime::now());
             let target = MonoTime::ZERO.plus(Duration::from_secs(5));
-            let mut timer = pin!(ArmedTimer::<std::future::Ready<()>>::new(timeline));
+            let mut timer = pin!(ArmedTimer::<std::future::Ready<()>>::new());
             let arm_count = AtomicUsize::new(0);
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -3571,8 +3563,7 @@ mod tests {
         //    of `MonoTime::MAX` instead of parking timerless, and parks timerless
         //    only once `now_mono == MonoTime::MAX`.
         FakeRuntime::enter(|_rt| {
-            let timeline = Timeline::new(FakeRuntime::now());
-            let mut timer = pin!(ArmedTimer::new(timeline));
+            let mut timer = pin!(ArmedTimer::new());
             let mut cx = Context::from_waker(Waker::noop());
 
             let near_max = MonoTime::MAX.minus(Duration::from_millis(50));
@@ -3649,7 +3640,6 @@ mod tests {
                 b"doq",
             )
             .unwrap();
-            let timeline = Timeline::new(FakeRuntime::now());
             let connect_res = Arc::new(parking_lot::Mutex::new(None));
             let connect_res_bg = Arc::clone(&connect_res);
             FakeRuntime::spawn_send(async move {
@@ -3657,7 +3647,6 @@ mod tests {
                     "127.0.0.1:853".parse().unwrap(),
                     "virtual.doq.test",
                     client_cfg,
-                    timeline,
                 )
                 .await
                 .unwrap();
@@ -3695,7 +3684,7 @@ mod tests {
             // `last_server_activity`.
             let activity_before = est.proto.last_server_activity;
             rt.advance(Duration::from_secs(2));
-            let later = est.timeline.at(FakeRuntime::now());
+            let later = FakeRuntime::now();
             est.proto
                 .handle_datagram(later, &[0x40, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
             assert_eq!(
@@ -3724,13 +3713,11 @@ mod tests {
                 b"doq",
             )
             .unwrap();
-            let timeline = Timeline::new(FakeLocalRuntime::now());
             let est = rt.block_on(async move {
                 connect_dns_quic::<VirtualUdpTransport>(
                     "127.0.0.1:853".parse().unwrap(),
                     "virtual.doq.test",
                     client_cfg,
-                    timeline,
                 )
                 .await
                 .unwrap()
@@ -3793,7 +3780,6 @@ mod tests {
                     "127.0.0.1:853".parse().unwrap(),
                     "virtual.doq.test",
                     client_cfg,
-                    Timeline::new(FakeRuntime::now()),
                 ))
                 .err()
                 .expect("server selecting incompatible ALPN `h2` must fail with AlpnMismatch");
@@ -3852,7 +3838,6 @@ mod tests {
                     "127.0.0.1:853".parse().unwrap(),
                     "virtual.doq.test",
                     client_cfg,
-                    Timeline::new(FakeRuntime::now()),
                 ))
                 .err()
                 .expect("server omitting ALPN must fail with AlpnMismatch");
@@ -4227,7 +4212,6 @@ mod tests {
             let mut transport = dns_quic_transport_config(Duration::from_secs(30), 0);
             transport.initial_rtt(Duration::from_millis(10));
             let client_cfg = build_dns_quic_client_config(rustls_cfg, transport, alpn).unwrap();
-            let timeline = Timeline::new(FakeRuntime::now());
             let mut proto =
                 DnsQuicProto::new_client(MonoTime::ZERO, server_addr, server_name, client_cfg)
                     .unwrap();
@@ -4264,7 +4248,6 @@ mod tests {
             let mut driver = pin!(drive_dns_quic::<VirtualUdpTransport, _>(
                 &sock,
                 &mut proto,
-                timeline,
                 &mut handler,
             ));
 
@@ -4400,7 +4383,6 @@ mod tests {
                 let client_cfg =
                     build_dns_quic_client_config(rustls_cfg, make_transport(), alpn).unwrap();
 
-                let timeline = Timeline::new(FakeRuntime::now());
                 let mut proto =
                     DnsQuicProto::new_client(MonoTime::ZERO, server_addr, server_name, client_cfg)
                         .unwrap();
@@ -4436,7 +4418,6 @@ mod tests {
                 let mut driver = pin!(drive_dns_quic::<VirtualUdpTransport, _>(
                     &sock,
                     &mut proto,
-                    timeline,
                     &mut handler,
                 ));
 
@@ -4482,7 +4463,7 @@ mod tests {
                 // datagram with ZERO clock advance: must wake `drive_dns_quic`
                 // immediately (no 100ms deafness in normal mode, no permanent
                 // deadlock in saturated mode!).
-                let server_now = server_bridge.to_quinn(timeline.at(FakeRuntime::now()));
+                let server_now = server_bridge.to_quinn(FakeRuntime::now());
                 server_conn.close(
                     server_now,
                     VarInt::from_u32(DnsQuicKind::DOQ_NO_ERROR as u32),
@@ -4539,7 +4520,6 @@ mod tests {
                 let client_cfg =
                     build_dns_quic_client_config(rustls_cfg, make_transport(), alpn).unwrap();
 
-                let timeline = Timeline::new(FakeRuntime::now());
                 let mut proto =
                     DnsQuicProto::new_client(MonoTime::ZERO, server_addr, server_name, client_cfg)
                         .unwrap();
@@ -4566,7 +4546,7 @@ mod tests {
                     .max_delta()
                     .saturating_add(Duration::from_secs(60));
                 rt.advance(sat_jump);
-                let sat_now = timeline.at(FakeRuntime::now());
+                let sat_now = FakeRuntime::now();
                 for _ in 0..8 {
                     if proto.poll_timeout(sat_now) != Some(sat_now) {
                         break;
@@ -4593,7 +4573,6 @@ mod tests {
                     let mut driver = pin!(drive_dns_quic::<VirtualUdpTransport, _>(
                         &sock,
                         &mut proto,
-                        timeline,
                         &mut handler,
                     ));
 
@@ -4641,7 +4620,7 @@ mod tests {
                         !sent.is_empty(),
                         "unblocked send_slot before Poll 2 must transmit CONNECTION_CLOSE"
                     );
-                    let server_now = server_bridge.to_quinn(timeline.at(FakeRuntime::now()));
+                    let server_now = server_bridge.to_quinn(FakeRuntime::now());
                     let mut resp = Vec::new();
                     let mut saw_app_close = false;
                     for (from, pkt) in sent {

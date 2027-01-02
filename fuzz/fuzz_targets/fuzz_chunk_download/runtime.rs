@@ -6,8 +6,9 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
+use aioduct::MonoTime;
 use aioduct::__fuzz::chunk_download::response_new;
 use aioduct::__fuzz::http_date::{assemble_http_date, format_imf_fixdate};
 use aioduct::chunk_download::{ChunkSink, ChunkedDownloadResult};
@@ -27,36 +28,28 @@ pub(crate) type BoxSendTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>
 pub(crate) type BoxLocalTask = Pin<Box<dyn Future<Output = ()> + 'static>>;
 
 pub(crate) struct FuzzClockState {
-    elapsed: Duration,
+    now: MonoTime,
     next_id: u64,
-    timers: BTreeMap<(Instant, u64), Waker>,
+    timers: BTreeMap<(MonoTime, u64), Waker>,
 }
 
 pub(crate) struct FuzzClock {
-    origin: Instant,
     state: Mutex<FuzzClockState>,
-}
-
-pub(crate) fn fuzz_clock_origin() -> Instant {
-    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *ORIGIN.get_or_init(Instant::now)
 }
 
 impl FuzzClock {
     fn new() -> Self {
         Self {
-            origin: fuzz_clock_origin(),
             state: Mutex::new(FuzzClockState {
-                elapsed: Duration::ZERO,
+                now: MonoTime::ZERO,
                 next_id: 1,
                 timers: BTreeMap::new(),
             }),
         }
     }
 
-    fn now(&self) -> Instant {
-        let elapsed = self.state.lock().unwrap_or_else(|e| e.into_inner()).elapsed;
-        self.origin.checked_add(elapsed).unwrap_or(self.origin)
+    fn now(&self) -> MonoTime {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).now
     }
 
     fn advance_to_next_timer(&self) -> bool {
@@ -65,11 +58,10 @@ impl FuzzClock {
             let Some((&(deadline, _), _)) = st.timers.first_key_value() else {
                 return false;
             };
-            let target_elapsed = deadline.saturating_duration_since(self.origin);
-            if target_elapsed > st.elapsed {
-                st.elapsed = target_elapsed;
+            if deadline > st.now {
+                st.now = deadline;
             }
-            let now = self.origin.checked_add(st.elapsed).unwrap_or(self.origin);
+            let now = st.now;
             let mut due = Vec::new();
             while let Some((&(d, id), _)) = st.timers.first_key_value() {
                 if d <= now {
@@ -140,13 +132,13 @@ impl Wake for NotifyFlag {
 
 pub(crate) struct FuzzVirtualSleep {
     clock: Option<Arc<FuzzClock>>,
-    deadline: Instant,
+    deadline: MonoTime,
     id: Option<u64>,
     done: bool,
 }
 
 impl FuzzVirtualSleep {
-    fn until(deadline: Instant) -> Self {
+    fn until(deadline: MonoTime) -> Self {
         Self {
             clock: active_fuzz_clock(),
             deadline,
@@ -171,7 +163,7 @@ impl Future for FuzzVirtualSleep {
             return Poll::Ready(());
         };
         let mut st = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = clock.origin.checked_add(st.elapsed).unwrap_or(clock.origin);
+        let now = st.now;
         if this.deadline <= now {
             if let Some(id) = this.id.take() {
                 st.timers.remove(&(this.deadline, id));
@@ -212,8 +204,8 @@ impl RuntimeCompletion for FuzzSendRuntime {
     type Mode = SendMode;
     type Sleep = FuzzVirtualSleep;
 
-    fn now() -> Instant {
-        active_fuzz_clock().map_or_else(fuzz_clock_origin, |c| c.now())
+    fn now() -> MonoTime {
+        active_fuzz_clock().map_or(MonoTime::ZERO, |c| c.now())
     }
 
     fn system_time() -> SystemTime {
@@ -221,11 +213,10 @@ impl RuntimeCompletion for FuzzSendRuntime {
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
-        let now = Self::now();
-        FuzzVirtualSleep::until(now.checked_add(duration).unwrap_or(now))
+        FuzzVirtualSleep::until(Self::now().saturating_add(duration))
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         FuzzVirtualSleep::until(deadline)
     }
 
@@ -248,8 +239,8 @@ impl RuntimeCompletion for FuzzLocalRuntime {
     type Mode = LocalMode;
     type Sleep = FuzzVirtualSleep;
 
-    fn now() -> Instant {
-        active_fuzz_clock().map_or_else(fuzz_clock_origin, |c| c.now())
+    fn now() -> MonoTime {
+        active_fuzz_clock().map_or(MonoTime::ZERO, |c| c.now())
     }
 
     fn system_time() -> SystemTime {
@@ -257,11 +248,10 @@ impl RuntimeCompletion for FuzzLocalRuntime {
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
-        let now = Self::now();
-        FuzzVirtualSleep::until(now.checked_add(duration).unwrap_or(now))
+        FuzzVirtualSleep::until(Self::now().saturating_add(duration))
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         FuzzVirtualSleep::until(deadline)
     }
 
@@ -286,8 +276,8 @@ impl RuntimeCompletion for DropSpawnRuntime {
     type Mode = SendMode;
     type Sleep = Ready<()>;
 
-    fn now() -> Instant {
-        fuzz_clock_origin()
+    fn now() -> MonoTime {
+        MonoTime::ZERO
     }
 
     fn system_time() -> SystemTime {
@@ -298,7 +288,7 @@ impl RuntimeCompletion for DropSpawnRuntime {
         future::ready(())
     }
 
-    fn sleep_until(_deadline: Instant) -> Self::Sleep {
+    fn sleep_until(_deadline: MonoTime) -> Self::Sleep {
         future::ready(())
     }
 

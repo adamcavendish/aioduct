@@ -17,7 +17,7 @@ use super::{
     BlockingRuntime, ConnectorLocal, EndpointPlan, EndpointQuery, Resolve, ResolvePlan,
     ResolveRequest, RuntimeCompletion, RuntimePoll, TransportLifetime,
 };
-use crate::core::time::{MonoTime, Timeline};
+use crate::core::time::MonoTime;
 
 /// Tokio async runtime implementation.
 ///
@@ -54,8 +54,8 @@ impl RuntimeCompletion for TokioRuntime {
     type Mode = crate::mode::SendMode;
     type Sleep = TokioSleep;
 
-    fn now() -> Instant {
-        tokio::time::Instant::now().into_std()
+    fn now() -> MonoTime {
+        crate::clock::system_timeline().at(tokio::time::Instant::now().into_std())
     }
 
     fn system_time() -> SystemTime {
@@ -63,21 +63,15 @@ impl RuntimeCompletion for TokioRuntime {
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
-        let timeline = Timeline::new(Self::now());
-        let end = MonoTime::ZERO.saturating_add(duration);
         TokioSleep {
-            timeline,
-            end,
+            end: Self::now().checked_add(duration),
             inner: None,
         }
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
-        let timeline = Timeline::new(Self::now());
-        let end = timeline.at(deadline);
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         TokioSleep {
-            timeline,
-            end,
+            end: Some(deadline),
             inner: None,
         }
     }
@@ -383,8 +377,7 @@ pin_project! {
     /// Tokio-backed sleep future using bounded segments so far-future and
     /// `Duration::MAX` waits never panic or hit OS IOCP/epoll/kqueue ceilings.
     pub struct TokioSleep {
-        timeline: Timeline,
-        end: MonoTime,
+        end: Option<MonoTime>,
         #[pin]
         inner: Option<tokio::time::Sleep>,
     }
@@ -395,20 +388,23 @@ impl Future for TokioSleep {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
+        let Some(end) = *this.end else {
+            return Poll::Pending;
+        };
+        let timeline = crate::clock::system_timeline();
         let mut rearmed = false;
         loop {
-            let now = TokioRuntime::now();
-            let now_mono = this.timeline.at(now);
-            if now_mono >= *this.end {
+            let now_std = tokio::time::Instant::now().into_std();
+            let now_mono = timeline.at(now_std);
+            if now_mono >= end {
                 this.inner.set(None);
                 return Poll::Ready(());
             }
             if this.inner.is_none() {
-                let segment = this
-                    .end
+                let segment = end
                     .saturating_duration_since(now_mono)
                     .min(crate::runtime::time::MAX_SLEEP_SEGMENT);
-                let Some(target) = safe_tokio_deadline(now, segment) else {
+                let Some(target) = safe_tokio_deadline(now_std, segment) else {
                     return Poll::Pending;
                 };
                 this.inner.set(Some(tokio::time::sleep_until(
@@ -421,7 +417,7 @@ impl Future for TokioSleep {
                 }
                 this.inner.set(None);
                 if rearmed {
-                    if this.timeline.at(TokioRuntime::now()) >= *this.end {
+                    if timeline.at(tokio::time::Instant::now().into_std()) >= end {
                         return Poll::Ready(());
                     }
                     cx.waker().wake_by_ref();
@@ -543,7 +539,6 @@ mod tests {
         use std::task::{Context, Waker};
 
         use crate::runtime::RuntimeCompletion;
-        use crate::runtime::fake::FakeClock;
 
         // Advance first so `checked_sub(1s)` is unconditionally `Some` even on
         // freshly booted hosts with < 1s uptime.
@@ -558,7 +553,7 @@ mod tests {
         assert_eq!(<TokioRuntime as RuntimeCompletion>::now(), start);
 
         // `sleep_until` auto-advances paused Tokio time to the exact deadline.
-        let deadline = start + Duration::from_secs(42);
+        let deadline = start.plus(Duration::from_secs(42));
         <TokioRuntime as RuntimeCompletion>::sleep_until(deadline).await;
         assert_eq!(<TokioRuntime as RuntimeCompletion>::now(), deadline);
 
@@ -572,17 +567,14 @@ mod tests {
         assert!(relative.as_mut().poll(&mut cx).is_ready());
         assert_eq!(
             <TokioRuntime as RuntimeCompletion>::now(),
-            deadline + Duration::from_secs(10)
+            deadline.plus(Duration::from_secs(10))
         );
 
-        // Near-`Instant::MAX` deadlines and `Duration::MAX` must never panic on
+        // `MonoTime::MAX` deadlines and `Duration::MAX` must never panic on
         // poll, and `sleep(Duration::MAX)` must not complete early at Tokio's
         // 30-year `safe_delay` cap.
-        let clock = FakeClock::new();
-        clock.advance(Duration::MAX);
-        let max_instant = clock.now();
         let mut far = pin!(<TokioRuntime as RuntimeCompletion>::sleep_until(
-            max_instant
+            MonoTime::MAX
         ));
         assert!(far.as_mut().poll(&mut cx).is_pending());
 
@@ -592,7 +584,7 @@ mod tests {
         <TokioRuntime as RuntimeCompletion>::sleep(long_dur).await;
         assert_eq!(
             <TokioRuntime as RuntimeCompletion>::now(),
-            before_long + long_dur
+            before_long.plus(long_dur)
         );
 
         let mut max_rel = pin!(<TokioRuntime as RuntimeCompletion>::sleep(Duration::MAX));
@@ -602,6 +594,30 @@ mod tests {
 
         // `safe_tokio_deadline` returns `None` cleanly when `now` is within 2ms
         // of host `Instant::MAX` (no panic, no backward-clamp spin).
+        let base = std::time::Instant::now();
+        let mut lo_secs = 0u64;
+        let mut hi_secs = u64::MAX;
+        while lo_secs < hi_secs {
+            let mid = lo_secs + (hi_secs - lo_secs).div_ceil(2);
+            if base.checked_add(Duration::from_secs(mid)).is_some() {
+                lo_secs = mid;
+            } else {
+                hi_secs = mid - 1;
+            }
+        }
+        let mut lo_nanos = 0u32;
+        let mut hi_nanos = 999_999_999u32;
+        while lo_nanos < hi_nanos {
+            let mid = lo_nanos + (hi_nanos - lo_nanos).div_ceil(2);
+            if base.checked_add(Duration::new(lo_secs, mid)).is_some() {
+                lo_nanos = mid;
+            } else {
+                hi_nanos = mid - 1;
+            }
+        }
+        let max_instant = base
+            .checked_add(Duration::new(lo_secs, lo_nanos))
+            .unwrap_or(base);
         assert_eq!(
             super::safe_tokio_deadline(max_instant, Duration::from_secs(1)),
             None

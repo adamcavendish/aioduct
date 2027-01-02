@@ -237,7 +237,7 @@ async fn wait_until<R: RuntimeCompletion, F>(timeout: Duration, mut condition: F
 where
     F: FnMut() -> bool,
 {
-    let deadline = R::now() + timeout;
+    let deadline = R::now().saturating_add(timeout);
     while !condition() {
         if R::now() >= deadline {
             return false;

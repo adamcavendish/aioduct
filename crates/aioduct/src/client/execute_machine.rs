@@ -1782,12 +1782,11 @@ pub(crate) mod fuzz_harness {
             Some(limit) => RedirectPolicy::limited(limit.min(5)),
         };
 
-        let lazy_clock = crate::clock::LazyMonoClock::fixed(fuzz_clock);
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(lazy_clock.clone());
+        let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(fuzz_clock);
         HttpEngineCore {
-            clock: lazy_clock.clone(),
-            pool: ConnectionPool::from_lazy_clock(lazy_clock.clone()),
+            clock: fuzz_clock,
+            pool: ConnectionPool::new_with_clock(fuzz_clock),
             wall_now: || {
                 std::time::SystemTime::UNIX_EPOCH
                     + std::time::Duration::from_secs(FUZZ_WALL_SECS as u64)
@@ -1837,7 +1836,7 @@ pub(crate) mod fuzz_harness {
             cache,
             hsts,
             adaptive_h2c: false,
-            h2c_probe_cache: H2cProbeCache::new_with_clock(lazy_clock),
+            h2c_probe_cache: H2cProbeCache::new_with_clock(fuzz_clock),
             connection_coalescing: false,
             sensitive_headers,
             #[cfg(feature = "rustls")]
@@ -1914,7 +1913,7 @@ pub(crate) mod fuzz_harness {
             headers,
             body,
             version: None,
-            timeouts: AttemptTimeouts::with_clock(core.clock.resolve(), None, None),
+            timeouts: AttemptTimeouts::with_clock(core.clock, None, None),
             read_timeout: None,
             no_decompression: false,
             bypass_cache: cfg.bypass_cache,

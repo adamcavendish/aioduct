@@ -3831,10 +3831,10 @@ fn deterministic_0rtt_accept_and_reject_stream_id_reuse_and_waiter_wakeup() {
 #[test]
 #[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
 fn runtime_poll_quic_with_clock_rejects_mismatched_runtime_in_debug() {
-    use crate::clock::LazyMonoClock;
+    use crate::clock::MonoClock;
     use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
 
-    let mismatched = LazyMonoClock::for_runtime::<FakeLocalRuntime>();
+    let mismatched = MonoClock::for_runtime::<FakeLocalRuntime>();
     let _ = super::RuntimePollQuic::<FakeRuntime>::with_clock(mismatched);
 }
 
@@ -3842,9 +3842,9 @@ fn runtime_poll_quic_with_clock_rejects_mismatched_runtime_in_debug() {
 #[test]
 #[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
 fn runtime_local_quic_with_clock_rejects_mismatched_runtime_in_debug() {
-    use crate::clock::LazyMonoClock;
+    use crate::clock::MonoClock;
     use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
 
-    let mismatched = LazyMonoClock::for_runtime::<FakeRuntime>();
+    let mismatched = MonoClock::for_runtime::<FakeRuntime>();
     let _ = super::RuntimeLocalQuic::<FakeLocalRuntime>::with_clock(mismatched);
 }

@@ -37,7 +37,7 @@ use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, FramedDnsQuery, IpFamily, UDP_RECV_BUF_LEN};
 use crate::AioductError;
 use crate::clock::MonoClock;
-use crate::core::time::{MonoTime, Timeline, UnixTime};
+use crate::core::time::{MonoTime, UnixTime};
 use crate::dns::DnsError;
 use crate::dns::addr_select::SourceAddressInfo;
 #[cfg(any(feature = "doh", feature = "doh3"))]
@@ -94,7 +94,7 @@ const MAX_MDNS_INTERFACE_REFRESH_ATTEMPTS: usize = 3;
 enum StoreClock {
     Mono(MonoClock),
     #[cfg(any(test, feature = "__fuzz"))]
-    Transport(Timeline),
+    Transport,
 }
 
 impl StoreClock {
@@ -103,7 +103,7 @@ impl StoreClock {
         match self {
             Self::Mono(clock) => clock.now(),
             #[cfg(any(test, feature = "__fuzz"))]
-            Self::Transport(timeline) => timeline.at(T::now()),
+            Self::Transport => T::now(),
         }
     }
 }
@@ -111,15 +111,14 @@ impl StoreClock {
 /// Paired execution and persistent-store clocks for one lookup driven on
 /// transport `T`.
 ///
-/// When `same_timeline` is `true` (`DnsResolver<R>` and test/fuzz
-/// `TransportLazy` harnesses), [`Self::sample`] reads `T::now()` once and
-/// returns `LookupTime::same(...)`. When `false` (`DnsResolver<SystemClock>`),
+/// When `same_timeline` is `true` (`DnsResolver<R>` and test/fuzz `Transport`
+/// harnesses), [`Self::sample`] reads `T::now()` once and returns
+/// `LookupTime::same(...)`. When `false` (`DnsResolver<SystemClock>`),
 /// `execution` deadlines stay on the driving transport's clock while persistent
 /// store state (`DnsCache`, `ServerTracker`, `SystemConfig`, `MdnsInterfaceCache`)
 /// stays coherently anchored on `MonoClock::system()`.
 #[derive(Clone, Copy)]
 struct LookupClock {
-    exec_timeline: Timeline,
     store: StoreClock,
     same_timeline: bool,
 }
@@ -127,61 +126,40 @@ struct LookupClock {
 impl LookupClock {
     fn init<T: DnsTransport>(resolver_clock: &ResolverClock) -> (Self, MonoTime) {
         match resolver_clock {
-            ResolverClock::System => {
-                let exec_timeline = Timeline::new(T::now());
-                let store_clock = MonoClock::system();
+            ResolverClock::System => (
+                Self {
+                    store: StoreClock::Mono(MonoClock::system()),
+                    same_timeline: false,
+                },
+                T::now(),
+            ),
+            ResolverClock::Runtime(clock) => {
+                #[cfg(any(test, feature = "__fuzz"))]
+                let same_timeline = !clock.is_virtual();
+                #[cfg(not(any(test, feature = "__fuzz")))]
+                let same_timeline = true;
                 (
                     Self {
-                        exec_timeline,
-                        store: StoreClock::Mono(store_clock),
-                        same_timeline: false,
+                        store: StoreClock::Mono(*clock),
+                        same_timeline,
                     },
-                    MonoTime::ZERO,
+                    T::now(),
                 )
-            }
-            ResolverClock::Runtime(once_clock) => {
-                let (store_clock, maybe_timeline, store_now) = once_clock.resolve_with_timeline();
-                if let Some(timeline) = maybe_timeline {
-                    (
-                        Self {
-                            exec_timeline: timeline,
-                            store: StoreClock::Mono(store_clock),
-                            same_timeline: true,
-                        },
-                        store_now,
-                    )
-                } else {
-                    let exec_timeline = Timeline::new(T::now());
-                    (
-                        Self {
-                            exec_timeline,
-                            store: StoreClock::Mono(store_clock),
-                            same_timeline: false,
-                        },
-                        MonoTime::ZERO,
-                    )
-                }
             }
             #[cfg(any(test, feature = "__fuzz"))]
-            ResolverClock::TransportLazy(lock) => {
-                let instant = T::now();
-                let timeline = *lock.get_or_init(|| Timeline::new(instant));
-                let now = timeline.at(instant);
-                (
-                    Self {
-                        exec_timeline: timeline,
-                        store: StoreClock::Transport(timeline),
-                        same_timeline: true,
-                    },
-                    now,
-                )
-            }
+            ResolverClock::Transport => (
+                Self {
+                    store: StoreClock::Transport,
+                    same_timeline: true,
+                },
+                T::now(),
+            ),
         }
     }
 
     #[inline]
     fn execution_now<T: DnsTransport>(self) -> MonoTime {
-        self.exec_timeline.at(T::now())
+        T::now()
     }
 
     #[inline]
@@ -191,11 +169,12 @@ impl LookupClock {
 
     #[inline]
     fn sample<T: DnsTransport>(self) -> LookupTime {
+        let execution = T::now();
         if self.same_timeline {
-            LookupTime::same(self.exec_timeline.at(T::now()))
+            LookupTime::same(execution)
         } else {
             LookupTime {
-                execution: self.exec_timeline.at(T::now()),
+                execution,
                 store: self.store.now::<T>(),
             }
         }
@@ -203,7 +182,7 @@ impl LookupClock {
 
     #[inline]
     const fn deadline(self, end: MonoTime) -> MonoDeadline {
-        MonoDeadline::new(self.exec_timeline, end)
+        MonoDeadline::new(end)
     }
 }
 
@@ -648,21 +627,19 @@ where
 
 // ── Deadline timers parameterized over `DnsTransport` ────────────────────────
 
-/// Anchored [`MonoTime`] deadline carried through driver exchange and route
-/// probe steps so `timeline` and `end` stay paired without argument bloat.
+/// [`MonoTime`] deadline carried through driver exchange and route probe steps.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MonoDeadline {
-    timeline: Timeline,
     end: MonoTime,
 }
 
 impl MonoDeadline {
-    pub(super) const fn new(timeline: Timeline, end: MonoTime) -> Self {
-        Self { timeline, end }
+    pub(super) const fn new(end: MonoTime) -> Self {
+        Self { end }
     }
 
     fn is_expired<T: DnsTransport>(self) -> bool {
-        self.timeline.at(T::now()) >= self.end
+        T::now() >= self.end
     }
 
     pub(super) const fn sleep<T: DnsTransport>(self) -> SleepUntilMono<T> {
@@ -679,9 +656,8 @@ impl MonoDeadline {
 
 pin_project! {
     /// Sleep until a [`MonoDeadline`] on transport `T`, segmenting far-future
-    /// waits at [`MAX_SLEEP_SEGMENT`](crate::runtime::time::MAX_SLEEP_SEGMENT),
-    /// parking cleanly if unreachable on host `Instant`, and re-arming on early
-    /// wakes.
+    /// waits at [`MAX_SLEEP_SEGMENT`](crate::runtime::time::MAX_SLEEP_SEGMENT)
+    /// and re-arming on spurious early wakes.
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub(super) struct SleepUntilMono<T: DnsTransport> {
         deadline: MonoDeadline,
@@ -704,14 +680,7 @@ impl<T: DnsTransport> Future for SleepUntilMono<T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        poll_until_mono_deadline(
-            T::now,
-            T::sleep_until,
-            this.deadline.timeline,
-            this.deadline.end,
-            this.sleep,
-            cx,
-        )
+        poll_until_mono_deadline(T::now, T::sleep_until, this.deadline.end, this.sleep, cx)
     }
 }
 
@@ -750,7 +719,6 @@ impl<T: DnsTransport> ArmedMonoSleep<T> {
 
     pub(super) fn poll_deadline(
         &mut self,
-        timeline: Timeline,
         deadline: TimerDeadline,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
@@ -765,7 +733,7 @@ impl<T: DnsTransport> ArmedMonoSleep<T> {
         if needs_reset {
             self.armed = Some((
                 target_deadline,
-                Box::pin(MonoDeadline::new(timeline, target_deadline).sleep::<T>()),
+                Box::pin(MonoDeadline::new(target_deadline).sleep::<T>()),
             ));
         }
         if let Some((_, sleep)) = self.armed.as_mut()
@@ -2853,7 +2821,7 @@ mod tests {
         type Sleep = ScriptedSleep;
         type TcpStream = AsyncIoTcpStream;
 
-        fn now() -> Instant {
+        fn now() -> MonoTime {
             FakeRuntime::now()
         }
 
@@ -2861,7 +2829,7 @@ mod tests {
             FakeRuntime::system_time()
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
+        fn sleep_until(deadline: MonoTime) -> Self::Sleep {
             match SCRIPTED_CFG.with(std::cell::Cell::get).sleep {
                 ScriptedSleepMode::FakeClock => {
                     ScriptedSleep::Fake(FakeRuntime::sleep_until(deadline))
@@ -2995,21 +2963,18 @@ mod tests {
                 },
                 || {
                     let mut cx = Context::from_waker(Waker::noop());
-                    let timeline = Timeline::new(FakeRuntime::now());
                     // Already-elapsed deadline finishes immediately.
-                    let past = MonoTime::ZERO.minus(Duration::from_millis(5));
+                    let past = FakeRuntime::now().minus(Duration::from_millis(5));
                     assert!(
-                        pin!(MonoDeadline::new(timeline, past).sleep::<ScriptedTransport>())
+                        pin!(MonoDeadline::new(past).sleep::<ScriptedTransport>())
                             .poll(&mut cx)
                             .is_ready()
                     );
 
                     // Early-waking underlying timer re-arms and cooperatively yields
                     // until virtual clock passes `end` (zero busy-spin).
-                    let end = FakeRuntime::now() + Duration::from_millis(10);
-                    let mut sleep = pin!(
-                        MonoDeadline::new(timeline, timeline.at(end)).sleep::<ScriptedTransport>()
-                    );
+                    let end = FakeRuntime::now().plus(Duration::from_millis(10));
+                    let mut sleep = pin!(MonoDeadline::new(end).sleep::<ScriptedTransport>());
                     assert!(sleep.as_mut().poll(&mut cx).is_pending());
                     rt.advance(Duration::from_millis(10));
                     assert!(sleep.as_mut().poll(&mut cx).is_ready());
@@ -3025,12 +2990,9 @@ mod tests {
                     send: ScriptedSendMode::RetryEintr,
                 },
                 || {
-                    let timeline = Timeline::new(FakeRuntime::now());
-                    let end = FakeRuntime::now() + Duration::from_secs(5);
-                    let timed_out: Option<()> = rt.block_on(
-                        MonoDeadline::new(timeline, timeline.at(end))
-                            .race::<ScriptedTransport, _>(pending()),
-                    );
+                    let end = FakeRuntime::now().plus(Duration::from_secs(5));
+                    let timed_out: Option<()> =
+                        rt.block_on(MonoDeadline::new(end).race::<ScriptedTransport, _>(pending()));
                     assert!(timed_out.is_none());
                     assert_eq!(FakeRuntime::now(), end);
                     assert_eq!(rt.pending_timers(), 0);
@@ -3059,8 +3021,7 @@ mod tests {
     fn unsupported_transports_return_unsupported_transport_error() {
         let id = sample_exchange_id();
         let server = NameServer::udp("127.0.0.1:5353".parse().unwrap()).unwrap();
-        let timeline = Timeline::new(Instant::now());
-        let deadline = MonoDeadline::new(timeline, MonoTime::ZERO.plus(Duration::from_secs(2)));
+        let deadline = MonoDeadline::new(TestAsyncIoTransport::now().plus(Duration::from_secs(2)));
         let transports: Vec<QueryTransport> = vec![
             #[cfg(not(feature = "dot"))]
             QueryTransport::DoT {
@@ -3102,7 +3063,7 @@ mod tests {
                         transport,
                         packet: vec![0u8; 12],
                         deadline,
-                        store_clock: StoreClock::Transport(timeline),
+                        store_clock: StoreClock::Transport,
                     },
                 )
                 .await;
@@ -3129,11 +3090,7 @@ mod tests {
             let id = sample_exchange_id();
             let addr: SocketAddr = "127.0.0.1:8853".parse().unwrap();
             let invalid: SocketAddr = "0.0.0.0:8853".parse().unwrap();
-            let timeline = Timeline::new(FakeRuntime::now());
-            let past = MonoDeadline::new(
-                timeline,
-                timeline.at(FakeRuntime::now() - Duration::from_millis(5)),
-            );
+            let past = MonoDeadline::new(FakeRuntime::now().minus(Duration::from_millis(5)));
             let tls = DnsTlsConfig::default_lazy();
             let pool = DnsConnPool::new();
 
@@ -3161,10 +3118,7 @@ mod tests {
                             invalid,
                             Arc::clone(&dot_sni),
                             vec![0u8; 12],
-                            MonoDeadline::new(
-                                timeline,
-                                timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
-                            ),
+                            MonoDeadline::new(FakeRuntime::now().plus(Duration::from_secs(2))),
                             &tls,
                             &pool,
                         )
@@ -3175,14 +3129,14 @@ mod tests {
                             ..
                         }
                     ));
-                    let dot_deadline = FakeRuntime::now() + Duration::from_secs(3);
+                    let dot_deadline = FakeRuntime::now().plus(Duration::from_secs(3));
                     assert!(matches!(
                         run_dot_exchange::<ScriptedTransport>(
                             id,
                             addr,
                             dot_sni,
                             vec![0u8; 12],
-                            MonoDeadline::new(timeline, timeline.at(dot_deadline)),
+                            MonoDeadline::new(dot_deadline),
                             &tls,
                             &pool,
                         )
@@ -3217,10 +3171,7 @@ mod tests {
                             invalid,
                             Arc::clone(&doh_ep),
                             vec![0u8; 12],
-                            MonoDeadline::new(
-                                timeline,
-                                timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
-                            ),
+                            MonoDeadline::new(FakeRuntime::now().plus(Duration::from_secs(2))),
                             &tls,
                             &pool,
                         )
@@ -3231,14 +3182,14 @@ mod tests {
                             ..
                         }
                     ));
-                    let doh_deadline = FakeRuntime::now() + Duration::from_secs(3);
+                    let doh_deadline = FakeRuntime::now().plus(Duration::from_secs(3));
                     assert!(matches!(
                         run_doh_exchange::<ScriptedTransport>(
                             id,
                             addr,
                             doh_ep,
                             vec![0u8; 12],
-                            MonoDeadline::new(timeline, timeline.at(doh_deadline)),
+                            MonoDeadline::new(doh_deadline),
                             &tls,
                             &pool,
                         )
@@ -3256,7 +3207,7 @@ mod tests {
                         type Sleep = crate::runtime::fake::FakeSleep;
                         type TcpStream = AsyncIoTcpStream;
 
-                        fn now() -> Instant {
+                        fn now() -> MonoTime {
                             FakeRuntime::now()
                         }
 
@@ -3264,7 +3215,7 @@ mod tests {
                             FakeRuntime::system_time()
                         }
 
-                        fn sleep_until(deadline: Instant) -> Self::Sleep {
+                        fn sleep_until(deadline: MonoTime) -> Self::Sleep {
                             FakeRuntime::sleep_until(deadline)
                         }
 
@@ -3323,10 +3274,7 @@ mod tests {
                                 invalid,
                                 Arc::clone(&doq_sni),
                                 vec![0u8; 12],
-                                MonoDeadline::new(
-                                    timeline,
-                                    timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
-                                ),
+                                MonoDeadline::new(FakeRuntime::now().plus(Duration::from_secs(2))),
                                 &tls,
                                 &pool,
                             )
@@ -3339,14 +3287,14 @@ mod tests {
                         ));
                         // Silent UDP peer under FakeRuntime drives QUIC Initial PTO timers
                         // strictly on FakeRuntime's virtual clock and expires at `doq_deadline`.
-                        let doq_deadline = FakeRuntime::now() + Duration::from_secs(3);
+                        let doq_deadline = FakeRuntime::now().plus(Duration::from_secs(3));
                         assert!(matches!(
                             run_doq_exchange::<SilentQuicTransport>(
                                 id,
                                 addr,
                                 doq_sni,
                                 vec![0u8; 12],
-                                MonoDeadline::new(timeline, timeline.at(doq_deadline)),
+                                MonoDeadline::new(doq_deadline),
                                 &tls,
                                 &pool,
                             )
@@ -3383,10 +3331,7 @@ mod tests {
                                 invalid,
                                 Arc::clone(&doh3_ep),
                                 vec![0u8; 12],
-                                MonoDeadline::new(
-                                    timeline,
-                                    timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
-                                ),
+                                MonoDeadline::new(FakeRuntime::now().plus(Duration::from_secs(2))),
                                 &tls,
                                 &pool,
                             )
@@ -3397,14 +3342,14 @@ mod tests {
                                 ..
                             }
                         ));
-                        let doh3_deadline = FakeRuntime::now() + Duration::from_secs(3);
+                        let doh3_deadline = FakeRuntime::now().plus(Duration::from_secs(3));
                         assert!(matches!(
                             run_doh3_exchange::<SilentQuicTransport>(
                                 id,
                                 addr,
                                 doh3_ep,
                                 vec![0u8; 12],
-                                MonoDeadline::new(timeline, timeline.at(doh3_deadline)),
+                                MonoDeadline::new(doh3_deadline),
                                 &tls,
                                 &pool,
                             )
@@ -3427,11 +3372,8 @@ mod tests {
         let pool = DnsConnPool::new();
         // 1. Past deadlines short-circuit immediately on real TestAsyncIoTransport too.
         smol::block_on(async {
-            let wall_timeline = Timeline::new(Instant::now());
-            let wall_past = MonoDeadline::new(
-                wall_timeline,
-                MonoTime::ZERO.minus(Duration::from_millis(5)),
-            );
+            let wall_past =
+                MonoDeadline::new(TestAsyncIoTransport::now().minus(Duration::from_millis(5)));
             assert!(matches!(
                 run_udp_start::<TestAsyncIoTransport>(id, addr, vec![1, 2, 3], wall_past).await,
                 ExchangeStepOutcome::Timeout { .. }
@@ -3451,15 +3393,8 @@ mod tests {
 
         FakeRuntime::enter(|rt| {
             rt.advance(Duration::from_millis(10));
-            let timeline = Timeline::new(FakeRuntime::now());
-            let past = MonoDeadline::new(
-                timeline,
-                timeline.at(FakeRuntime::now() - Duration::from_millis(5)),
-            );
-            let future = MonoDeadline::new(
-                timeline,
-                timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
-            );
+            let past = MonoDeadline::new(FakeRuntime::now().minus(Duration::from_millis(5)));
+            let future = MonoDeadline::new(FakeRuntime::now().plus(Duration::from_secs(10)));
 
             // Past deadline short-circuits on UDP continue as well.
             let dummy_sock = rt.block_on(ScriptedTransport::udp_connect(addr)).unwrap();
@@ -3503,13 +3438,13 @@ mod tests {
                     send: ScriptedSendMode::RetryEintr,
                 },
                 || {
-                    let deadline = FakeRuntime::now() + Duration::from_secs(2);
+                    let deadline = FakeRuntime::now().plus(Duration::from_secs(2));
                     assert!(matches!(
                         rt.block_on(run_udp_start::<ScriptedTransport>(
                             id,
                             addr,
                             vec![1, 2, 3],
-                            MonoDeadline::new(timeline, timeline.at(deadline)),
+                            MonoDeadline::new(deadline),
                         )),
                         ExchangeStepOutcome::Timeout { .. }
                     ));
@@ -3530,10 +3465,7 @@ mod tests {
                             id,
                             addr,
                             vec![1, 2, 3],
-                            MonoDeadline::new(
-                                timeline,
-                                timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
-                            ),
+                            MonoDeadline::new(FakeRuntime::now().plus(Duration::from_secs(10))),
                         )),
                         ExchangeStepOutcome::TransportError {
                             error: DnsError::Io {
@@ -3557,10 +3489,7 @@ mod tests {
                             id,
                             addr,
                             vec![1, 2, 3],
-                            MonoDeadline::new(
-                                timeline,
-                                timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
-                            ),
+                            MonoDeadline::new(FakeRuntime::now().plus(Duration::from_secs(10))),
                         )),
                         ExchangeStepOutcome::TransportError {
                             error: DnsError::Io { .. },
@@ -3576,13 +3505,13 @@ mod tests {
                     send: ScriptedSendMode::Hang,
                 },
                 || {
-                    let deadline = FakeRuntime::now() + Duration::from_secs(2);
+                    let deadline = FakeRuntime::now().plus(Duration::from_secs(2));
                     assert!(matches!(
                         rt.block_on(run_udp_start::<ScriptedTransport>(
                             id,
                             addr,
                             vec![1, 2, 3],
-                            MonoDeadline::new(timeline, timeline.at(deadline)),
+                            MonoDeadline::new(deadline),
                         )),
                         ExchangeStepOutcome::Timeout { .. }
                     ));
@@ -3602,10 +3531,7 @@ mod tests {
                         id,
                         addr,
                         vec![1, 2, 3, 4],
-                        MonoDeadline::new(
-                            timeline,
-                            timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
-                        ),
+                        MonoDeadline::new(FakeRuntime::now().plus(Duration::from_secs(10))),
                     ));
                     assert!(matches!(
                         eintr_outcome,
@@ -3621,10 +3547,7 @@ mod tests {
                     id,
                     addr,
                     vec![0u8; usize::from(u16::MAX) + 1],
-                    MonoDeadline::new(
-                        timeline,
-                        timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
-                    ),
+                    MonoDeadline::new(FakeRuntime::now().plus(Duration::from_secs(10))),
                     &pool,
                 )),
                 ExchangeStepOutcome::TransportError {
@@ -3632,13 +3555,13 @@ mod tests {
                     ..
                 }
             ));
-            let tcp_deadline = FakeRuntime::now() + Duration::from_secs(3);
+            let tcp_deadline = FakeRuntime::now().plus(Duration::from_secs(3));
             assert!(matches!(
                 rt.block_on(run_tcp_exchange::<ScriptedTransport>(
                     id,
                     addr,
                     vec![1, 2, 3, 4],
-                    MonoDeadline::new(timeline, timeline.at(tcp_deadline)),
+                    MonoDeadline::new(tcp_deadline),
                     &pool,
                 )),
                 ExchangeStepOutcome::Timeout { .. }
@@ -3917,7 +3840,7 @@ mod tests {
             type Sleep = FakeSleep;
             type TcpStream = AsyncIoTcpStream;
 
-            fn now() -> Instant {
+            fn now() -> MonoTime {
                 FakeRuntime::now()
             }
 
@@ -3925,7 +3848,7 @@ mod tests {
                 FakeRuntime::system_time()
             }
 
-            fn sleep_until(deadline: Instant) -> Self::Sleep {
+            fn sleep_until(deadline: MonoTime) -> Self::Sleep {
                 FakeRuntime::sleep_until(deadline)
             }
 
@@ -4020,7 +3943,6 @@ mod tests {
             let snapshot = SystemConfigSnapshot { config, hosts };
             let state = DnsResolverState::from_snapshot_for_harness(snapshot, 16);
             let cached_name = Name::from_ascii("cached-hit.test.").unwrap();
-            let timeline = state.anchor_transport_timeline(start);
             state.cache.insert_positive(
                 CacheKey::new(cached_name.clone(), RecordType::A, CacheScope::Global),
                 PositiveEntryInput {
@@ -4037,7 +3959,7 @@ mod tests {
                         authenticated_data: false,
                     },
                 },
-                timeline.at(start),
+                start,
             );
 
             // (a) Entropy-free lookups succeed even when `prefill()` fails.
@@ -4236,7 +4158,7 @@ mod tests {
             type Sleep = FakeSleep;
             type TcpStream = AsyncIoTcpStream;
 
-            fn now() -> Instant {
+            fn now() -> MonoTime {
                 FakeRuntime::now()
             }
 
@@ -4244,7 +4166,7 @@ mod tests {
                 FakeRuntime::system_time()
             }
 
-            fn sleep_until(deadline: Instant) -> Self::Sleep {
+            fn sleep_until(deadline: MonoTime) -> Self::Sleep {
                 FakeRuntime::sleep_until(deadline)
             }
 
@@ -4475,7 +4397,7 @@ mod tests {
             type Sleep = FakeSleep;
             type TcpStream = AsyncIoTcpStream;
 
-            fn now() -> Instant {
+            fn now() -> MonoTime {
                 FakeRuntime::now()
             }
 
@@ -4483,7 +4405,7 @@ mod tests {
                 FakeRuntime::system_time()
             }
 
-            fn sleep_until(deadline: Instant) -> Self::Sleep {
+            fn sleep_until(deadline: MonoTime) -> Self::Sleep {
                 FakeRuntime::sleep_until(deadline)
             }
 
@@ -4771,12 +4693,11 @@ mod tests {
             assert_eq!(rt.pending_timers(), 0);
 
             // Direct `run_route_probe` check when deadline is already reached returns TimedOut.
-            let probe_timeline = Timeline::new(FakeRuntime::now());
             assert!(matches!(
                 rt.block_on(run_route_probe::<RouteProbeMockTransport>(
                     RouteProbeId::from_raw(1),
                     vec!["198.51.100.1:443".parse().unwrap()],
-                    Some(MonoDeadline::new(probe_timeline, MonoTime::ZERO)),
+                    Some(MonoDeadline::new(FakeRuntime::now())),
                 )),
                 RouteProbeOutcome::TimedOut
             ));
@@ -4789,18 +4710,17 @@ mod tests {
         use crate::dns::driver::transport::TokioTransport;
 
         // 1. SleepUntilMono<TokioTransport> advances cleanly with zero busy-spin.
-        let timeline = Timeline::new(TokioTransport::now());
         let mono_polls = Arc::new(AtomicUsize::new(0));
         let mono_polls_check = Arc::clone(&mono_polls);
-        let mono_end_instant = TokioTransport::now() + Duration::from_secs(20);
-        let mono_deadline = MonoDeadline::new(timeline, timeline.at(mono_end_instant));
+        let mono_end = TokioTransport::now().plus(Duration::from_secs(20));
+        let mono_deadline = MonoDeadline::new(mono_end);
         let mut mono_timer = pin!(mono_deadline.sleep::<TokioTransport>());
         poll_fn(|cx| {
             mono_polls_check.fetch_add(1, Ordering::SeqCst);
             mono_timer.as_mut().poll(cx)
         })
         .await;
-        assert_eq!(TokioTransport::now(), mono_end_instant);
+        assert_eq!(TokioTransport::now(), mono_end);
         assert!(
             mono_polls.load(Ordering::SeqCst) <= 2,
             "SleepUntilMono<TokioTransport> must not busy-spin under paused Tokio time (polled {} times)",
@@ -4808,8 +4728,8 @@ mod tests {
         );
 
         // 2. MonoDeadline::race fires at virtual deadline.
-        let mono_race_end = TokioTransport::now() + Duration::from_secs(10);
-        let mono_timed_out: Option<()> = MonoDeadline::new(timeline, timeline.at(mono_race_end))
+        let mono_race_end = TokioTransport::now().plus(Duration::from_secs(10));
+        let mono_timed_out: Option<()> = MonoDeadline::new(mono_race_end)
             .race::<TokioTransport, _>(pending())
             .await;
         assert!(mono_timed_out.is_none());
@@ -4831,7 +4751,7 @@ mod tests {
         };
         let state = DnsResolverState::from_snapshot_for_harness(snapshot, 0);
 
-        let resolve_deadline = TokioTransport::now() + Duration::from_secs(5);
+        let resolve_deadline = TokioTransport::now().plus(Duration::from_secs(5));
         let resolve_res = drive_lookup_machine::<TokioTransport>(
             Arc::clone(&state),
             DriverMode::Resolve(
@@ -4848,7 +4768,7 @@ mod tests {
         ));
         assert!(TokioTransport::now() >= resolve_deadline);
 
-        let ep_deadline = TokioTransport::now() + Duration::from_secs(5);
+        let ep_deadline = TokioTransport::now().plus(Duration::from_secs(5));
         let mut stream = drive_endpoints::<TokioTransport>(
             Arc::clone(&state),
             EndpointQuery {
@@ -4866,7 +4786,7 @@ mod tests {
         assert!(stream.next().await.is_none());
         assert!(TokioTransport::now() >= ep_deadline);
 
-        let sb_deadline = TokioTransport::now() + Duration::from_secs(5);
+        let sb_deadline = TokioTransport::now().plus(Duration::from_secs(5));
         let sb_res = run_service_binding::<TokioTransport>(
             state,
             ServiceBindingQuery::https("paused-tokio-sb.test.", 443)
@@ -4890,9 +4810,8 @@ mod tests {
                     send: ScriptedSendMode::RetryEintr,
                 },
                 || {
-                    let timeline = Timeline::new(FakeRuntime::now());
-                    let target = MonoTime::ZERO.plus(Duration::from_millis(10));
-                    let dl = MonoDeadline::new(timeline, target);
+                    let target = FakeRuntime::now().plus(Duration::from_millis(10));
+                    let dl = MonoDeadline::new(target);
                     let waker_counter = CountingWaker::new();
                     let waker = Waker::from(Arc::clone(&waker_counter));
                     let mut cx = Context::from_waker(&waker);
@@ -4906,8 +4825,9 @@ mod tests {
             );
 
             // 2. Reachable far-future deadline (> MAX_SLEEP_SEGMENT) fires at
-            //    the exact target across bounded segments, while unreachable
-            //    `MonoTime::MAX` parks with zero timer and zero waker wakes.
+            //    the exact target across bounded segments, while `MonoTime::MAX`
+            //    segments cleanly without firing prematurely and `SaturatedPark`
+            //    parks with zero timers and zero waker wakes.
             with_scripted_cfg(
                 ScriptedConfig {
                     sleep: ScriptedSleepMode::FakeClock,
@@ -4916,15 +4836,13 @@ mod tests {
                 },
                 || {
                     let start = FakeRuntime::now();
-                    let timeline = Timeline::new(start);
                     let waker_counter = CountingWaker::new();
                     let waker = Waker::from(Arc::clone(&waker_counter));
                     let mut cx = Context::from_waker(&waker);
 
                     let long_dur = MAX_SLEEP_SEGMENT + Duration::from_secs(37);
-                    let target = MonoTime::ZERO.plus(long_dur);
-                    let mut timer =
-                        pin!(MonoDeadline::new(timeline, target).sleep::<ScriptedTransport>());
+                    let target = start.plus(long_dur);
+                    let mut timer = pin!(MonoDeadline::new(target).sleep::<ScriptedTransport>());
                     assert!(timer.as_mut().poll(&mut cx).is_pending());
                     assert_eq!(rt.pending_timers(), 1);
 
@@ -4937,12 +4855,12 @@ mod tests {
 
                     rt.advance(Duration::from_secs(1));
                     assert!(timer.as_mut().poll(&mut cx).is_ready());
-                    assert_eq!(FakeRuntime::now(), start + long_dur);
+                    assert_eq!(FakeRuntime::now(), start.plus(long_dur));
                     assert_eq!(rt.pending_timers(), 0);
 
                     {
                         let mut race = pin!(
-                            MonoDeadline::new(timeline, MonoTime::MAX)
+                            MonoDeadline::new(MonoTime::MAX)
                                 .race::<ScriptedTransport, _>(pending::<u32>())
                         );
                         assert!(race.as_mut().poll(&mut cx).is_pending());
@@ -4950,17 +4868,30 @@ mod tests {
                         rt.advance(MAX_SLEEP_SEGMENT);
                         assert!(race.as_mut().poll(&mut cx).is_pending());
                         rt.advance(Duration::MAX);
-                        let wakes_before_park = waker_counter.count();
                         assert!(race.as_mut().poll(&mut cx).is_pending());
+                        assert_eq!(rt.pending_timers(), 1);
+                    }
+                    assert_eq!(rt.pending_timers(), 0);
+
+                    // Unreachable `TimerDeadline::SaturatedPark` parks cleanly
+                    // with zero armed timers and zero self-wakes.
+                    {
+                        let mut armed = ArmedMonoSleep::<ScriptedTransport>::new();
+                        let wakes_before_park = waker_counter.count();
+                        assert!(
+                            armed
+                                .poll_deadline(TimerDeadline::SaturatedPark, &mut cx)
+                                .is_pending()
+                        );
                         assert_eq!(
                             rt.pending_timers(),
                             0,
-                            "unreachable deadline at Instant::MAX must park without arming"
+                            "SaturatedPark must park without arming a timer"
                         );
                         assert_eq!(
                             waker_counter.count(),
                             wakes_before_park,
-                            "parking on unreachable deadline must not self-wake or busy-spin"
+                            "SaturatedPark must not self-wake or busy-spin"
                         );
                     }
                     assert_eq!(rt.pending_timers(), 0);
@@ -4984,7 +4915,7 @@ mod tests {
             type Sleep = FakeSleep;
             type TcpStream = AsyncIoTcpStream;
 
-            fn now() -> Instant {
+            fn now() -> MonoTime {
                 FakeRuntime::now()
             }
 
@@ -4992,7 +4923,7 @@ mod tests {
                 FakeRuntime::system_time()
             }
 
-            fn sleep_until(deadline: Instant) -> Self::Sleep {
+            fn sleep_until(deadline: MonoTime) -> Self::Sleep {
                 FakeRuntime::sleep_until(deadline)
             }
 
@@ -5078,8 +5009,8 @@ mod tests {
             }
         }
 
-        // Construct resolver state OUTSIDE `FakeRuntime::enter` — timeline must
-        // stay unanchored (never sampling wall-clock `Instant::now()`).
+        // Construct resolver state OUTSIDE `FakeRuntime::enter` — must never
+        // eagerly sample wall-clock `Instant::now()` or `R::now()`.
         let server = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
         let config = DnsConfig::from_name_servers([server])
             .with_lookup_order([LookupSource::Dns])
@@ -5093,10 +5024,6 @@ mod tests {
             },
             16,
         );
-        assert!(
-            state.anchored_timeline().is_none(),
-            "constructing DnsResolverState must not eagerly sample an ambient clock"
-        );
 
         UDP_SENDS.store(0, Ordering::SeqCst);
 
@@ -5104,10 +5031,9 @@ mod tests {
             // Advance virtual clock far ahead of wall clock so any ambient-clock
             // leak would fail exact remaining-`ttl` assertions immediately.
             rt.advance(Duration::from_secs(120));
-            let t_ep = FakeRuntime::now();
 
-            // 0. A zero timeout short-circuits with `Timeout` without anchoring
-            //    `state.timeline`.
+            // 0. A zero timeout short-circuits with `Timeout` and zero `R::now()` reads.
+            let reads_before = rt.mono_reads();
             let expired = rt.block_on(drive_lookup_machine::<TimedMockTransport>(
                 Arc::clone(&state),
                 DriverMode::Resolve(
@@ -5121,13 +5047,14 @@ mod tests {
                 expired,
                 DriverResult::Addresses(Err(AioductError::Timeout))
             ));
-            assert!(
-                state.anchored_timeline().is_none(),
-                "zero timeout must not anchor DnsResolverState::timeline"
+            assert_eq!(
+                rt.mono_reads(),
+                reads_before,
+                "zero timeout must perform zero R::now() reads"
             );
             assert_eq!(UDP_SENDS.load(Ordering::SeqCst), 0);
 
-            // 1. Streaming endpoint lookup anchors `state.timeline` at `t_ep`
+            // 1. Streaming endpoint lookup samples FakeRuntime's MonoTime
             //    and materializes exact remaining `ttl == 45s`.
             let mut stream = drive_endpoints::<TimedMockTransport>(
                 Arc::clone(&state),
@@ -5141,7 +5068,6 @@ mod tests {
             );
             let first = rt.block_on(stream.next()).unwrap().unwrap();
             assert!(rt.block_on(stream.next()).is_none());
-            assert_eq!(state.anchored_timeline().unwrap().origin(), t_ep);
             assert!(matches!(
                 first.outcome,
                 EndpointOutcome::Addresses(ref addrs)
@@ -5323,19 +5249,11 @@ mod tests {
             );
             assert_eq!(rt.pending_timers(), 0);
 
-            // 4. Advance virtual clock within 5s of host `Instant::MAX`:
-            //    relative `ttl` still reports exact 45s / 75s without overflowing
-            //    host `Instant`; at `host_max`, a hanging query parks cleanly with
-            //    zero timers and zero self-wakes.
-            assert!(state.anchored_timeline().is_some());
-            let host_max = {
-                let probe = crate::runtime::fake::FakeClock::new();
-                probe.advance(Duration::MAX);
-                probe.now()
-            };
-            let near_max = host_max - Duration::from_secs(5);
-            rt.advance(near_max.saturating_duration_since(FakeRuntime::now()));
-            assert_eq!(FakeRuntime::now(), near_max);
+            // 4. Advance virtual clock far past host OS `Instant::MAX`
+            //    (`Duration::MAX` ≈ 584 billion years): relative `ttl` still
+            //    reports exact 45s / 75s with zero host `Instant` overflow,
+            //    and a hanging query still fires its exact 5s attempt timeout.
+            rt.advance(Duration::MAX);
 
             let mut max_stream = drive_endpoints::<TimedMockTransport>(
                 Arc::clone(&state),
@@ -5360,39 +5278,28 @@ mod tests {
                 .unwrap();
             assert_eq!(near_max_sb.ttl, Some(Duration::from_secs(75)));
 
-            rt.advance(Duration::from_secs(5));
-            assert_eq!(FakeRuntime::now(), host_max);
-            with_scripted_cfg(
-                ScriptedConfig {
-                    sleep: ScriptedSleepMode::FakeClock,
-                    connect: ScriptedConnectMode::Hang,
-                    send: ScriptedSendMode::Hang,
-                },
-                || {
-                    let waker_counter = CountingWaker::new();
-                    let waker = Waker::from(Arc::clone(&waker_counter));
-                    let mut cx = Context::from_waker(&waker);
-                    let mut hanging = pin!(drive_lookup_machine::<ScriptedTransport>(
-                        Arc::clone(&state),
-                        DriverMode::Resolve(
-                            ResolveRequest::new("at-host-max.test.", 443)
-                                .with_address_family(AddressFamily::Ipv4Only),
-                        ),
-                        None,
-                    ));
-                    assert!(hanging.as_mut().poll(&mut cx).is_pending());
-                    assert_eq!(
-                        rt.pending_timers(),
-                        0,
-                        "unreachable attempt timeout at Instant::MAX must park without arming"
-                    );
-                    assert_eq!(
-                        waker_counter.count(),
-                        0,
-                        "parking at Instant::MAX must not self-wake or busy-spin"
-                    );
-                },
-            );
+            // At `MonoTime::MAX`, an unreachable relative sleep parks cleanly
+            // with zero armed timers and zero self-wakes.
+            rt.advance_to(MonoTime::MAX);
+            {
+                let waker_counter = CountingWaker::new();
+                let waker = Waker::from(Arc::clone(&waker_counter));
+                let mut cx = Context::from_waker(&waker);
+                let mut parked = pin!(crate::runtime::time::SleepUntilMono::<FakeRuntime>::after(
+                    Duration::from_secs(5)
+                ));
+                assert!(parked.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(
+                    rt.pending_timers(),
+                    0,
+                    "unreachable sleep at MonoTime::MAX must park without arming"
+                );
+                assert_eq!(
+                    waker_counter.count(),
+                    0,
+                    "parking at MonoTime::MAX must not self-wake or busy-spin"
+                );
+            }
             assert_eq!(rt.pending_timers(), 0);
         });
     }
@@ -5435,7 +5342,7 @@ mod tests {
             type Sleep = FakeSleep;
             type TcpStream = AsyncIoTcpStream;
 
-            fn now() -> Instant {
+            fn now() -> MonoTime {
                 FakeRuntime::now()
             }
 
@@ -5443,7 +5350,7 @@ mod tests {
                 FakeRuntime::system_time()
             }
 
-            fn sleep_until(deadline: Instant) -> Self::Sleep {
+            fn sleep_until(deadline: MonoTime) -> Self::Sleep {
                 FakeRuntime::sleep_until(deadline)
             }
 
@@ -5835,7 +5742,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.dns(), Some(&DnsError::TimedOut));
             assert_eq!(
-                FakeRuntime::now().duration_since(start_t),
+                FakeRuntime::now().saturating_duration_since(start_t),
                 Duration::from_secs(2)
             );
             MDNS_SIM.with(|s| {
@@ -5996,7 +5903,7 @@ mod tests {
                 "empty interface snapshot must fail fast with NetworkUnreachable, got {empty_err:?}"
             );
             assert_eq!(
-                FakeRuntime::now().duration_since(empty_t),
+                FakeRuntime::now().saturating_duration_since(empty_t),
                 Duration::ZERO,
                 "empty interface snapshot must not wait for 2s timeout"
             );
@@ -6317,12 +6224,8 @@ mod tests {
         let cache = Arc::new(MdnsInterfaceCache::new());
 
         FakeRuntime::enter(|rt| {
-            let timeline = Timeline::new(FakeRuntime::now());
-            let store_clock = StoreClock::Transport(timeline);
-            let dl = MonoDeadline::new(
-                timeline,
-                MonoTime::ZERO.saturating_add(Duration::from_secs(10)),
-            );
+            let store_clock = StoreClock::Transport;
+            let dl = MonoDeadline::new(FakeRuntime::now().saturating_add(Duration::from_secs(10)));
 
             // 1. Concurrent cold refresh coalescing + mid-refresh cancellation:
             //    wait until worker thread has actually started before dropping
@@ -6433,7 +6336,6 @@ mod tests {
     fn mdns_interface_cache_ttl_tracks_store_clock_domain() {
         use std::sync::atomic::AtomicUsize;
 
-        use crate::clock::OnceMonoClock;
         use crate::dns::driver::transport::AsyncIoTransport;
         use crate::dns::mdns::Ipv4Subnet;
         use crate::runtime::RuntimeCompletion as _;
@@ -6476,20 +6378,13 @@ mod tests {
 
         let rt_cache = Arc::new(MdnsInterfaceCache::new());
         let sys_cache = Arc::new(MdnsInterfaceCache::new());
-        let once_rt_clock = OnceMonoClock::for_runtime::<FakeRuntime>();
+        let rt_clock = MonoClock::for_runtime::<FakeRuntime>();
 
         FakeRuntime::enter(|rt| {
-            let timeline = Timeline::new(FakeRuntime::now());
-            let dl = || {
-                MonoDeadline::new(
-                    timeline,
-                    timeline
-                        .at(FakeRuntime::now())
-                        .saturating_add(Duration::from_secs(10)),
-                )
-            };
+            let dl =
+                || MonoDeadline::new(FakeRuntime::now().saturating_add(Duration::from_secs(10)));
 
-            let rt_store_clock = StoreClock::Mono(once_rt_clock.resolve());
+            let rt_store_clock = StoreClock::Mono(rt_clock);
             let sys_store_clock = StoreClock::Mono(MonoClock::system());
 
             // 1. Runtime-bound `StoreClock`: expires after +2s virtual advance.
@@ -6829,7 +6724,7 @@ mod tests {
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::future::Future;
     use std::io;
@@ -6837,12 +6732,13 @@ pub(crate) mod fuzz_harness {
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use futures_core::Stream;
 
     use super::{DnsTransport, FramedDnsQuery, IpFamily, drive_endpoints, run_resolve};
     use crate::AddressFamily;
+    use crate::core::time::MonoTime;
     use crate::dns::DnsError;
     use crate::dns::addr_select::SourceAddressInfo;
     use crate::dns::config::{
@@ -7059,12 +6955,12 @@ pub(crate) mod fuzz_harness {
     }
 
     struct SimState {
-        now: Instant,
+        now: MonoTime,
         active_udp_sockets: usize,
         active_mdns_sockets: usize,
         active_timers: usize,
         active_route_probes: usize,
-        next_timer_deadline: Option<Instant>,
+        next_timer_deadline: Option<MonoTime>,
         servers: Vec<FuzzDnsServerSpec>,
         udp_queries_seen: usize,
         tcp_queries_seen: usize,
@@ -7073,9 +6969,9 @@ pub(crate) mod fuzz_harness {
     }
 
     impl SimState {
-        fn new(base: Instant) -> Self {
+        fn new() -> Self {
             Self {
-                now: base,
+                now: MonoTime::ZERO,
                 active_udp_sockets: 0,
                 active_mdns_sockets: 0,
                 active_timers: 0,
@@ -7101,26 +6997,17 @@ pub(crate) mod fuzz_harness {
 
     thread_local! {
         static SIM: RefCell<Option<SimState>> = const { RefCell::new(None) };
-        static BASE_INSTANT: Cell<Option<Instant>> = const { Cell::new(None) };
-    }
-
-    fn base_instant() -> Instant {
-        BASE_INSTANT.with(|cell| {
-            let inst = cell.get().unwrap_or_else(Instant::now);
-            cell.set(Some(inst));
-            inst
-        })
     }
 
     fn with_sim<R>(f: impl FnOnce(&mut SimState) -> R) -> R {
         SIM.with(|cell| {
             let mut guard = cell.borrow_mut();
-            let sim = guard.get_or_insert_with(|| SimState::new(base_instant()));
+            let sim = guard.get_or_insert_with(SimState::new);
             f(sim)
         })
     }
 
-    fn sim_now() -> Instant {
+    fn sim_now() -> MonoTime {
         with_sim(|sim| sim.now)
     }
 
@@ -7142,12 +7029,12 @@ pub(crate) mod fuzz_harness {
     }
 
     struct SimSleep {
-        deadline: Instant,
+        deadline: MonoTime,
         counted: bool,
     }
 
     impl SimSleep {
-        fn new(deadline: Instant) -> Self {
+        fn new(deadline: MonoTime) -> Self {
             with_sim(|sim| {
                 sim.active_timers = sim.active_timers.saturating_add(1);
             });
@@ -7297,7 +7184,7 @@ pub(crate) mod fuzz_harness {
         type Sleep = SimSleep;
         type TcpStream = SimNoopStream;
 
-        fn now() -> Instant {
+        fn now() -> MonoTime {
             sim_now()
         }
 
@@ -7305,7 +7192,7 @@ pub(crate) mod fuzz_harness {
             UNIX_EPOCH + Duration::from_secs(1_700_000_000)
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
+        fn sleep_until(deadline: MonoTime) -> Self::Sleep {
             SimSleep::new(deadline)
         }
 
@@ -7484,7 +7371,7 @@ pub(crate) mod fuzz_harness {
                 IpAddr::V6(v6) => v6.octets()[15],
             };
             if selector % 5 == 0 {
-                SimSleep::new(sim_now() + Duration::from_millis(5)).await;
+                SimSleep::new(sim_now().saturating_add(Duration::from_millis(5))).await;
             }
             if selector % 3 == 0 {
                 return None;
@@ -7880,9 +7767,8 @@ pub(crate) mod fuzz_harness {
         } else {
             scenario.port
         };
-        let base = base_instant();
         with_sim(|sim| {
-            *sim = SimState::new(base);
+            *sim = SimState::new();
             sim.servers = servers.iter().take(4).cloned().collect();
         });
 
@@ -8498,14 +8384,13 @@ pub(crate) mod fuzz_harness {
             4 => ("local.", false),
             _ => ("api.svc.cluster.local.", true),
         };
-        let base = base_instant();
         let snapshot_if = build_mdns_if_snapshot(scenario.if_profile);
         let v6_peer_scope_id = match scenario.if_profile {
             FuzzMdnsIfProfile::AmbiguousOverlap | FuzzMdnsIfProfile::ZeroIfIndexV6 => 0,
             _ => 22,
         };
         with_sim(|sim| {
-            *sim = SimState::new(base);
+            *sim = SimState::new();
             sim.servers = vec![FuzzDnsServerSpec {
                 is_tcp: false,
                 invalid_target: false,

@@ -674,7 +674,7 @@ fn client_scoped_enforces_query_and_outer_timeouts_and_closed_precedence() {
             rt.block_on(outer_narrow.next()),
             Some(Err(AioductError::Timeout))
         ));
-        assert_eq!(FakeRuntime::now(), t0 + Duration::from_secs(6));
+        assert_eq!(FakeRuntime::now(), t0.plus(Duration::from_secs(6)));
         assert_eq!(
             *observed.lock().unwrap(),
             Some(Some(Duration::from_secs(6)))
@@ -692,7 +692,7 @@ fn client_scoped_enforces_query_and_outer_timeouts_and_closed_precedence() {
             rt.block_on(inner_narrow.next()),
             Some(Err(AioductError::Timeout))
         ));
-        assert_eq!(FakeRuntime::now(), t1 + Duration::from_secs(4));
+        assert_eq!(FakeRuntime::now(), t1.plus(Duration::from_secs(4)));
         assert_eq!(
             *observed.lock().unwrap(),
             Some(Some(Duration::from_secs(4)))

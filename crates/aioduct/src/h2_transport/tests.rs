@@ -5368,7 +5368,7 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
             Arc::clone(&submit_queue),
         );
         rt.advance(Duration::from_millis(47));
-        let expected_valid_at = MonoTime::ZERO.plus(Duration::from_millis(47));
+        let expected_valid_at = MonoTime::ZERO.plus(Duration::from_millis(170));
         FakeRuntime::spawn_send(driver);
 
         peer.push_bytes(&settings_wire(&[]));
@@ -5449,7 +5449,7 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         // 3. Far-future `keep_alive_interval = Some(Duration::MAX)`:
         //    `RuntimeH2Clock` + `SleepUntilMono` segments in bounded
         //    `MAX_SLEEP_SEGMENT` chunks, never emits premature PINGs, and
-        //    parks cleanly with zero timers when `FakeClock` clamps at `Instant::MAX`.
+        //    parks cleanly with zero timers when `FakeClock` reaches `MonoTime::MAX`.
         let cfg = Http2Config::new()
             .keep_alive_interval(Some(Duration::MAX))
             .keep_alive_timeout(Duration::from_secs(5))
@@ -5469,7 +5469,7 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
 
         assert_eq!(
             rt.clock().next_deadline(),
-            Some(start_far + MAX_SLEEP_SEGMENT),
+            Some(start_far.plus(MAX_SLEEP_SEGMENT)),
             "far-future keep-alive must arm a bounded MAX_SLEEP_SEGMENT timer"
         );
 
@@ -5485,20 +5485,76 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         );
         assert_eq!(
             rt.clock().next_deadline(),
-            Some(start_far + MAX_SLEEP_SEGMENT * 2),
+            Some(start_far.plus(MAX_SLEEP_SEGMENT * 2)),
             "far-future keep-alive must re-arm the next bounded segment"
         );
 
-        // Advance to host `Instant::MAX`: `SleepUntilMono` parks cleanly with
-        // zero armed timers, no panics, and zero premature PINGs.
-        rt.advance(Duration::MAX);
+        // Native 96-bit `MonoTime` reaches `start_far + Duration::MAX`
+        // losslessly: 1 second shy of `Duration::MAX` emits zero PINGs, and
+        // reaching `Duration::MAX` emits the expected keep-alive PING.
+        let full_ka_deadline = start_far.plus(Duration::MAX);
+        rt.advance_to(full_ka_deadline.minus(Duration::from_secs(1)));
+        rt.run_until_stalled();
+        let before_ka = parse_client_frames(&peer_far.take_client_bytes());
+        assert!(
+            !before_ka
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == frame::TYPE_PING),
+            "keep-alive must not emit PING 1s before Duration::MAX: {before_ka:?}"
+        );
+        assert_eq!(rt.clock().next_deadline(), Some(full_ka_deadline));
+
+        rt.advance(Duration::from_secs(1));
+        rt.run_until_stalled();
+        let at_ka = parse_client_frames(&peer_far.take_client_bytes());
+        let ping_payload = at_ka
+            .iter()
+            .find_map(|(hdr, payload)| {
+                (hdr.frame_type == frame::TYPE_PING && (hdr.flags & frame::FLAG_ACK) == 0)
+                    .then(|| payload.clone())
+            })
+            .expect("expected keep-alive PING at exact Duration::MAX deadline");
+        let ping_arr: [u8; 8] = ping_payload.try_into().expect("8-byte PING payload");
+        let mut ping_ack = BytesMut::new();
+        frame::encode_ping(true, ping_arr, &mut ping_ack);
+        peer_far.push_bytes(&ping_ack);
+        rt.run_until_stalled();
+
+        // Advance across the second lossless `Duration::MAX` interval and ACK
+        // PING #2 so the next `last_activity + Duration::MAX` overflows
+        // `MonoTime::MAX` (`checked_add == None`).
+        let second_ka_deadline = full_ka_deadline.plus(Duration::MAX);
+        assert!(
+            second_ka_deadline.checked_add(Duration::MAX).is_none(),
+            "third Duration::MAX interval from MonoTime::ZERO must overflow MonoTime::MAX"
+        );
+        rt.advance_to(second_ka_deadline);
+        rt.run_until_stalled();
+        let at_ka2 = parse_client_frames(&peer_far.take_client_bytes());
+        let ping2_payload = at_ka2
+            .iter()
+            .find_map(|(hdr, payload)| {
+                (hdr.frame_type == frame::TYPE_PING && (hdr.flags & frame::FLAG_ACK) == 0)
+                    .then(|| payload.clone())
+            })
+            .expect("expected second keep-alive PING at exact 2*Duration::MAX deadline");
+        let ping2_arr: [u8; 8] = ping2_payload.try_into().expect("8-byte PING payload");
+        let mut ping2_ack = BytesMut::new();
+        frame::encode_ping(true, ping2_arr, &mut ping2_ack);
+        peer_far.push_bytes(&ping2_ack);
+        rt.run_until_stalled();
+
+        // After ACK at `second_ka_deadline`, the next `Duration::MAX` deadline
+        // overflows `MonoTime::MAX` (`checked_add == None`), so advancing to
+        // `MonoTime::MAX` parks cleanly with zero timers and zero premature PINGs.
+        rt.advance_to(MonoTime::MAX);
         rt.run_until_stalled();
         let after_max = parse_client_frames(&peer_far.take_client_bytes());
         assert!(
             !after_max
                 .iter()
                 .any(|(hdr, _)| hdr.frame_type == frame::TYPE_PING),
-            "clamped Instant::MAX wake must not emit premature PING: {after_max:?}"
+            "overflowing MonoTime::MAX wake must not emit premature PING: {after_max:?}"
         );
         assert_eq!(rt.pending_timers(), 0);
 
@@ -5518,10 +5574,10 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         };
         assert_eq!(opened.response.status(), StatusCode::OK);
 
-        // 4. Terminal flush at host `Instant::MAX` does NOT prematurely fire
-        //    on `Instant::checked_add` overflow (unlike raw `Instant::checked_add`);
-        //    the driver stays alive waiting to flush, and once writes unpause,
-        //    the reciprocal GOAWAY flushes and the driver exits cleanly.
+        // 4. Terminal flush at `MonoTime::MAX` does NOT prematurely fire
+        //    on `checked_add` overflow; the driver stays alive waiting to
+        //    flush, and once writes unpause, the reciprocal GOAWAY flushes and
+        //    the driver exits cleanly.
         peer_far.set_pause_writes(true);
         drop(conn_far);
         rt.run_until_stalled();
@@ -5529,7 +5585,7 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         assert_eq!(
             rt.pending_tasks(),
             1,
-            "terminal flush at host Instant::MAX must stay pending until flush completes"
+            "terminal flush at MonoTime::MAX must stay pending until flush completes"
         );
         peer_far.set_pause_writes(false);
         rt.run_until_stalled();
@@ -5542,9 +5598,9 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
             "expected reciprocal GOAWAY once writes unpaused, got {flush_frames:?}"
         );
 
-        // 5. `wait_preface_within` at host `Instant::MAX` does NOT prematurely
-        //    time out on `Instant::checked_add` overflow; it parks cleanly with
-        //    zero timers and resolves when peer SETTINGS arrives.
+        // 5. `wait_preface_within` at `MonoTime::MAX` does NOT prematurely
+        //    time out on `checked_add` overflow; it parks cleanly with zero
+        //    timers and resolves when peer SETTINGS arrives.
         let (io_max, peer_max) = mock_duplex();
         let (conn_max, driver_max) = handshake::<FakeRuntime, _, Empty<Bytes>>(io_max, None);
         FakeRuntime::spawn_send(driver_max);
@@ -5559,9 +5615,9 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
             peer_max.push_bytes(&settings_wire(&[]));
             let observed_max = match rt.poll_until_stalled(wait_max.as_mut()) {
                 Poll::Ready(Ok(ts)) => ts,
-                other => panic!("expected valid SETTINGS at host Instant::MAX, got {other:?}"),
+                other => panic!("expected valid SETTINGS at MonoTime::MAX, got {other:?}"),
             };
-            assert_eq!(observed_max, MonoTime::ZERO);
+            assert_eq!(observed_max, MonoTime::MAX);
         }
         drop(conn_max);
         rt.run_until_stalled();
@@ -5582,13 +5638,16 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
                     .wait_preface_within::<FakeRuntime>(Duration::MAX)
             );
             assert!(rt.poll_until_stalled(wait_fut.as_mut()).is_pending());
-            assert_eq!(rt.clock().next_deadline(), Some(start + MAX_SLEEP_SEGMENT));
+            assert_eq!(
+                rt.clock().next_deadline(),
+                Some(start.plus(MAX_SLEEP_SEGMENT))
+            );
 
             rt.advance(MAX_SLEEP_SEGMENT);
             assert!(rt.poll_until_stalled(wait_fut.as_mut()).is_pending());
             assert_eq!(
                 rt.clock().next_deadline(),
-                Some(start + MAX_SLEEP_SEGMENT * 2)
+                Some(start.plus(MAX_SLEEP_SEGMENT * 2))
             );
 
             peer.push_bytes(&settings_wire(&[]));
@@ -6051,8 +6110,8 @@ fn wait_preface_with_clock_rejects_mismatched_timeline() {
             LocalSettings::default(),
         );
         rt.advance(Duration::from_millis(10));
-        let mc_other = MonoClock::for_runtime::<FakeRuntime>();
-        let clock_other = ErasedRuntimeH2ClockSend::new::<FakeRuntime>(mc_other);
+        let mc_other = MonoClock::for_runtime::<FakeLocalRuntime>();
+        let clock_other = ErasedRuntimeH2ClockLocal::new::<FakeLocalRuntime>(mc_other);
         let mut fut = pin!(
             conn.control()
                 .wait_preface_with_clock(&clock_other, Duration::from_millis(50))

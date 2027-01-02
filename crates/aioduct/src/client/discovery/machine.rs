@@ -21,7 +21,7 @@ use crate::{
 };
 
 // Request deadlines bound individual waits, never the shared lookup.
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct DiscoveryOriginMachine<SessionId> {
     table: Membership,
@@ -60,14 +60,14 @@ pub(super) enum Admission {
 pub(super) enum DriverStep {
     Start(LookupPlan),
     Join,
-    Sleep(MonoTime),
+    Sleep(Option<MonoTime>),
     Stop,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LookupPlan {
     pub(super) id: RoundId,
-    pub(super) end: MonoTime,
+    pub(super) end: Option<MonoTime>,
     pub(super) family: AddressFamily,
     pub(super) selection: EndpointSelection,
 }
@@ -219,11 +219,11 @@ impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
         }
         let families = match next {
             NextRefresh::Start(families) => families,
-            NextRefresh::Sleep(delay) => return DriverStep::Sleep(now.saturating_add(delay)),
+            NextRefresh::Sleep(delay) => return DriverStep::Sleep(now.checked_add(delay)),
         };
-        let end = now.saturating_add(LOOKUP_TIMEOUT);
+        let end = now.checked_add(LOOKUP_TIMEOUT);
         self.schedule.last_start = Some(now);
-        let id = self.table.begin(families, Some(end));
+        let id = self.table.begin(families, end);
         if let Some(batch) = &mut self.waiting {
             batch.round = self.table.refreshing_members();
         }

@@ -871,11 +871,9 @@ mod tests {
 
     #[test]
     fn slow_reload_stamps_completion_time_and_dropping_future_clears_in_flight() {
-        use std::time::Instant;
-
-        use crate::core::time::Timeline;
         use crate::runtime::RuntimeCompletion;
         use crate::runtime::fake::FakeRuntime;
+        use std::time::Instant;
 
         struct GatedLoader {
             calls: AtomicUsize,
@@ -910,8 +908,7 @@ mod tests {
         //    `FakeRuntime` thread (never touching thread-local `FakeRuntime::now`
         //    on the OS reload worker thread).
         FakeRuntime::enter(|rt| {
-            let timeline = Timeline::new(FakeRuntime::now());
-            let now_mono = || timeline.at(FakeRuntime::now());
+            let now_mono = FakeRuntime::now;
             let t0 = now_mono();
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1002,8 +999,7 @@ mod tests {
         //    at `started_at` (never calling `FakeRuntime::now()` off-thread) and
         //    clears `reload_in_flight` once the OS call actually exits.
         FakeRuntime::enter(|rt| {
-            let timeline = Timeline::new(FakeRuntime::now());
-            let now_mono = || timeline.at(FakeRuntime::now());
+            let now_mono = FakeRuntime::now;
             let t0 = now_mono();
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();

@@ -28,7 +28,7 @@ use super::udp::{wrap_async_io_udp_socket, wrap_h3_udp_socket};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::udp_api::H3UdpSocket;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::clock::LazyMonoClock;
+use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::{RuntimeLocal, RuntimePoll};
@@ -211,10 +211,10 @@ pub(crate) trait LocalQuicRuntime: fmt::Debug + 'static {
 }
 
 /// [`QuicRuntime`] implementation delegating to any [`RuntimePoll`] and a
-/// shared [`LazyMonoClock`].
+/// shared [`MonoClock`].
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct RuntimePollQuic<R: RuntimePoll> {
-    clock: LazyMonoClock,
+    clock: MonoClock,
     _runtime: PhantomData<fn() -> R>,
 }
 
@@ -222,10 +222,10 @@ pub(crate) struct RuntimePollQuic<R: RuntimePoll> {
 impl<R: RuntimePoll> RuntimePollQuic<R> {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::with_clock(LazyMonoClock::for_runtime::<R>())
+        Self::with_clock(MonoClock::for_runtime::<R>())
     }
 
-    pub(crate) fn with_clock(clock: LazyMonoClock) -> Self {
+    pub(crate) fn with_clock(clock: MonoClock) -> Self {
         clock.assert_runtime::<R>();
         Self {
             clock,
@@ -274,10 +274,10 @@ impl<R: RuntimePoll> QuicRuntime for RuntimePollQuic<R> {
 }
 
 /// [`LocalQuicRuntime`] implementation delegating to any [`RuntimeLocal`] and
-/// a shared [`LazyMonoClock`].
+/// a shared [`MonoClock`].
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct RuntimeLocalQuic<R: RuntimeLocal> {
-    clock: LazyMonoClock,
+    clock: MonoClock,
     _runtime: PhantomData<fn() -> R>,
 }
 
@@ -285,10 +285,10 @@ pub(crate) struct RuntimeLocalQuic<R: RuntimeLocal> {
 impl<R: RuntimeLocal> RuntimeLocalQuic<R> {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::with_clock(LazyMonoClock::for_runtime::<R>())
+        Self::with_clock(MonoClock::for_runtime::<R>())
     }
 
-    pub(crate) fn with_clock(clock: LazyMonoClock) -> Self {
+    pub(crate) fn with_clock(clock: MonoClock) -> Self {
         clock.assert_runtime::<R>();
         Self {
             clock,

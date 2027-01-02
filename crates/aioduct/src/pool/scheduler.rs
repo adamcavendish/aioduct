@@ -22,7 +22,7 @@ use crate::core::time::MonoTime;
 use crate::observer::EndpointNotification;
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::task_group::TaskGroup;
-use crate::runtime::time::{LazyMonoClock, MonoClock};
+use crate::runtime::time::MonoClock;
 use crate::runtime::transport::{DialTicket, DisposalReceipt};
 
 #[cfg(feature = "rustls")]
@@ -292,7 +292,7 @@ enum ReuseTarget {
 /// Ordered waiters retain their original ticket through pre-claim invalidation.
 /// There is no request/body owner in this table.
 pub(super) struct State<T> {
-    clock: LazyMonoClock,
+    clock: MonoClock,
     #[cfg(feature = "rustls")]
     this: Weak<Mutex<Self>>,
     #[cfg(feature = "rustls")]
@@ -548,11 +548,11 @@ impl<T> Effects<T> {
     }
 }
 
-pub(super) struct Scheduler<T>(Arc<Mutex<State<T>>>, LazyMonoClock);
+pub(super) struct Scheduler<T>(Arc<Mutex<State<T>>>, MonoClock);
 
 impl<T> Clone for Scheduler<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone(), self.1.clone())
+        Self(self.0.clone(), self.1)
     }
 }
 
@@ -592,12 +592,11 @@ impl<T> Scheduler<T> {
         self.lock_state()
     }
 
-    pub(super) fn new(limits: Limits, clock: impl Into<LazyMonoClock>) -> Self {
-        let clock = clock.into();
+    pub(super) fn new(limits: Limits, clock: MonoClock) -> Self {
         Self(
             Arc::new_cyclic(|_this| {
                 Mutex::new(State {
-                    clock: clock.clone(),
+                    clock,
                     #[cfg(feature = "rustls")]
                     this: _this.clone(),
                     #[cfg(feature = "rustls")]
@@ -1773,7 +1772,7 @@ impl<T> Acquire<T> {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
             let mut source = match clock {
                 Some(clock) => PollClock::Custom(clock),
-                None => PollClock::Pool(state.clock.resolve()),
+                None => PollClock::Pool(state.clock),
             };
             let mut sample = || match &mut source {
                 PollClock::Custom(clock) => clock(),

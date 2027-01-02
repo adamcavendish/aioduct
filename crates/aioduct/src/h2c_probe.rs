@@ -5,8 +5,6 @@ use std::time::Duration;
 
 use http::uri::{Authority, Scheme};
 
-use crate::clock::LazyMonoClock;
-#[cfg(test)]
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
 use crate::pool::ProxyRoute;
@@ -243,7 +241,7 @@ pub(crate) enum H2cProbeAction {
 pub(crate) struct H2cProbeCache {
     inner: Arc<Mutex<H2cProbeCacheState>>,
     ttl: Duration,
-    clock: LazyMonoClock,
+    clock: MonoClock,
 }
 
 impl H2cProbeCache {
@@ -252,7 +250,7 @@ impl H2cProbeCache {
         Self::new_with_clock(MonoClock::system())
     }
 
-    pub(crate) fn new_with_clock(clock: impl Into<LazyMonoClock>) -> Self {
+    pub(crate) fn new_with_clock(clock: MonoClock) -> Self {
         Self::with_ttl_and_clock(DEFAULT_PROBE_TTL, clock)
     }
 
@@ -261,20 +259,20 @@ impl H2cProbeCache {
         Self::with_ttl_and_clock(ttl, MonoClock::system())
     }
 
-    pub(crate) fn with_ttl_and_clock(ttl: Duration, clock: impl Into<LazyMonoClock>) -> Self {
+    pub(crate) fn with_ttl_and_clock(ttl: Duration, clock: MonoClock) -> Self {
         Self {
             inner: Arc::new(Mutex::new(H2cProbeCacheState {
                 endpoints: HashMap::new(),
                 next_generation: 1,
             })),
             ttl,
-            clock: clock.into(),
+            clock,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_clock(mut self, clock: impl Into<LazyMonoClock>) -> Self {
-        self.clock = clock.into();
+    pub(crate) fn with_clock(mut self, clock: MonoClock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -1461,7 +1459,7 @@ mod tests {
         use crate::runtime::fake::FakeRuntime;
 
         FakeRuntime::enter(|rt| {
-            let clock = crate::clock::LazyMonoClock::for_runtime::<FakeRuntime>();
+            let clock = crate::clock::MonoClock::for_runtime::<FakeRuntime>();
             let cache = H2cProbeCache::new_with_clock(clock);
             let missing = direct_endpoint("miss.example:80", "127.0.0.1:80");
             let reads_before = rt.mono_reads();

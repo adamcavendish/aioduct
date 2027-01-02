@@ -34,7 +34,7 @@ use quinn_proto::{Dir, StreamEvent, StreamId};
 
 use super::sync::{ReplySender, ShutdownSignal, ShutdownSubscription, next_pool_id, reply_channel};
 use super::{ConnReuse, RetryDisposition};
-use crate::core::time::{MonoTime, Timeline};
+use crate::core::time::MonoTime;
 use crate::dns::config::ValidatedTlsServerName;
 use crate::dns::driver::doq::{
     REASON_UNEXPECTED_SERVER_STREAM, REASON_UNEXPECTED_STOP_SENDING, RecvProgress, doq_code_varint,
@@ -72,7 +72,6 @@ pub(super) async fn connect_doq<T: DnsTransport>(
     tls_server_name: &ValidatedTlsServerName,
     tls_config: &DnsTlsConfig,
     idle_timeout: Duration,
-    timeline: Timeline,
 ) -> Result<EstablishedDnsQuic<T>, DnsError> {
     validate_doq_port(server_addr)?;
     let client_config = build_dns_quic_client_config(
@@ -84,13 +83,7 @@ pub(super) async fn connect_doq<T: DnsTransport>(
     //# During connection establishment, DoQ support is indicated by selecting
     //# the Application-Layer Protocol Negotiation (ALPN) token "doq" in the
     //# crypto handshake.
-    connect_dns_quic::<T>(
-        server_addr,
-        tls_server_name.as_str(),
-        client_config,
-        timeline,
-    )
-    .await
+    connect_dns_quic::<T>(server_addr, tls_server_name.as_str(), client_config).await
 }
 
 /// Outcome returned by [`DoqMuxHandle::send_query`], pairing a failure with
@@ -246,8 +239,7 @@ where
     E: FnOnce(u64) + 'static,
 {
     let id = next_pool_id();
-    let timeline = established.timeline;
-    let created_at = timeline.at(T::now());
+    let created_at = T::now();
     let effective_idle =
         effective_quic_idle_timeout(idle_timeout, established.proto.peer_max_idle_timeout());
     let shared = Arc::new(Mutex::new(DoqMuxShared {
@@ -268,7 +260,6 @@ where
         id,
         established: Some(established),
         shared,
-        timeline,
         lifecycle: QuicDriverLifecycle::new(created_at, effective_idle, max_in_flight),
         shutdown: Some(ShutdownSubscription::new(shutdown)),
         on_evict: Some(on_evict),
@@ -287,7 +278,6 @@ where
     id: u64,
     established: Option<EstablishedDnsQuic<T>>,
     shared: Arc<Mutex<DoqMuxShared>>,
-    timeline: Timeline,
     lifecycle: QuicDriverLifecycle,
     shutdown: Option<ShutdownSubscription>,
     on_evict: Option<E>,
@@ -316,7 +306,6 @@ struct PooledDoqHandler<T: DnsTransport> {
     shutdown: ShutdownSubscription,
     deferred: VecDeque<PendingDoqQuery>,
     active: HashMap<StreamId, ActiveDoqStream>,
-    timeline: Timeline,
     lifecycle: QuicDriverLifecycle,
     idle_sleep: ArmedMonoSleep<T>,
     callers_notified: bool,
@@ -599,11 +588,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoqHandler<T> {
                 return ControlFlow::Break(DoqDriverExit::Graceful);
             }
             QuicIdleDecision::WaitIdleUntil(deadline) => {
-                if self
-                    .idle_sleep
-                    .poll_deadline(self.timeline, deadline, cx)
-                    .is_ready()
-                {
+                if self.idle_sleep.poll_deadline(deadline, cx).is_ready() {
                     return ControlFlow::Break(DoqDriverExit::Graceful);
                 }
             }
@@ -788,12 +773,7 @@ where
     /// Run the pooled DoQ connection driver until idle timeout, retirement,
     /// resolver shutdown, peer closure, or protocol/transport error.
     pub(super) async fn run(mut self) {
-        let Some(EstablishedDnsQuic {
-            sock,
-            proto,
-            timeline,
-        }) = self.established.take()
-        else {
+        let Some(EstablishedDnsQuic { sock, proto }) = self.established.take() else {
             return;
         };
         let Some(shutdown) = self.shutdown.take() else {
@@ -810,7 +790,6 @@ where
         let mut session = CloseOnDropQuic::<T> {
             sock,
             proto,
-            timeline,
             close_code: doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
             closed: false,
         };
@@ -819,7 +798,6 @@ where
             shutdown,
             deferred: VecDeque::new(),
             active: HashMap::new(),
-            timeline: self.timeline,
             lifecycle: self.lifecycle,
             idle_sleep: ArmedMonoSleep::new(),
             callers_notified: false,
@@ -848,13 +826,7 @@ where
             on_evict: self.on_evict.take(),
         };
 
-        let exit = drive_dns_quic::<T, _>(
-            &session.sock,
-            &mut session.proto,
-            session.timeline,
-            &mut handler,
-        )
-        .await;
+        let exit = drive_dns_quic::<T, _>(&session.sock, &mut session.proto, &mut handler).await;
         session.closed = true;
 
         // Mark closed & evict BEFORE waking callers or flushing `CONNECTION_CLOSE`
@@ -872,7 +844,6 @@ where
                 close_and_flush_dns_quic::<T>(
                     &session.sock,
                     &mut session.proto,
-                    session.timeline,
                     doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
                     b"idle or shutdown",
                 )
@@ -883,7 +854,6 @@ where
                 close_and_flush_dns_quic::<T>(
                     &session.sock,
                     &mut session.proto,
-                    session.timeline,
                     doq_code_varint(DnsQuicKind::DOQ_PROTOCOL_ERROR),
                     reason,
                 )
@@ -894,7 +864,6 @@ where
                 flush_pending_transmits::<T>(
                     &session.sock,
                     &mut session.proto,
-                    session.timeline,
                     MAX_CLOSE_FLUSH_PACKETS,
                 )
                 .await;
@@ -919,7 +888,6 @@ where
             close_and_try_flush_dns_quic_sync::<T>(
                 &est.sock,
                 &mut est.proto,
-                est.timeline,
                 doq_code_varint(DnsQuicKind::DOQ_NO_ERROR),
                 b"unpolled driver dropped",
             );

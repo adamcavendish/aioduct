@@ -5158,14 +5158,20 @@ mod custom_runtime_encrypted {
         }
     }
 
+    fn custom_mono_now() -> aioduct::MonoTime {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let origin = *ORIGIN.get_or_init(Instant::now);
+        aioduct::MonoTime::ZERO.saturating_add(Instant::now().saturating_duration_since(origin))
+    }
+
     struct CustomSendRuntime;
 
     impl RuntimeCompletion for CustomSendRuntime {
         type Mode = SendMode;
         type Sleep = BoxSleep;
 
-        fn now() -> Instant {
-            Instant::now()
+        fn now() -> aioduct::MonoTime {
+            custom_mono_now()
         }
 
         fn system_time() -> std::time::SystemTime {
@@ -5178,10 +5184,8 @@ mod custom_runtime_encrypted {
             }))
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
-            BoxSleep(Box::pin(async move {
-                let _ = smol::Timer::at(deadline).await;
-            }))
+        fn sleep_until(deadline: aioduct::MonoTime) -> Self::Sleep {
+            Self::sleep(deadline.saturating_duration_since(Self::now()))
         }
 
         fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
@@ -5208,8 +5212,8 @@ mod custom_runtime_encrypted {
         type Mode = LocalMode;
         type Sleep = LocalBoxSleep;
 
-        fn now() -> Instant {
-            Instant::now()
+        fn now() -> aioduct::MonoTime {
+            custom_mono_now()
         }
 
         fn system_time() -> std::time::SystemTime {
@@ -5225,13 +5229,8 @@ mod custom_runtime_encrypted {
             }
         }
 
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
-            LocalBoxSleep {
-                inner: Box::pin(async move {
-                    let _ = smol::Timer::at(deadline).await;
-                }),
-                _not_send: PhantomData,
-            }
+        fn sleep_until(deadline: aioduct::MonoTime) -> Self::Sleep {
+            Self::sleep(deadline.saturating_duration_since(Self::now()))
         }
 
         fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {

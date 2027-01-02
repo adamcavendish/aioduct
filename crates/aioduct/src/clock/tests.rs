@@ -150,34 +150,34 @@ fn timespec_parts_to_nanos_validates_bounds_and_saturates_overflow() {
 }
 
 #[test]
-fn once_mono_clock_system_is_inline_and_monotonic() {
-    let clock = OnceMonoClock::system();
+fn mono_clock_system_is_const_copy_and_monotonic() {
+    let clock = MonoClock::system();
     assert!(clock.is_system());
     let a = clock.now();
     let b = clock.now();
     assert!(b >= a);
-    assert!(format!("{clock:?}").contains("OnceMonoClock"));
+    assert!(format!("{clock:?}").contains("MonoClock"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn once_mono_clock_for_runtime_constructs_outside_runtime_and_anchors_once() {
+fn mono_clock_for_runtime_constructs_outside_runtime_with_zero_reads() {
     use crate::core::time::MonoTime;
     use crate::runtime::RuntimeCompletion;
     #[cfg(debug_assertions)]
     use crate::runtime::fake::FakeLocalRuntime;
     use crate::runtime::fake::FakeRuntime;
 
-    let clock = OnceMonoClock::for_runtime::<FakeRuntime>();
+    let clock = MonoClock::for_runtime::<FakeRuntime>();
     assert!(!clock.is_system());
-    assert!(format!("{clock:?}").contains("None"));
+    assert!(format!("{clock:?}").contains("MonoClock"));
 
     #[cfg(debug_assertions)]
     {
         let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             clock.assert_runtime::<FakeLocalRuntime>();
         }))
-        .expect_err("mismatched runtime must panic before lazy anchoring");
+        .expect_err("mismatched runtime must panic");
         let msg = err
             .downcast_ref::<&str>()
             .copied()
@@ -187,25 +187,21 @@ fn once_mono_clock_for_runtime_constructs_outside_runtime_and_anchors_once() {
             msg.contains("MonoClock must match the driving RuntimeCompletion"),
             "unexpected panic payload: {msg}"
         );
-        assert!(format!("{clock:?}").contains("None"));
     }
 
     FakeRuntime::enter(|rt| {
         let earlier = FakeRuntime::now();
         rt.advance(Duration::from_millis(25));
         let reads_before = rt.mono_reads();
-        assert_eq!(clock.now(), MonoTime::ZERO);
+        assert_eq!(clock.now(), MonoTime::ZERO.plus(Duration::from_millis(25)));
         assert_eq!(
             rt.mono_reads() - reads_before,
             1,
-            "first OnceMonoClock::now() must sample R::now() exactly once"
+            "MonoClock::now() must sample R::now() exactly once"
         );
-        assert_eq!(
-            clock.resolve().at(earlier),
-            MonoTime::ZERO.minus(Duration::from_millis(25))
-        );
+        assert_eq!(earlier, MonoTime::ZERO);
         rt.advance(Duration::from_millis(40));
-        assert_eq!(clock.now(), MonoTime::ZERO.plus(Duration::from_millis(40)));
+        assert_eq!(clock.now(), MonoTime::ZERO.plus(Duration::from_millis(65)));
     });
 }
 

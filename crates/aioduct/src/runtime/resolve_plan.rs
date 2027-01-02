@@ -9,8 +9,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
 
 use futures_core::Stream;
 use futures_util::stream;
@@ -593,12 +591,13 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                                 }
                                 let clock =
                                     *this.clock.get_or_insert_with(MonoClock::for_runtime::<R>);
-                                let inner_end = clock.now().saturating_add(timeout);
-                                narrow_outer_deadline(
-                                    this.deadline,
-                                    this.timer.as_mut(),
-                                    inner_end,
-                                );
+                                if let Some(inner_end) = clock.now().checked_add(timeout) {
+                                    narrow_outer_deadline(
+                                        this.deadline,
+                                        this.timer.as_mut(),
+                                        inner_end,
+                                    );
+                                }
                                 *this.state = ResolveState::Plan(*inner);
                             }
                             ResolvePlanKind::Fallback {
@@ -1089,12 +1088,13 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
                                 }
                                 let clock =
                                     *this.clock.get_or_insert_with(MonoClock::for_runtime::<R>);
-                                let inner_end = clock.now().saturating_add(timeout);
-                                narrow_outer_deadline(
-                                    this.deadline,
-                                    this.timer.as_mut(),
-                                    inner_end,
-                                );
+                                if let Some(inner_end) = clock.now().checked_add(timeout) {
+                                    narrow_outer_deadline(
+                                        this.deadline,
+                                        this.timer.as_mut(),
+                                        inner_end,
+                                    );
+                                }
                                 *this.state = ServiceBindingState::Plan(*inner);
                             }
                             ServiceBindingPlanKind::Fallback {
@@ -1459,7 +1459,10 @@ impl<R: RuntimeCompletion> EndpointStream<R> {
                     let clock = outer_deadline
                         .map(|(clock, _)| clock)
                         .unwrap_or_else(MonoClock::for_runtime::<R>);
-                    let end = clock.now().saturating_add(timeout);
+                    let Some(end) = clock.now().checked_add(timeout) else {
+                        kind = *inner;
+                        continue;
+                    };
                     if outer_deadline.is_some_and(|(_, outer_end)| outer_end <= end) {
                         kind = *inner;
                         continue;
@@ -1491,9 +1494,17 @@ impl<R: RuntimeCompletion> EndpointStream<R> {
                     query,
                 } => {
                     // `EndpointPlan::fallback` wraps any `query.timeout` in an
-                    // outer `WithTimeout` so `LimitedStream` always enforces
-                    // the deadline before materializing `Fallback`.
-                    debug_assert!(query.timeout.is_none() || outer_deadline.is_some());
+                    // outer `WithTimeout` so `LimitedStream` enforces reachable
+                    // deadlines before materializing `Fallback`.
+                    if let Some(timeout) = query.timeout {
+                        debug_assert!(
+                            outer_deadline.is_some()
+                                || MonoClock::for_runtime::<R>()
+                                    .now()
+                                    .checked_add(timeout)
+                                    .is_none()
+                        );
+                    }
                     return EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Fallback {
                         fallback: SelectAnswers::new(primary, fallback, query, outer_deadline),
                     }));
@@ -1527,17 +1538,14 @@ impl<R: RuntimeCompletion> Stream for EndpointStream<R> {
 }
 
 #[cfg(test)]
-pub(crate) struct TestSleep(async_io::Timer);
+pub(crate) struct TestSleep(super::time::SegmentedAsyncIoSleep);
 
 #[cfg(test)]
 impl Future for TestSleep {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match Pin::new(&mut self.0).poll(cx) {
-            Poll::Ready(_) => Poll::Ready(()),
-            Poll::Pending => Poll::Pending,
-        }
+        Pin::new(&mut self.0).poll(cx)
     }
 }
 
@@ -1549,8 +1557,8 @@ impl RuntimeCompletion for TestRuntime {
     type Mode = crate::mode::SendMode;
     type Sleep = TestSleep;
 
-    fn now() -> Instant {
-        Instant::now()
+    fn now() -> MonoTime {
+        MonoClock::system().now()
     }
 
     fn system_time() -> std::time::SystemTime {
@@ -1558,11 +1566,11 @@ impl RuntimeCompletion for TestRuntime {
     }
 
     fn sleep(duration: std::time::Duration) -> Self::Sleep {
-        TestSleep(async_io::Timer::after(duration))
+        TestSleep(super::time::SegmentedAsyncIoSleep::after(duration))
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
-        TestSleep(async_io::Timer::at(deadline))
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
+        TestSleep(super::time::SegmentedAsyncIoSleep::until_mono(deadline))
     }
 
     fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {

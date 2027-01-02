@@ -306,7 +306,7 @@ mod tests {
                     watch.as_mut().poll(&mut noop_cx),
                     Poll::Ready(Err(AioductError::WriteTimeout))
                 ));
-                assert_eq!(FakeRuntime::now(), frame_at + Duration::from_secs(5));
+                assert_eq!(FakeRuntime::now(), frame_at.plus(Duration::from_secs(5)));
             }
 
             // Re-preparing a returned request resets its stall timestamp on the
@@ -333,9 +333,9 @@ mod tests {
                     std::future::pending(),
                 ));
             assert!(matches!(result, Err(AioductError::WriteTimeout)));
-            assert_eq!(FakeRuntime::now(), reset_at + Duration::from_secs(5));
+            assert_eq!(FakeRuntime::now(), reset_at.plus(Duration::from_secs(5)));
             assert_eq!(
-                FakeRuntime::now().duration_since(start),
+                FakeRuntime::now().saturating_duration_since(start),
                 Duration::from_secs(15)
             );
             assert_eq!(rt.pending_timers(), 0);

@@ -1369,7 +1369,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Wake, Waker};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use bytes::Bytes;
     use http::StatusCode;
@@ -1415,8 +1415,8 @@ mod tests {
         type Mode = SendMode;
         type Sleep = Ready<()>;
 
-        fn now() -> Instant {
-            Instant::now()
+        fn now() -> crate::core::time::MonoTime {
+            crate::clock::MonoClock::system().now()
         }
 
         fn system_time() -> std::time::SystemTime {
@@ -1427,7 +1427,7 @@ mod tests {
             future::ready(())
         }
 
-        fn sleep_until(_deadline: Instant) -> Self::Sleep {
+        fn sleep_until(_deadline: crate::core::time::MonoTime) -> Self::Sleep {
             future::ready(())
         }
 
@@ -1449,8 +1449,8 @@ mod tests {
         type Mode = SendMode;
         type Sleep = Ready<()>;
 
-        fn now() -> Instant {
-            Instant::now()
+        fn now() -> crate::core::time::MonoTime {
+            crate::clock::MonoClock::system().now()
         }
 
         fn system_time() -> std::time::SystemTime {
@@ -1461,7 +1461,7 @@ mod tests {
             future::ready(())
         }
 
-        fn sleep_until(_deadline: Instant) -> Self::Sleep {
+        fn sleep_until(_deadline: crate::core::time::MonoTime) -> Self::Sleep {
             future::ready(())
         }
 

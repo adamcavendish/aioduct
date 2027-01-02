@@ -6,7 +6,9 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use aioduct::MonoTime;
 
 use aioduct::__fuzz::observer::{RequestObservationHandle, allocate_connection_association};
 use aioduct::__fuzz::runtime::FuzzTaskGroup;
@@ -359,12 +361,12 @@ impl RuntimeCompletion for FuzzPollRuntime {
         Box::pin(std::future::ready(()))
     }
 
-    fn sleep_until(_deadline: Instant) -> Self::Sleep {
+    fn sleep_until(_deadline: MonoTime) -> Self::Sleep {
         Box::pin(std::future::ready(()))
     }
 
-    fn now() -> Instant {
-        Instant::now()
+    fn now() -> MonoTime {
+        MonoTime::ZERO
     }
 
     fn system_time() -> std::time::SystemTime {

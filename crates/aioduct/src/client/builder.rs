@@ -18,7 +18,7 @@ use crate::auto_tune::AutoTuneConfig;
 use crate::bandwidth::BandwidthLimiter;
 use crate::cache::{CacheConfig, CacheStore, HttpCache};
 use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
-use crate::clock::{LazyMonoClock, SystemClock};
+use crate::clock::{MonoClock, SystemClock};
 use crate::cookie::CookieJar;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
@@ -49,7 +49,7 @@ use super::{
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct H3BuildInputs<'a> {
-    clock: LazyMonoClock,
+    clock: MonoClock,
     enabled: bool,
     tls: Option<&'a crate::tls::RustlsConnector>,
     local_address: Option<IpAddr>,
@@ -454,7 +454,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
 
     fn build_pool(
         &self,
-        clock: LazyMonoClock,
+        clock: MonoClock,
         start_reaper: fn(&ConnectionPool<M::BoxBody>),
     ) -> Result<ConnectionPool<M::BoxBody>, AioductError>
     where
@@ -462,9 +462,9 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
     {
         let exchange_limit = self.pool_exchange_limit()?;
         let pool = if self.no_connection_reuse {
-            ConnectionPool::from_lazy_clock(clock).without_connection_reuse()
+            ConnectionPool::new_with_clock(clock).without_connection_reuse()
         } else {
-            let pool = ConnectionPool::from_lazy_clock(clock)
+            let pool = ConnectionPool::new_with_clock(clock)
                 .with_max_idle_per_host(self.pool_max_idle_connections_per_key)
                 .with_idle_timeout(self.pool_idle_timeout);
             if let Some(max_lifetime) = self.pool_max_lifetime {
@@ -672,8 +672,8 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
         };
 
         let resolver = self.build_resolver()?;
-        let clock = LazyMonoClock::for_runtime::<R>();
-        let pool = self.build_pool(clock.clone(), M::start_reaper())?;
+        let clock = MonoClock::for_runtime::<R>();
+        let pool = self.build_pool(clock, M::start_reaper())?;
 
         #[cfg(feature = "rustls")]
         let tls = self.build_tls()?;
@@ -697,7 +697,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let h3_endpoint = M::build_h3_endpoint(H3BuildInputs {
-            clock: clock.clone(),
+            clock,
             enabled: self.h3_mode.is_enabled(),
             tls: tls.as_ref(),
             local_address: self.local_address,
@@ -715,22 +715,17 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
             precompute_default_headers(self.default_headers, accept_encoding_header.as_ref());
 
         let discovery = self.client_side_load_balancing.map(|config| {
-            Discovery::new(
-                clock.clone(),
-                config,
-                endpoint_subscription,
-                M::drive_endpoint_plan,
-            )
+            Discovery::new(clock, config, endpoint_subscription, M::drive_endpoint_plan)
         });
         let has_discovery = discovery.is_some();
 
         let h2c_probe_cache = self
             .h2c_probe_ttl
-            .map(|ttl| H2cProbeCache::with_ttl_and_clock(ttl, clock.clone()))
-            .unwrap_or_else(|| H2cProbeCache::new_with_clock(clock.clone()));
+            .map(|ttl| H2cProbeCache::with_ttl_and_clock(ttl, clock))
+            .unwrap_or_else(|| H2cProbeCache::new_with_clock(clock));
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock.clone());
+        let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock);
 
         Ok(HttpEngineInner {
             core: HttpEngineCore {

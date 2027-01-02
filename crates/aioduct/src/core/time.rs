@@ -103,22 +103,28 @@ impl MonoTime {
     }
 
     /// Return `self - duration`, or `None` if the 96-bit monotonic range would
-    /// underflow below the minimum representable point (`2^64`).
+    /// underflow below [`Self::MIN`].
     #[inline]
     pub fn checked_sub(self, duration: Duration) -> Option<Self> {
         Self::from_raw_nanos(self.raw_nanos().checked_sub(duration.as_nanos())?)
     }
 
+    /// Return `self - duration`, saturating at [`Self::MIN`] on underflow.
+    #[inline]
+    pub fn saturating_sub(self, duration: Duration) -> Self {
+        self.checked_sub(duration).unwrap_or(Self::MIN)
+    }
+
     #[cfg(test)]
     #[inline]
-    pub fn plus(self, duration: Duration) -> Self {
+    pub(crate) fn plus(self, duration: Duration) -> Self {
         self.checked_add(duration)
             .expect("test MonoTime addition overflowed 96-bit range")
     }
 
     #[cfg(test)]
     #[inline]
-    pub fn minus(self, duration: Duration) -> Self {
+    pub(crate) fn minus(self, duration: Duration) -> Self {
         self.checked_sub(duration)
             .expect("test MonoTime subtraction underflowed 96-bit range")
     }
@@ -443,6 +449,15 @@ mod tests {
         };
         assert_eq!(extreme_low.checked_sub(Duration::from_nanos(1)), None);
         assert_eq!(extreme_low.checked_sub(Duration::MAX), None);
+        assert_eq!(
+            extreme_low.saturating_sub(Duration::from_nanos(1)),
+            MonoTime::MIN
+        );
+        assert_eq!(extreme_low.saturating_sub(Duration::MAX), MonoTime::MIN);
+        assert_eq!(
+            plus_1ns.saturating_sub(Duration::from_nanos(1)),
+            MonoTime::ZERO
+        );
     }
 
     #[test]

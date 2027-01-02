@@ -198,7 +198,7 @@ mod tests {
         assert_eq!(first.len(), 1_000);
         assert_eq!(TokioRuntime::now(), start);
 
-        // Standalone inspection shares the exact same `OnceMonoClock`.
+        // Standalone inspection shares the exact same `MonoClock`.
         tokio::time::advance(Duration::from_millis(400)).await;
         assert_eq!(limiter.wait_duration(1_000), Duration::from_millis(600));
         assert_eq!(limiter.try_consume(100), 100);

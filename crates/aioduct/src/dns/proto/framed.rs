@@ -300,7 +300,8 @@ impl FramedDnsMachine {
 
     /// Monotonic idle expiration deadline when the connection has no pending
     /// work (no deferred queries, no in-flight queries, no unwritten bytes, and
-    /// no pending flush). Returns `None` while active or already closed.
+    /// no pending flush). Returns `None` while active, already closed, or when
+    /// `last_activity + idle_timeout` overflows [`MonoTime::MAX`].
     pub(crate) fn idle_deadline(&self) -> Option<MonoTime> {
         if !self.closed
             && self.deferred.is_empty()
@@ -308,7 +309,7 @@ impl FramedDnsMachine {
             && self.write_pos == self.write_buf.len()
             && !self.needs_flush
         {
-            Some(self.last_activity.saturating_add(self.idle_timeout))
+            self.last_activity.checked_add(self.idle_timeout)
         } else {
             None
         }
@@ -1887,11 +1888,17 @@ mod tests {
         assert!(m_zero.on_timeout(t0));
         assert!(m_zero.is_closed());
 
-        // MonoTime::MAX saturation never panics or wraps.
+        // MonoTime::MAX overflow parks cleanly without premature eviction;
+        // zero idle timeout at MonoTime::MAX still expires immediately.
         let mut m_max = FramedDnsMachine::new(MonoTime::MAX, Duration::from_secs(30), 2);
-        assert_eq!(m_max.idle_deadline(), Some(MonoTime::MAX));
-        assert!(m_max.on_timeout(MonoTime::MAX));
-        assert!(m_max.is_closed());
+        assert_eq!(m_max.idle_deadline(), None);
+        assert!(!m_max.on_timeout(MonoTime::MAX));
+        assert!(!m_max.is_closed());
+
+        let mut m_max_zero = FramedDnsMachine::new(MonoTime::MAX, Duration::ZERO, 2);
+        assert_eq!(m_max_zero.idle_deadline(), Some(MonoTime::MAX));
+        assert!(m_max_zero.on_timeout(MonoTime::MAX));
+        assert!(m_max_zero.is_closed());
     }
 
     #[test]

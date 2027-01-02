@@ -15,7 +15,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::uri::{Authority, Scheme};
@@ -64,7 +64,6 @@ type BoxSendTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 type BoxLocalTask = Pin<Box<dyn Future<Output = ()>>>;
 
 struct FuzzClockState {
-    base: Instant,
     elapsed_ns: u64,
     next_timer_id: u64,
     timers: BTreeMap<(u64, u64), Waker>,
@@ -86,7 +85,6 @@ struct ClockGuard {
 impl ClockGuard {
     fn enter() -> Self {
         let fresh = FuzzClockState {
-            base: Instant::now(),
             elapsed_ns: 0,
             next_timer_id: 0,
             timers: BTreeMap::new(),
@@ -209,16 +207,13 @@ impl Drop for ClockGuard {
     }
 }
 
-fn fuzz_now() -> Instant {
+fn fuzz_now() -> MonoTime {
     FUZZ_CLOCK.with(|slot| {
         let borrow = slot.borrow();
         let Some(state) = borrow.as_ref() else {
-            return Instant::now();
+            return MonoTime::ZERO;
         };
-        state
-            .base
-            .checked_add(Duration::from_nanos(state.elapsed_ns))
-            .unwrap_or(state.base)
+        MonoTime::ZERO.saturating_add(Duration::from_nanos(state.elapsed_ns))
     })
 }
 
@@ -240,7 +235,7 @@ fn fuzz_sleep(duration: Duration) -> FuzzSleep {
     })
 }
 
-fn fuzz_sleep_until(deadline: Instant) -> FuzzSleep {
+fn fuzz_sleep_until(deadline: MonoTime) -> FuzzSleep {
     fuzz_sleep(deadline.saturating_duration_since(fuzz_now()))
 }
 
@@ -344,7 +339,7 @@ impl RuntimeCompletion for FuzzSendRuntime {
     type Mode = SendMode;
     type Sleep = FuzzSleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         fuzz_now()
     }
 
@@ -356,7 +351,7 @@ impl RuntimeCompletion for FuzzSendRuntime {
         fuzz_sleep(duration)
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         fuzz_sleep_until(deadline)
     }
 
@@ -384,7 +379,7 @@ impl RuntimeCompletion for FuzzLocalRuntime {
     type Mode = LocalMode;
     type Sleep = FuzzSleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         fuzz_now()
     }
 
@@ -396,7 +391,7 @@ impl RuntimeCompletion for FuzzLocalRuntime {
         fuzz_sleep(duration)
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         fuzz_sleep_until(deadline)
     }
 
@@ -618,12 +613,12 @@ fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
 
 fn empty_core<R: RuntimeCompletion, B: 'static>(no_reuse: bool) -> HttpEngineCore<B> {
     FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
-    let clock = crate::clock::LazyMonoClock::for_runtime::<R>();
+    let clock = crate::clock::MonoClock::for_runtime::<R>();
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock.clone());
+    let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock);
     HttpEngineCore {
-        clock: clock.clone(),
-        pool: ConnectionPool::from_lazy_clock(clock.clone()).without_reaper(),
+        clock,
+        pool: ConnectionPool::new_with_clock(clock).without_reaper(),
         wall_now: R::system_time,
         fill_random: fuzz_deterministic_random,
         base_url: None,

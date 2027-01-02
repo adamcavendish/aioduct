@@ -406,7 +406,7 @@ async fn tokio_h3_crypto_error_aborts_the_race_with_another_peer_pending() {
         let tls = RustlsConnector::with_webpki_roots();
         let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
         let endpoints = Endpoints::new_with::<DevPollRuntime>(
-            crate::clock::LazyMonoClock::for_runtime::<DevPollRuntime>(),
+            crate::clock::MonoClock::for_runtime::<DevPollRuntime>(),
             tls.config().clone(),
             crate::h3_transport::UdpBindOptions::from_local(None),
             cap != 0,
@@ -496,7 +496,7 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
     let tls = RustlsConnector::danger_accept_invalid_certs();
     let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
     let endpoints = Endpoints::new_with::<DevPollRuntime>(
-        crate::clock::LazyMonoClock::for_runtime::<DevPollRuntime>(),
+        crate::clock::MonoClock::for_runtime::<DevPollRuntime>(),
         tls.config().clone(),
         crate::h3_transport::UdpBindOptions::from_local(Some(Ipv4Addr::LOCALHOST.into())),
         /* finite */ true,
@@ -961,7 +961,7 @@ async fn tokio_h3_certificate_failure_never_falls_back_to_a_warm_sender() {
     let tls = RustlsConnector::with_webpki_roots();
     let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
     let endpoints = Endpoints::new_with::<DevPollRuntime>(
-        crate::clock::LazyMonoClock::for_runtime::<DevPollRuntime>(),
+        crate::clock::MonoClock::for_runtime::<DevPollRuntime>(),
         tls.config().clone(),
         crate::h3_transport::UdpBindOptions::from_local(None),
         /* finite */ true,
@@ -1040,7 +1040,7 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
     let tls = RustlsConnector::danger_accept_invalid_certs();
     let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
     let endpoints = Endpoints::new_with::<DevPollRuntime>(
-        crate::clock::LazyMonoClock::for_runtime::<DevPollRuntime>(),
+        crate::clock::MonoClock::for_runtime::<DevPollRuntime>(),
         tls.config().clone(),
         crate::h3_transport::UdpBindOptions::from_local(Some(Ipv4Addr::LOCALHOST.into())),
         /* finite */ true,

@@ -43,7 +43,7 @@ use quinn_proto::{Dir, StreamEvent, StreamId};
 
 use super::sync::{ReplySender, ShutdownSignal, ShutdownSubscription, next_pool_id, reply_channel};
 use super::{ConnReuse, RetryDisposition};
-use crate::core::time::{MonoTime, Timeline};
+use crate::core::time::MonoTime;
 use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::driver::doh3::{
     ClientControlStream, Doh3RecvProgress, doh3_transport_config, drive_all_peer_uni_streams,
@@ -86,14 +86,13 @@ pub(super) async fn connect_doh3<T: DnsTransport>(
     tls_server_name: &str,
     tls_config: &DnsTlsConfig,
     idle_timeout: Duration,
-    timeline: Timeline,
 ) -> Result<EstablishedDnsQuic<T>, DnsError> {
     let client_config = build_dns_quic_client_config(
         tls_config.doh3_client_config(),
         doh3_transport_config(idle_timeout),
         DOH3_ALPN,
     )?;
-    connect_dns_quic::<T>(server_addr, tls_server_name, client_config, timeline)
+    connect_dns_quic::<T>(server_addr, tls_server_name, client_config)
         .await
         .map_err(map_doh3_quic_error)
 }
@@ -253,8 +252,7 @@ where
     E: FnOnce(u64) + 'static,
 {
     let id = next_pool_id();
-    let timeline = established.timeline;
-    let created_at = timeline.at(T::now());
+    let created_at = T::now();
     let effective_idle =
         effective_quic_idle_timeout(idle_timeout, established.proto.peer_max_idle_timeout());
     let shared = Arc::new(Mutex::new(Doh3MuxShared {
@@ -275,7 +273,6 @@ where
         id,
         established: Some(established),
         shared,
-        timeline,
         lifecycle: QuicDriverLifecycle::new(created_at, effective_idle, max_in_flight),
         shutdown: Some(ShutdownSubscription::new(shutdown)),
         on_evict: Some(on_evict),
@@ -294,7 +291,6 @@ where
     id: u64,
     established: Option<EstablishedDnsQuic<T>>,
     shared: Arc<Mutex<Doh3MuxShared>>,
-    timeline: Timeline,
     lifecycle: QuicDriverLifecycle,
     shutdown: Option<ShutdownSubscription>,
     on_evict: Option<E>,
@@ -329,7 +325,6 @@ struct PooledDoh3Handler<T: DnsTransport> {
     peer_uni_ids_scratch: Vec<u64>,
     deferred: VecDeque<PendingDoh3Query>,
     active: HashMap<StreamId, ActiveDoh3Stream>,
-    timeline: Timeline,
     lifecycle: QuicDriverLifecycle,
     idle_sleep: ArmedMonoSleep<T>,
     callers_notified: bool,
@@ -673,11 +668,7 @@ impl<T: DnsTransport> QuicSessionHandler for PooledDoh3Handler<T> {
                 return ControlFlow::Break(Doh3DriverExit::Graceful);
             }
             QuicIdleDecision::WaitIdleUntil(deadline) => {
-                if self
-                    .idle_sleep
-                    .poll_deadline(self.timeline, deadline, cx)
-                    .is_ready()
-                {
+                if self.idle_sleep.poll_deadline(deadline, cx).is_ready() {
                     return ControlFlow::Break(Doh3DriverExit::Graceful);
                 }
             }
@@ -935,12 +926,7 @@ where
     /// drain completion, retirement, resolver shutdown, peer closure, or
     /// protocol/transport error.
     pub(super) async fn run(mut self) {
-        let Some(EstablishedDnsQuic {
-            sock,
-            proto,
-            timeline,
-        }) = self.established.take()
-        else {
+        let Some(EstablishedDnsQuic { sock, proto }) = self.established.take() else {
             return;
         };
         let Some(shutdown) = self.shutdown.take() else {
@@ -961,7 +947,6 @@ where
             peer_uni_ids_scratch: Vec::new(),
             deferred: VecDeque::new(),
             active: HashMap::new(),
-            timeline: self.timeline,
             lifecycle: self.lifecycle,
             idle_sleep: ArmedMonoSleep::new(),
             callers_notified: false,
@@ -969,7 +954,6 @@ where
         let mut session = CloseOnDropQuic::<T> {
             sock,
             proto,
-            timeline,
             close_code: h3_code_varint(H3ErrorCode::H3_NO_ERROR),
             closed: false,
         };
@@ -997,13 +981,7 @@ where
             on_evict: self.on_evict.take(),
         };
 
-        let exit = drive_dns_quic::<T, _>(
-            &session.sock,
-            &mut session.proto,
-            session.timeline,
-            &mut handler,
-        )
-        .await;
+        let exit = drive_dns_quic::<T, _>(&session.sock, &mut session.proto, &mut handler).await;
 
         drop(retire_guard);
 
@@ -1016,7 +994,6 @@ where
                 close_and_flush_dns_quic::<T>(
                     &session.sock,
                     &mut session.proto,
-                    session.timeline,
                     h3_code_varint(H3ErrorCode::H3_NO_ERROR),
                     b"idle or shutdown",
                 )
@@ -1034,7 +1011,6 @@ where
                 close_and_flush_dns_quic::<T>(
                     &session.sock,
                     &mut session.proto,
-                    session.timeline,
                     session.close_code,
                     reason.as_bytes(),
                 )
@@ -1047,7 +1023,6 @@ where
                 flush_pending_transmits::<T>(
                     &session.sock,
                     &mut session.proto,
-                    session.timeline,
                     MAX_CLOSE_FLUSH_PACKETS,
                 )
                 .await;
@@ -1073,7 +1048,6 @@ where
             close_and_try_flush_dns_quic_sync::<T>(
                 &est.sock,
                 &mut est.proto,
-                est.timeline,
                 h3_code_varint(H3ErrorCode::H3_NO_ERROR),
                 b"unpolled driver dropped",
             );

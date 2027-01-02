@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 
 use super::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::core::entropy::SplitMix64;
-use crate::core::time::UnixTime;
+use crate::core::time::{MonoTime, UnixTime};
 use crate::error::AioductError;
 use crate::mode::{LocalMode, SendMode};
 
@@ -131,12 +131,12 @@ fn sub_wall_time_saturating(base: SystemTime, delta: Duration) -> SystemTime {
 const DEFAULT_FAKE_ENTROPY_SEED: u64 = 0xA10D_0C70_5EED_0001;
 
 struct FakeClockState {
-    elapsed: Duration,
+    now: MonoTime,
     wall_time: SystemTime,
     mono_reads: u64,
     wall_reads: u64,
     next_id: u64,
-    timers: BTreeMap<(Instant, u64), Waker>,
+    timers: BTreeMap<(MonoTime, u64), Waker>,
     never_timers: usize,
 }
 
@@ -147,79 +147,28 @@ struct FakeEntropyState {
 }
 
 struct FakeClockInner {
-    origin: Instant,
     state: Mutex<FakeClockState>,
     entropy: Mutex<FakeEntropyState>,
 }
 
-/// Computes `origin + elapsed` without panicking; `advance_elapsed` maintains
-/// the invariant that `origin.checked_add(elapsed)` is always `Some`.
-fn current_instant(origin: Instant, elapsed: Duration) -> Instant {
-    origin.checked_add(elapsed).unwrap_or(origin)
-}
-
-/// Advance `elapsed` by `delta` while clamping at the maximum `Duration`
-/// representable on top of `origin` on the host platform.
-fn advance_elapsed(origin: Instant, elapsed: &mut Duration, delta: Duration) -> Instant {
-    let candidate = elapsed.saturating_add(delta);
-    if let Some(instant) = origin.checked_add(candidate) {
-        *elapsed = candidate;
-        return instant;
-    }
-
-    // Overflow fallback (e.g. `advance(Duration::MAX)`): binary-search the
-    // exact maximum `Duration` (whole seconds, then sub-second nanoseconds)
-    // representable on top of `origin` so every finite timer fires without
-    // panicking.
-    let mut lo_secs = elapsed.as_secs();
-    let mut hi_secs = u64::MAX;
-    while lo_secs < hi_secs {
-        let mid = lo_secs + (hi_secs - lo_secs).div_ceil(2);
-        if origin.checked_add(Duration::from_secs(mid)).is_some() {
-            lo_secs = mid;
-        } else {
-            hi_secs = mid - 1;
-        }
-    }
-    let mut lo_nanos = if lo_secs == elapsed.as_secs() {
-        elapsed.subsec_nanos()
-    } else {
-        0
-    };
-    let mut hi_nanos = 999_999_999u32;
-    while lo_nanos < hi_nanos {
-        let mid = lo_nanos + (hi_nanos - lo_nanos).div_ceil(2);
-        if origin.checked_add(Duration::new(lo_secs, mid)).is_some() {
-            lo_nanos = mid;
-        } else {
-            hi_nanos = mid - 1;
-        }
-    }
-    let clamped = Duration::new(lo_secs, lo_nanos);
-    *elapsed = clamped;
-    current_instant(origin, clamped)
-}
-
 /// Deterministic, thread-safe virtual monotonic clock with a timer wheel.
 ///
-/// Anchored at `origin: std::time::Instant::now()` captured once on
-/// construction so every [`Instant`] returned is a real monotonic instant that
-/// works seamlessly with runtime-agnostic types (`ResolveRequest`,
-/// `EndpointQuery`, `DnsCache`, `LookupMachine`, `ConnectionPool`).
+/// Tracks virtual monotonic time natively on [`MonoTime`] starting at
+/// [`MonoTime::ZERO`], eliminating host `std::time::Instant` bounds from
+/// deterministic tests.
 #[derive(Clone)]
 pub(crate) struct FakeClock {
     inner: Arc<FakeClockInner>,
 }
 
 impl FakeClock {
-    /// Create a fresh virtual clock anchored at the current monotonic instant
-    /// and a deterministic (under Miri) or current (native) UTC wall time.
+    /// Create a fresh virtual clock starting at [`MonoTime::ZERO`] and a
+    /// deterministic (under Miri) or current (native) UTC wall time.
     pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(FakeClockInner {
-                origin: Instant::now(),
                 state: Mutex::new(FakeClockState {
-                    elapsed: Duration::ZERO,
+                    now: MonoTime::ZERO,
                     wall_time: initial_wall_time(),
                     mono_reads: 0,
                     wall_reads: 0,
@@ -236,19 +185,18 @@ impl FakeClock {
         }
     }
 
-    /// Return the current virtual monotonic instant without incrementing the
+    /// Return the current virtual monotonic timestamp without incrementing the
     /// runtime monotonic read counter.
-    pub(crate) fn now(&self) -> Instant {
-        let state = self.inner.state.lock();
-        current_instant(self.inner.origin, state.elapsed)
+    pub(crate) fn now(&self) -> MonoTime {
+        self.inner.state.lock().now
     }
 
     /// Sample the virtual monotonic clock on behalf of `RuntimeCompletion::now`
     /// and increment `mono_reads`.
-    fn read_now(&self) -> Instant {
+    fn read_now(&self) -> MonoTime {
         let mut state = self.inner.state.lock();
         state.mono_reads = state.mono_reads.saturating_add(1);
-        current_instant(self.inner.origin, state.elapsed)
+        state.now
     }
 
     /// Return the current virtual UTC wall-clock time without incrementing the
@@ -333,13 +281,17 @@ impl FakeClock {
 
     /// Return total virtual time elapsed since this clock was created.
     pub(crate) fn elapsed(&self) -> Duration {
-        self.inner.state.lock().elapsed
+        self.inner
+            .state
+            .lock()
+            .now
+            .saturating_duration_since(MonoTime::ZERO)
     }
 
     /// Return saturating elapsed nanoseconds for coarse-clock test-hook
     /// callers (`crate::clock::monotonic_nanos` / `CoarseInstant`).
     pub(crate) fn now_nanos(&self) -> u64 {
-        u64::try_from(self.inner.state.lock().elapsed.as_nanos()).unwrap_or(u64::MAX)
+        u64::try_from(self.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
     /// Advance virtual monotonic and wall-clock time in lockstep by `duration`
@@ -347,13 +299,14 @@ impl FakeClock {
     ///
     /// Releases the internal lock before calling [`Waker::wake`] so re-entrant
     /// wakers can inspect or schedule timers without deadlocking.
-    pub(crate) fn advance(&self, duration: Duration) -> Instant {
+    pub(crate) fn advance(&self, duration: Duration) -> MonoTime {
         let mut wakers = Vec::new();
         let now = {
             let mut state = self.inner.state.lock();
-            let prev_elapsed = state.elapsed;
-            let now = advance_elapsed(self.inner.origin, &mut state.elapsed, duration);
-            let actual_delta = state.elapsed.saturating_sub(prev_elapsed);
+            let prev = state.now;
+            let now = prev.saturating_add(duration);
+            state.now = now;
+            let actual_delta = now.saturating_duration_since(prev);
             state.wall_time = add_wall_time_saturating(state.wall_time, actual_delta);
             drain_expired_timers(&mut state, now, &mut wakers);
             now
@@ -369,20 +322,18 @@ impl FakeClock {
     /// duration actually advanced.
     ///
     /// Returns [`Duration::ZERO`] without modifying state if `target <= now()`.
-    pub(crate) fn advance_to(&self, target: Instant) -> Duration {
+    pub(crate) fn advance_to(&self, target: MonoTime) -> Duration {
         let mut wakers = Vec::new();
         let delta = {
             let mut state = self.inner.state.lock();
-            let current = current_instant(self.inner.origin, state.elapsed);
-            let delta = target.saturating_duration_since(current);
-            if delta.is_zero() {
+            let current = state.now;
+            if target <= current {
                 return Duration::ZERO;
             }
-            let prev_elapsed = state.elapsed;
-            let now = advance_elapsed(self.inner.origin, &mut state.elapsed, delta);
-            let actual_delta = state.elapsed.saturating_sub(prev_elapsed);
+            let actual_delta = target.saturating_duration_since(current);
+            state.now = target;
             state.wall_time = add_wall_time_saturating(state.wall_time, actual_delta);
-            drain_expired_timers(&mut state, now, &mut wakers);
+            drain_expired_timers(&mut state, target, &mut wakers);
             actual_delta
         };
         for waker in wakers {
@@ -392,7 +343,7 @@ impl FakeClock {
     }
 
     /// Return the earliest registered reachable timer deadline, if any.
-    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+    pub(crate) fn next_deadline(&self) -> Option<MonoTime> {
         self.inner
             .state
             .lock()
@@ -402,7 +353,7 @@ impl FakeClock {
     }
 
     /// Return the total number of currently registered pending timers
-    /// (including unreachable `Duration::MAX` timers).
+    /// (including unreachable timers whose deadline overflowed [`MonoTime::MAX`]).
     pub(crate) fn pending_timers(&self) -> usize {
         let state = self.inner.state.lock();
         state.timers.len() + state.never_timers
@@ -410,9 +361,8 @@ impl FakeClock {
 
     /// Create a [`FakeSleep`] completing after `duration` of virtual time.
     ///
-    /// Handles extreme durations (such as [`Duration::MAX`]) safely without
-    /// panicking: an unrepresentable deadline remains pending forever until
-    /// dropped.
+    /// Handles overflowing durations cleanly without panicking: a deadline
+    /// past [`MonoTime::MAX`] remains pending forever until dropped.
     pub(crate) fn sleep(&self, duration: Duration) -> FakeSleep {
         let target = self
             .now()
@@ -422,12 +372,12 @@ impl FakeClock {
     }
 
     /// Create a [`FakeSleep`] completing once `self.now() >= deadline`.
-    pub(crate) fn sleep_until(&self, deadline: Instant) -> FakeSleep {
+    pub(crate) fn sleep_until(&self, deadline: MonoTime) -> FakeSleep {
         FakeSleep::new(self.clone(), SleepTarget::At(deadline))
     }
 }
 
-fn drain_expired_timers(state: &mut FakeClockState, now: Instant, out: &mut Vec<Waker>) {
+fn drain_expired_timers(state: &mut FakeClockState, now: MonoTime, out: &mut Vec<Waker>) {
     while let Some((&(deadline, id), _)) = state.timers.first_key_value() {
         if deadline > now {
             break;
@@ -440,7 +390,7 @@ fn drain_expired_timers(state: &mut FakeClockState, now: Instant, out: &mut Vec<
 
 #[derive(Clone, Copy, Debug)]
 enum SleepTarget {
-    At(Instant),
+    At(MonoTime),
     Never,
 }
 
@@ -477,7 +427,7 @@ impl Future for FakeSleep {
             let mut state = this.clock.inner.state.lock();
             match this.target {
                 SleepTarget::At(deadline) => {
-                    let now = current_instant(this.clock.inner.origin, state.elapsed);
+                    let now = state.now;
                     if now >= deadline {
                         if let Some(id) = this.registered_id.take() {
                             dropped_waker = state.timers.remove(&(deadline, id));
@@ -696,8 +646,8 @@ pub(crate) struct FakeHandle {
 }
 
 impl FakeHandle {
-    /// Return the current virtual monotonic instant.
-    pub(crate) fn now(&self) -> Instant {
+    /// Return the current virtual monotonic timestamp.
+    pub(crate) fn now(&self) -> MonoTime {
         self.ctx.clock.now()
     }
 
@@ -767,14 +717,14 @@ impl FakeHandle {
 
     /// Advance virtual time by `duration` and wake expired timers (without
     /// polling spawned tasks).
-    pub(crate) fn advance(&self, duration: Duration) -> Instant {
+    pub(crate) fn advance(&self, duration: Duration) -> MonoTime {
         self.ctx.clock.advance(duration)
     }
 
-    /// Advance virtual time to at least `instant` and wake expired timers
+    /// Advance virtual time to at least `target` and wake expired timers
     /// (without polling spawned tasks).
-    pub(crate) fn advance_to(&self, instant: Instant) -> Duration {
-        self.ctx.clock.advance_to(instant)
+    pub(crate) fn advance_to(&self, target: MonoTime) -> Duration {
+        self.ctx.clock.advance_to(target)
     }
 
     /// Poll all currently ready spawned tasks until none remain ready.
@@ -789,7 +739,7 @@ impl FakeHandle {
 
     /// Advance virtual time by `duration` and drive all woken spawned tasks
     /// until stalled.
-    pub(crate) fn advance_and_drive(&self, duration: Duration) -> Instant {
+    pub(crate) fn advance_and_drive(&self, duration: Duration) -> MonoTime {
         let now = self.ctx.clock.advance(duration);
         self.ctx.run_until_stalled();
         now
@@ -933,11 +883,32 @@ fn enter_context<T>(f: impl FnOnce(&FakeHandle) -> T) -> T {
     }
 
     let ctx = Rc::new(FakeContext::new());
+    let observer_origin = Instant::now();
     let clock_for_nanos = ctx.clock.clone();
     let clock_for_instant = ctx.clock.clone();
     let clock_hook = crate::clock::install_test_clock_with_instant(
         Arc::new(move || clock_for_nanos.now_nanos()),
-        Arc::new(move || clock_for_instant.now()),
+        Arc::new(move || {
+            let elapsed = clock_for_instant.elapsed();
+            observer_origin.checked_add(elapsed).unwrap_or_else(|| {
+                let mut lo = 0u64;
+                let mut hi = elapsed.as_secs();
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    if observer_origin
+                        .checked_add(Duration::from_secs(mid))
+                        .is_some()
+                    {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                observer_origin
+                    .checked_add(Duration::from_secs(lo))
+                    .unwrap_or(observer_origin)
+            })
+        }),
     );
     let entropy_for_hook = ctx.clock.clone();
     let entropy_hook = crate::entropy::install_test_entropy(Arc::new(move |dest| {
@@ -1050,7 +1021,7 @@ impl RuntimeCompletion for FakeRuntime {
     type Mode = SendMode;
     type Sleep = FakeSleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         current_context("FakeRuntime::now").clock.read_now()
     }
 
@@ -1064,7 +1035,7 @@ impl RuntimeCompletion for FakeRuntime {
         current_context("FakeRuntime::sleep").clock.sleep(duration)
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         current_context("FakeRuntime::sleep_until")
             .clock
             .sleep_until(deadline)
@@ -1159,7 +1130,7 @@ impl RuntimeCompletion for FakeLocalRuntime {
     type Mode = LocalMode;
     type Sleep = FakeSleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         current_context("FakeLocalRuntime::now").clock.read_now()
     }
 
@@ -1175,7 +1146,7 @@ impl RuntimeCompletion for FakeLocalRuntime {
             .sleep(duration)
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         current_context("FakeLocalRuntime::sleep_until")
             .clock
             .sleep_until(deadline)
@@ -1204,6 +1175,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{FakeClock, FakeLocalRuntime, FakeRuntime};
+    use crate::core::time::MonoTime;
     use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
     struct FlagWaker(Arc<AtomicBool>);
@@ -1240,7 +1212,10 @@ mod tests {
         let mut cx1 = Context::from_waker(&first_waker);
         assert!(sleep.as_mut().poll(&mut cx1).is_pending());
         assert_eq!(clock.pending_timers(), 1);
-        assert_eq!(clock.next_deadline(), Some(t0 + Duration::from_millis(50)));
+        assert_eq!(
+            clock.next_deadline(),
+            Some(t0.plus(Duration::from_millis(50)))
+        );
 
         let second_woken = Arc::new(AtomicBool::new(false));
         let second_waker = Waker::from(Arc::new(FlagWaker(Arc::clone(&second_woken))));
@@ -1277,13 +1252,26 @@ mod tests {
         let clock = FakeClock::new();
         let mut cx_noop = Context::from_waker(Waker::noop());
 
-        // `sleep(Duration::MAX)` must never panic or spuriously complete, and
-        // must clean up on drop.
+        // `sleep` overflowing `MonoTime::MAX` must never panic or spuriously
+        // complete, and must clean up on drop.
         {
-            let mut forever = pin!(clock.sleep(Duration::MAX));
+            let overflow_clock = FakeClock::new();
+            overflow_clock.advance_to(MonoTime::MAX);
+            let mut forever = pin!(overflow_clock.sleep(Duration::from_secs(1)));
             assert!(forever.as_mut().poll(&mut cx_noop).is_pending());
+            assert_eq!(overflow_clock.pending_timers(), 1);
+            assert_eq!(overflow_clock.next_deadline(), None);
+        }
+        // `sleep(Duration::MAX)` from `MonoTime::ZERO` is representable on the
+        // 96-bit monotonic timeline and cleans up cleanly on drop.
+        {
+            let mut far = pin!(clock.sleep(Duration::MAX));
+            assert!(far.as_mut().poll(&mut cx_noop).is_pending());
             assert_eq!(clock.pending_timers(), 1);
-            assert_eq!(clock.next_deadline(), None);
+            assert_eq!(
+                clock.next_deadline(),
+                Some(MonoTime::ZERO.plus(Duration::MAX))
+            );
         }
         assert_eq!(clock.pending_timers(), 0);
 
@@ -1399,7 +1387,7 @@ mod tests {
             let local_done = Rc::new(Cell::new(false));
             let local_flag = Rc::clone(&local_done);
             FakeLocalRuntime::spawn_local(async move {
-                FakeLocalRuntime::sleep_until(FakeLocalRuntime::now() + Duration::from_secs(5))
+                FakeLocalRuntime::sleep_until(FakeLocalRuntime::now().plus(Duration::from_secs(5)))
                     .await;
                 local_flag.set(true);
             });
@@ -1418,7 +1406,7 @@ mod tests {
             assert_eq!(rt.pending_tasks(), 1);
 
             let after = rt.advance_and_drive(Duration::from_secs(3));
-            assert_eq!(after, start + Duration::from_secs(5));
+            assert_eq!(after, start.plus(Duration::from_secs(5)));
             assert_eq!(rt.elapsed(), Duration::from_secs(5));
             assert!(local_done.get());
             assert_eq!(rt.pending_tasks(), 0);
@@ -1434,7 +1422,7 @@ mod tests {
             let (tx, rx) = futures_channel::oneshot::channel();
             FakeRuntime::spawn_send(async move {
                 FakeRuntime::sleep(Duration::from_secs(7)).await;
-                let _ = tx.send(FakeRuntime::now().duration_since(t0));
+                let _ = tx.send(FakeRuntime::now().saturating_duration_since(t0));
             });
             rx.await.unwrap()
         })
@@ -1444,7 +1432,7 @@ mod tests {
         let local_out = FakeLocalRuntime::block_on(async {
             let t0 = FakeLocalRuntime::now();
             FakeLocalRuntime::sleep(Duration::from_millis(250)).await;
-            FakeLocalRuntime::now().duration_since(t0)
+            FakeLocalRuntime::now().saturating_duration_since(t0)
         })
         .unwrap();
         assert_eq!(local_out, Duration::from_millis(250));
@@ -1459,7 +1447,10 @@ mod tests {
                 FakeRuntime::now()
             })
             .unwrap();
-            assert_eq!(nested.duration_since(before), Duration::from_secs(4));
+            assert_eq!(
+                nested.saturating_duration_since(before),
+                Duration::from_secs(4)
+            );
             assert_eq!(rt.elapsed(), Duration::from_secs(5));
         });
     }
@@ -1493,7 +1484,7 @@ mod tests {
                 crate::observer::Instant::now_with(crate::observer::TimingPrecision::Coarse);
             let precise =
                 crate::observer::Instant::now_with(crate::observer::TimingPrecision::Precise);
-            outer.advance_to(outer.now() + Duration::from_millis(25));
+            outer.advance_to(outer.now().plus(Duration::from_millis(25)));
             assert_eq!(coarse.elapsed(), Duration::from_millis(25));
             assert_eq!(precise.elapsed(), Duration::from_millis(25));
             let later_coarse =
@@ -1610,17 +1601,14 @@ mod tests {
             rt.run_until_stalled();
             assert_eq!(rt.pending_tasks(), 0);
 
-            // Sub-second `advance(Duration::MAX)` clamps within 1 us of
-            // host `Instant::MAX` without panicking.
+            // Saturating advances past `MonoTime::MAX` clamp cleanly at
+            // `MonoTime::MAX` without panicking.
             let clock = FakeClock::new();
-            clock.advance(Duration::MAX);
+            clock.advance_to(MonoTime::MAX);
             let max_now = clock.now();
-            assert!(
-                max_now
-                    .checked_add(Duration::from_nanos(1))
-                    .is_none_or(|next| next == max_now)
-            );
-            assert!(max_now.checked_add(Duration::from_micros(1)).is_none());
+            assert_eq!(max_now, MonoTime::MAX);
+            assert_eq!(clock.advance(Duration::MAX), MonoTime::MAX);
+            assert!(max_now.checked_add(Duration::from_nanos(1)).is_none());
         });
     }
 
@@ -1655,7 +1643,7 @@ mod tests {
             assert_eq!(rt.wall_reads(), 3);
 
             // `advance_to` also advances wall time in lockstep.
-            let jumped = rt.advance_to(t0 + Duration::from_secs(90));
+            let jumped = rt.advance_to(t0.plus(Duration::from_secs(90)));
             assert_eq!(jumped, Duration::from_secs(60));
             assert_eq!(rt.system_time(), anchor + Duration::from_secs(90));
 

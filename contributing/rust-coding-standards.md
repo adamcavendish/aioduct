@@ -215,6 +215,13 @@ pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductErr
   (`runtime::{RuntimeCompletion, RuntimePoll, RuntimeLocal}`,
   `connector::{ConnectorSend, ConnectorLocal}`). Shared request, pool, and
   framing logic contains no `#[cfg(feature = "...")]` runtime branches.
+- **Keep `std::time::Instant` and `tokio::time::Instant` quarantined to
+  explicit clock and third-party QUIC/observer adapters.** Production policy,
+  pools, caches, limiters, and protocol drivers use `MonoTime` / `MonoClock` /
+  `RuntimeCompletion::now()` rather than platform `Instant` values. Every
+  production reference to `std::time::Instant` or `tokio::time::Instant` under
+  `crates/aioduct/src/` is audited against an explicit allowlist in
+  `just check-sans-io-boundaries`.
 - **Gate symmetrically and fail explicitly.** Module declarations, re-exports,
   trait impls, enum variants, match arms, and tests carry matching `#[cfg(...)]`
   predicates. Keep features additive; guard invalid combinations with
@@ -289,7 +296,7 @@ check the rest.
 | Rustdoc warnings and links                  | `just doc-check` (`RUSTDOCFLAGS=-Dwarnings`)                                    |
 | CI / Justfile runtime symmetry              | `just check-ci-symmetry` (`cargo xtask`)                                        |
 | Multi-runtime contract symmetry & Tokio cap | `just check-test-matrix`, `just check-test-matrix-all` (`cargo xtask`)          |
-| Pure Sans-IO boundaries & zero-unsafe roots | `just check-sans-io-boundaries` (`cargo xtask`)                                 |
+| Pure Sans-IO boundaries, zero-unsafe roots & `Instant` allowlist | `just check-sans-io-boundaries` (`cargo xtask`)                       |
 | Functional and unit suites                  | `just test-all`, `just test-wasi-p2`                                            |
 | RFC clause traceability                     | `just duvet-check`                                                              |
 | Unsafe soundness (covered modules)          | `just miri`                                                                     |

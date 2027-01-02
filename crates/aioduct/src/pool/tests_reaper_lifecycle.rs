@@ -5,7 +5,6 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Instant;
 
 use super::*;
 use crate::body::{BoxBodyLocal, BoxBodySend};
@@ -54,7 +53,7 @@ impl RuntimeCompletion for TestRuntime {
     type Mode = crate::mode::SendMode;
     type Sleep = <crate::runtime::resolve_plan::TestRuntime as RuntimeCompletion>::Sleep;
 
-    fn now() -> Instant {
+    fn now() -> MonoTime {
         crate::runtime::resolve_plan::TestRuntime::now()
     }
 
@@ -66,7 +65,7 @@ impl RuntimeCompletion for TestRuntime {
         crate::runtime::resolve_plan::TestRuntime::sleep(duration)
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(deadline: MonoTime) -> Self::Sleep {
         crate::runtime::resolve_plan::TestRuntime::sleep_until(deadline)
     }
 
@@ -695,13 +694,21 @@ fn duration_max_idle_and_lifetime_keep_lossless_deadline_and_park_reaper() {
         assert_eq!(snap.idle_timeout_evictions, 0);
         assert_eq!(snap.max_lifetime_evictions, 0);
 
-        // Once virtual host `Instant` reaches its platform ceiling, `SleepUntilMono`
-        // parks cleanly with zero armed timers and zero premature evictions.
-        rt.advance_and_drive(Duration::MAX);
-        assert_eq!(rt.pending_timers(), 0);
+        // Native 96-bit `MonoTime` reaches `expected_deadline` losslessly without
+        // premature eviction: 1 second before `Duration::MAX`, the connection is
+        // still alive with 1 timer armed; advancing the final second evicts it
+        // cleanly and leaves zero armed timers.
+        rt.advance_to(expected_deadline.minus(Duration::from_secs(1)));
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 1);
         assert_eq!(pool.snapshot().idle_timeout_evictions, 0);
         assert_eq!(pool.snapshot().max_lifetime_evictions, 0);
-        assert!(pool.checkout(&attached_key).is_some());
+
+        rt.advance_and_drive(Duration::from_secs(1));
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(pool.snapshot().idle_timeout_evictions, 1);
+        assert_eq!(pool.snapshot().max_lifetime_evictions, 0);
+        assert!(pool.checkout(&attached_key).is_none());
 
         drop(pool);
         rt.run_until_stalled();
@@ -741,7 +748,7 @@ fn acquire_tcp_rejects_mismatched_runtime_clock_in_debug_builds() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn pool_entry_points_reject_same_runtime_different_timeline_deadlines_in_debug_builds() {
+fn pool_entry_points_reject_mismatched_timeline_deadlines_in_debug_builds() {
     fn assert_timeline_mismatch_panic(f: impl FnOnce()) {
         let err = catch_unwind(AssertUnwindSafe(f))
             .expect_err("expected timeline mismatch panic in debug build");
@@ -764,7 +771,7 @@ fn pool_entry_points_reject_same_runtime_different_timeline_deadlines_in_debug_b
         );
         let _ = pool.clock();
         rt.advance(Duration::from_millis(1));
-        let other_clock = MonoClock::for_runtime::<FakeRuntime>();
+        let other_clock = MonoClock::system();
 
         assert_timeline_mismatch_panic(|| {
             let mut deadline = crate::client::AttemptTimeouts::with_clock(other_clock, None, None)
