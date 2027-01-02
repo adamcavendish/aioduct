@@ -62,7 +62,7 @@ const TOKIO_EXCLUSIVE_TEST_BUDGET: &[(&str, usize)] = &[
     ("aioduct (lib)::wasmtime", 4),
     ("aioduct::basic_requests", 105),
     ("aioduct::cache", 3),
-    ("aioduct::conn_lifecycle", 40),
+    ("aioduct::conn_lifecycle", 2),
     ("aioduct::decompression", 31),
     ("aioduct::forwarding", 170),
     // Includes the 11 HTTP/3 0-RTT integration tests merged in `aafc865f8`
@@ -75,9 +75,8 @@ const TOKIO_EXCLUSIVE_TEST_BUDGET: &[(&str, usize)] = &[
     ("aioduct::redirects", 34),
     ("aioduct::retry", 71),
     ("aioduct::streaming", 36),
-    ("aioduct::timeouts", 33),
+    ("aioduct::timeouts", 1),
     ("aioduct::tls", 81),
-    ("aioduct::transport", 23),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
