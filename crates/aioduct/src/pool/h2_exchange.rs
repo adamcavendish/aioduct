@@ -1626,21 +1626,25 @@ pub(crate) mod fuzz_harness {
 }
 
 #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-pub(crate) struct FuzzH2PermitProbe {
+/// Live counter view for a synthetic HTTP/2 active-stream permit.
+pub struct FuzzH2PermitProbe {
     budget: Arc<ExchangeBudget>,
 }
 
 #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
 impl FuzzH2PermitProbe {
-    pub(crate) fn live(&self) -> usize {
+    /// Number of currently live active-stream permits.
+    pub fn live(&self) -> usize {
         self.budget.state.lock().live
     }
 
-    pub(crate) fn charged(&self) -> usize {
+    /// Number of permits charged against the budget.
+    pub fn charged(&self) -> usize {
         self.budget.state.lock().charged
     }
 
-    pub(crate) fn accepting(&self) -> bool {
+    /// Whether the budget is still accepting new streams.
+    pub fn accepting(&self) -> bool {
         self.budget.state.lock().accepting
     }
 }

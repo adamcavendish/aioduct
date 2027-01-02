@@ -18,6 +18,8 @@
 //!   by default for [`Observer`](crate::observer::Observer) timestamps.
 
 mod coarse;
+#[cfg(feature = "__fuzz")]
+pub(crate) mod fuzz_shim;
 mod mono;
 #[cfg(test)]
 mod test_hook;

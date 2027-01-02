@@ -6,6 +6,7 @@
 //! single-task zero-`unsafe` driver ([`H2Driver`]).
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 mod body;
 pub(crate) mod driver;
@@ -14,7 +15,7 @@ pub(crate) mod state;
 mod upgrade;
 
 #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-pub(crate) mod fuzz_harness;
+pub(crate) mod fuzz_shim;
 #[cfg(test)]
 mod tests;
 
@@ -55,7 +56,7 @@ use state::{
 pub(crate) use upgrade::H2UpgradeIo;
 
 /// Structured error outcome of submitting a request on an [`H2Connection`].
-pub(crate) enum H2SendOutcome<B> {
+pub enum H2SendOutcome<B> {
     /// Connection was already known closed/broken before queuing or opening a
     /// stream; the original request is returned intact synchronously.
     PreSubmitRejected {
@@ -105,7 +106,7 @@ impl<B> std::fmt::Debug for H2SendOutcome<B> {
 
 #[cfg(any(test, feature = "__fuzz", feature = "doh"))]
 impl<B> H2SendOutcome<B> {
-    pub(crate) fn into_error(self) -> AioductError {
+    pub fn into_error(self) -> AioductError {
         match self {
             Self::PreSubmitRejected { error, .. }
             | Self::Recovered { error, .. }
@@ -146,7 +147,7 @@ impl Drop for H2KeepAlive {
 }
 
 /// Cloneable multiplexed HTTP/2 client connection handle.
-pub(crate) struct H2Connection<B> {
+pub struct H2Connection<B> {
     keep_alive: H2KeepAlive,
     submit_queue: Arc<H2SubmitQueue<B>>,
 }
@@ -161,15 +162,15 @@ impl<B> Clone for H2Connection<B> {
 }
 
 impl<B> H2Connection<B> {
-    pub(crate) fn is_ready(&self) -> bool {
+    pub fn is_ready(&self) -> bool {
         self.keep_alive.control.is_accepting()
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         !self.keep_alive.control.is_accepting()
     }
 
-    pub(crate) fn control(&self) -> &Arc<H2Control> {
+    pub fn control(&self) -> &Arc<H2Control> {
         &self.keep_alive.control
     }
 
@@ -177,9 +178,7 @@ impl<B> H2Connection<B> {
         self.keep_alive.clone()
     }
 
-    pub(crate) fn wait_connect_protocol(
-        &self,
-    ) -> impl Future<Output = PeerConnectProtocolState> + use<B> {
+    pub fn wait_connect_protocol(&self) -> impl Future<Output = PeerConnectProtocolState> + use<B> {
         let control = Arc::clone(&self.keep_alive.control);
         async move { control.wait_connect_protocol().await }
     }
@@ -187,7 +186,7 @@ impl<B> H2Connection<B> {
     /// Send a request on a fresh or non-pooled connection, surfacing exact
     /// `ProvenUnprocessed` evidence when the server rejects or cuts off the
     /// stream via `GOAWAY last_stream_id` or `REFUSED_STREAM`.
-    pub(crate) fn send_request(
+    pub fn send_request(
         &self,
         request: http::Request<B>,
     ) -> impl Future<Output = Result<H2OpenedResponse, H2SendOutcome<B>>> + use<B> {
@@ -197,7 +196,7 @@ impl<B> H2Connection<B> {
     /// Attempt to send a request on a pooled connection with synchronous
     /// pre-submit admission rejection and exact intact-request recovery if the
     /// connection closes before opening a stream.
-    pub(crate) fn try_send_request(
+    pub fn try_send_request(
         &self,
         request: http::Request<B>,
     ) -> impl Future<Output = Result<H2OpenedResponse, H2SendOutcome<B>>> + use<B> {

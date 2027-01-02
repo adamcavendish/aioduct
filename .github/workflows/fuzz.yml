@@ -70,6 +70,7 @@ on:
       - "crates/aioduct/src/observer.rs"
       - "crates/aioduct/src/observer/**"
       - "crates/aioduct/src/pool/coalescing.rs"
+      - "crates/aioduct/src/pool/fuzz_shim.rs"
       - "crates/aioduct/src/pool/h2_exchange.rs"
       - "crates/aioduct/src/pool/scheduler.rs"
       - "crates/aioduct/src/pool/scheduler/**"

@@ -1,11 +1,21 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
-use aioduct::__fuzz::h2_transport_lifecycle::{
-    FuzzBodySpec, FuzzControlOp, FuzzDriverOp, FuzzDriverScenario, FuzzErrorSpec,
-    FuzzInvariantSpec, FuzzMethod, FuzzTunnelOp, FuzzTunnelScenario,
-    run_control_lifecycle_sequence, run_dekker_and_lease_checks, run_driver_lifecycle_sequence,
-    run_error_and_debug_invariants, run_tunnel_io_sequence,
+mod control_and_errors;
+mod driver;
+mod invariants_and_tunnel;
+mod io_and_clock;
+mod wire_and_bodies;
+
+use crate::control_and_errors::{
+    FuzzControlOp, FuzzErrorSpec, run_control_lifecycle_sequence, run_error_and_debug_invariants,
 };
+use crate::driver::{FuzzDriverOp, FuzzDriverScenario, FuzzMethod, run_driver_lifecycle_sequence};
+use crate::invariants_and_tunnel::{
+    FuzzInvariantSpec, FuzzTunnelOp, FuzzTunnelScenario, run_dekker_and_lease_checks,
+    run_tunnel_io_sequence,
+};
+use crate::wire_and_bodies::FuzzBodySpec;
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 
@@ -450,14 +460,15 @@ fuzz_target!(|data: &[u8]| {
                 1 => 65_535,
                 _ => u.int_in_range(65_535..=262_144).unwrap_or(65_535),
             };
-            let peer_initial_window_size = u.arbitrary::<bool>().unwrap_or(false).then(|| {
-                match u.int_in_range(0..=4).unwrap_or(1) {
-                    0 => 0,
-                    1 => 1,
-                    2 => 16,
-                    3 => 256,
-                    _ => u.int_in_range(0..=65_535).unwrap_or(4_096),
-                }
+            let peer_initial_window_size = u.arbitrary::<bool>().unwrap_or(false).then(|| match u
+                .int_in_range(0..=4)
+                .unwrap_or(1)
+            {
+                0 => 0,
+                1 => 1,
+                2 => 16,
+                3 => 256,
+                _ => u.int_in_range(0..=65_535).unwrap_or(4_096),
             });
             let count = u.int_in_range(0..=48).unwrap_or(12);
             let mut ops = Vec::with_capacity(count);

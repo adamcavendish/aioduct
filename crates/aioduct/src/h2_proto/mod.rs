@@ -7,6 +7,7 @@
 //! verified deterministically under unit tests, fuzzers, and Miri.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 pub(crate) mod client;
 pub(crate) mod flow_control;
@@ -16,7 +17,7 @@ pub(crate) mod hpack;
 pub(crate) mod settings;
 
 #[cfg(feature = "__fuzz")]
-pub(crate) mod fuzz_harness;
+pub(crate) mod fuzz_shim;
 
 #[cfg(test)]
 mod tests;

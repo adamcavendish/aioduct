@@ -33,7 +33,7 @@ const MAX_ENCODER_TABLE_SIZE: usize = 64 * 1024;
 
 /// Control-flow rejection returned by HPACK decoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HpackRejection {
+pub enum HpackRejection {
     /// Input ended mid-integer or mid-string.
     UnexpectedEof,
     /// RFC 7541 §5.1 integer overflowed `u32` or exceeded continuation limit.
@@ -57,7 +57,7 @@ pub(crate) enum HpackRejection {
 
 /// Indexing policy for one outgoing HPACK header field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Indexing {
+pub enum Indexing {
     /// Insert into the dynamic table (RFC 7541 §6.2.1).
     Incremental,
     /// Do not index in this hop, but intermediaries may index (RFC 7541 §6.2.2).
@@ -69,10 +69,10 @@ pub(crate) enum Indexing {
 /// A single decoded header field emitted by [`Decoder::decode`].
 #[cfg(any(test, feature = "__fuzz"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DecodedField {
-    pub(crate) name: Bytes,
-    pub(crate) value: Bytes,
-    pub(crate) sensitive: bool,
+pub struct DecodedField {
+    pub name: Bytes,
+    pub value: Bytes,
+    pub sensitive: bool,
 }
 
 /// Borrowed/cached view of a decoded HPACK field passed to
@@ -105,7 +105,7 @@ pub(crate) enum DecodedHeaderField<'a> {
 
 /// RFC 7541 HPACK header block encoder.
 #[derive(Debug)]
-pub(crate) struct Encoder {
+pub struct Encoder {
     table: DynamicTable,
     /// Hard upper bound negotiated via the peer's `SETTINGS_HEADER_TABLE_SIZE`.
     protocol_max_size: usize,
@@ -125,7 +125,7 @@ impl Default for Encoder {
 }
 
 impl Encoder {
-    pub(crate) fn new(max_table_size: usize) -> Self {
+    pub fn new(max_table_size: usize) -> Self {
         Self {
             table: DynamicTable::new_indexed(max_table_size),
             protocol_max_size: max_table_size,
@@ -136,23 +136,23 @@ impl Encoder {
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn with_huffman(mut self, enabled: bool) -> Self {
+    pub fn with_huffman(mut self, enabled: bool) -> Self {
         self.use_huffman = enabled;
         self
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn table_max_size(&self) -> usize {
+    pub fn table_max_size(&self) -> usize {
         self.table.max_size()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn table_size(&self) -> usize {
+    pub fn table_size(&self) -> usize {
         self.table.size()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn table_len(&self) -> usize {
+    pub fn table_len(&self) -> usize {
         self.table.len()
     }
 
@@ -164,7 +164,7 @@ impl Encoder {
     /// [`MAX_ENCODER_TABLE_SIZE`] so a hostile peer advertising `u32::MAX`
     /// cannot force a 4 GiB dynamic table allocation, while still emitting the
     /// minimum size reached between two header blocks before the final size.
-    pub(crate) fn update_max_table_size(&mut self, new_max: usize) {
+    pub fn update_max_table_size(&mut self, new_max: usize) {
         self.protocol_max_size = new_max;
         let effective = new_max.min(MAX_ENCODER_TABLE_SIZE);
         if effective == self.table.max_size() && self.pending_target_size.is_none() {
@@ -187,7 +187,7 @@ impl Encoder {
     //# size that occurs in that interval MUST be signaled in a dynamic table
     //# size update.  The final maximum size is always signaled, resulting in
     //# at most two dynamic table size updates.
-    pub(crate) fn begin_block(&mut self, out: &mut Vec<u8>) {
+    pub fn begin_block(&mut self, out: &mut Vec<u8>) {
         if let Some(target) = self.pending_target_size.take() {
             if let Some(min_seen) = self.pending_min_size.take()
                 && min_seen < target
@@ -200,7 +200,7 @@ impl Encoder {
 
     /// Encode one header field into `out`. Call [`Self::begin_block`] once at
     /// the start of each header block before encoding fields.
-    pub(crate) fn encode_field(
+    pub fn encode_field(
         &mut self,
         name: &[u8],
         value: &[u8],
@@ -312,7 +312,7 @@ impl Encoder {
 
 /// RFC 7541 HPACK header block decoder.
 #[derive(Debug)]
-pub(crate) struct Decoder {
+pub struct Decoder {
     table: DynamicTable,
     /// Upper bound on dynamic table size updates advertised via local
     /// `SETTINGS_HEADER_TABLE_SIZE`.
@@ -331,7 +331,7 @@ impl Default for Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn new(max_table_size: usize) -> Self {
+    pub fn new(max_table_size: usize) -> Self {
         Self {
             table: DynamicTable::new(max_table_size),
             max_allowed_table_size: max_table_size,
@@ -341,24 +341,24 @@ impl Decoder {
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn table_max_size(&self) -> usize {
+    pub fn table_max_size(&self) -> usize {
         self.table.max_size()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn table_size(&self) -> usize {
+    pub fn table_size(&self) -> usize {
         self.table.size()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn max_allowed_table_size(&self) -> usize {
+    pub fn max_allowed_table_size(&self) -> usize {
         self.max_allowed_table_size
     }
 
     /// Update the maximum dynamic table size that the peer is permitted to
     /// signal via RFC 7541 §6.3 dynamic table size updates.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn set_max_allowed_table_size(&mut self, max_size: usize) {
+    pub fn set_max_allowed_table_size(&mut self, max_size: usize) {
         self.max_allowed_table_size = max_size;
         if self.table.max_size() > max_size {
             self.table.set_max_size(max_size);
@@ -384,7 +384,7 @@ impl Decoder {
     /// `Err(HpackRejection::HeaderListTooLarge)` (unless a wire-level HPACK
     /// compression error occurs, which takes precedence).
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn decode(
+    pub fn decode(
         &mut self,
         input: &[u8],
         max_header_list_size: usize,
@@ -679,7 +679,7 @@ fn decode_integer(input: &mut &[u8], prefix_bits: u8) -> Result<u32, HpackReject
 }
 
 #[cfg(feature = "__fuzz")]
-pub(super) mod fuzz_access {
+pub mod fuzz_access {
     use bytes::Bytes;
 
     use super::dynamic_table::{DynamicTable, ENTRY_OVERHEAD, entry_size};
@@ -689,92 +689,85 @@ pub(super) mod fuzz_access {
     };
     use super::{HpackRejection, decode_integer, decode_string, encode_integer};
 
-    pub(crate) const FUZZ_STATIC_TABLE_LEN: usize = STATIC_TABLE_LEN;
-    pub(crate) const FUZZ_ENTRY_OVERHEAD: usize = ENTRY_OVERHEAD;
+    pub const FUZZ_STATIC_TABLE_LEN: usize = STATIC_TABLE_LEN;
+    pub const FUZZ_ENTRY_OVERHEAD: usize = ENTRY_OVERHEAD;
 
-    pub(crate) fn fuzz_entry_size(name_len: usize, value_len: usize) -> usize {
+    pub fn fuzz_entry_size(name_len: usize, value_len: usize) -> usize {
         entry_size(name_len, value_len)
     }
 
-    pub(crate) fn fuzz_encode_integer(
-        value: u32,
-        prefix_bits: u8,
-        prefix_pattern: u8,
-        out: &mut Vec<u8>,
-    ) {
+    pub fn fuzz_encode_integer(value: u32, prefix_bits: u8, prefix_pattern: u8, out: &mut Vec<u8>) {
         encode_integer(value, prefix_bits, prefix_pattern, out);
     }
 
-    pub(crate) fn fuzz_decode_integer(
-        input: &mut &[u8],
-        prefix_bits: u8,
-    ) -> Result<u32, HpackRejection> {
+    pub fn fuzz_decode_integer(input: &mut &[u8], prefix_bits: u8) -> Result<u32, HpackRejection> {
         decode_integer(input, prefix_bits)
     }
 
-    pub(crate) fn fuzz_decode_string(input: &mut &[u8]) -> Result<Bytes, HpackRejection> {
+    pub fn fuzz_decode_string(input: &mut &[u8]) -> Result<Bytes, HpackRejection> {
         decode_string(input)
     }
 
-    pub(crate) fn fuzz_huffman_encoded_len(input: &[u8]) -> usize {
+    pub fn fuzz_huffman_encoded_len(input: &[u8]) -> usize {
         huffman::encoded_len(input)
     }
 
-    pub(crate) fn fuzz_huffman_encode(input: &[u8], out: &mut Vec<u8>) {
+    pub fn fuzz_huffman_encode(input: &[u8], out: &mut Vec<u8>) {
         huffman::encode(input, out);
     }
 
-    pub(crate) fn fuzz_huffman_decode(input: &[u8]) -> Result<Vec<u8>, HpackRejection> {
+    pub fn fuzz_huffman_decode(input: &[u8]) -> Result<Vec<u8>, HpackRejection> {
         huffman::decode(input)
     }
 
-    pub(crate) fn fuzz_static_get(index: usize) -> Option<(&'static [u8], &'static [u8])> {
+    pub fn fuzz_static_get(index: usize) -> Option<(&'static [u8], &'static [u8])> {
         static_get(index)
     }
 
-    pub(crate) fn fuzz_static_find_exact(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
+    pub fn fuzz_static_find_exact(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
         static_find(name, value).map(|m| match m {
             StaticMatch::Exact(i) => (i, true),
             StaticMatch::NameOnly(i) => (i, false),
         })
     }
 
-    pub(crate) struct FuzzDynamicTable(DynamicTable);
+    pub struct FuzzDynamicTable(DynamicTable);
 
     impl FuzzDynamicTable {
-        pub(crate) fn new(max_size: usize) -> Self {
+        pub fn new(max_size: usize) -> Self {
             Self(DynamicTable::new_indexed(max_size))
         }
 
-        pub(crate) fn len(&self) -> usize {
+        #[allow(clippy::len_without_is_empty)]
+        pub fn len(&self) -> usize {
             self.0.len()
         }
 
-        pub(crate) fn size(&self) -> usize {
+        pub fn size(&self) -> usize {
             self.0.size()
         }
 
-        pub(crate) fn max_size(&self) -> usize {
+        pub fn max_size(&self) -> usize {
             self.0.max_size()
         }
 
-        pub(crate) fn get(&self, idx: usize) -> Option<(&Bytes, &Bytes)> {
+        pub fn get(&self, idx: usize) -> Option<(&Bytes, &Bytes)> {
             self.0.get(idx)
         }
 
-        pub(crate) fn find(&self, name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
+        pub fn find(&self, name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
             self.0.find(name, value)
         }
 
-        pub(crate) fn find_name(&self, name: &[u8]) -> Option<usize> {
+        pub fn find_name(&self, name: &[u8]) -> Option<usize> {
             self.0.find_name(name)
         }
 
-        pub(crate) fn set_max_size(&mut self, max_size: usize) {
+        pub fn set_max_size(&mut self, max_size: usize) {
             self.0.set_max_size(max_size);
         }
 
-        pub(crate) fn insert(&mut self, name: Bytes, value: Bytes) {
+        pub fn insert(&mut self, name: Bytes, value: Bytes) {
             self.0.insert(name, value);
         }
     }

@@ -22,7 +22,7 @@ use super::state::{ControlCommand, RecvReleaseFlush, StreamChannel};
 ///
 /// Unconditionally `Send + Sync + Unpin + 'static` across both `SendMode` and
 /// `LocalMode`.
-pub(crate) struct H2UpgradeIo {
+pub struct H2UpgradeIo {
     channel: Arc<StreamChannel>,
     read_buf: Bytes,
     read_buf_remote_ended: bool,

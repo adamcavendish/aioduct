@@ -81,6 +81,10 @@ pub mod client_flow_and_auto_tune {
     };
 }
 
+pub mod clock {
+    pub use crate::clock::fuzz_shim::*;
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod connect_handshake {
     pub use crate::client::proxy_handshake_fuzz_harness::{
@@ -294,23 +298,17 @@ pub mod h2_peer_settings {
     };
 }
 
-pub mod h2_proto_hpack {
-    pub use crate::h2_proto::fuzz_harness::{
-        FuzzClientConfig, FuzzClientOp, FuzzDynTableOp, FuzzFlowControlOp, FuzzFrameEncodeOp,
-        FuzzH2Method, FuzzHeaderField, FuzzHpackField, FuzzHpackIndexing, FuzzHpackOp,
-        FuzzRequestHeaderSpec, check_flow_control_invariants, check_frame_roundtrips,
-        check_frames_raw, check_headers_invariants, check_hpack_raw, check_hpack_roundtrip,
-        check_hpack_static_and_dynamic_table, check_settings_invariants, run_h2_client_sequence,
+pub mod h2_proto {
+    pub use crate::h2_proto::fuzz_shim::{
+        client, flow_control, frame, headers, hpack, hpack_fuzz, settings, shim,
     };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub mod h2_transport_lifecycle {
-    pub use crate::h2_transport::fuzz_harness::{
-        FuzzBodySpec, FuzzControlOp, FuzzDriverOp, FuzzDriverScenario, FuzzErrorSpec,
-        FuzzInvariantSpec, FuzzMethod, FuzzTunnelOp, FuzzTunnelScenario,
-        run_control_lifecycle_sequence, run_dekker_and_lease_checks, run_driver_lifecycle_sequence,
-        run_error_and_debug_invariants, run_tunnel_io_sequence,
+pub mod h2_transport {
+    pub use crate::h2_transport::fuzz_shim::{
+        FuzzH2Driver, H2Connection, H2SendOutcome, body, error, handshake_with_runtime_clock, shim,
+        state, upgrade,
     };
 }
 
@@ -415,6 +413,11 @@ pub mod observer {
         check_observer_value_helpers, run_connection_owner_sequence, run_continuation_sequence,
         run_host_observation_sequence,
     };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pool {
+    pub use crate::pool::fuzz_shim::{FuzzConnectionMetrics, FuzzH2PermitProbe};
 }
 
 #[cfg(not(target_arch = "wasm32"))]
