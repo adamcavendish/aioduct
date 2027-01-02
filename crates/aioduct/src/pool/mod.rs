@@ -28,6 +28,10 @@ pub(crate) use scheduler::{
     BalancedDial, Candidate, DialCandidates, DialObservation, MemberPublisher, PhysicalId,
     RecoveryPeers, RetryPeers,
 };
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) use scheduler::{
+    supervisor_fuzz_shim, tcp_acquire_fuzz_shim, tcp_race_fuzz_shim, tcp_wait_fuzz_shim,
+};
 
 pub(crate) use connection::{ActiveStreamPermit, HttpConnection, PooledConnection};
 
