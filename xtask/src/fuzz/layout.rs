@@ -16,26 +16,19 @@ pub(super) const EXPORT_ROOT_FILES: &[&str] = &[
 const NEW_IN_CRATE_FUZZ_SHIM_MAX_LINES: usize = 250;
 
 /// Ratcheted total line ceiling across all non-root `*fuzz*.rs` files under `crates/*/src/`.
-const TOTAL_IN_CRATE_FUZZ_FILE_LINES_BUDGET: usize = 23_372;
+const TOTAL_IN_CRATE_FUZZ_FILE_LINES_BUDGET: usize = 18_222;
 
 /// Legacy in-crate `*fuzz*.rs` files currently exceeding `NEW_IN_CRATE_FUZZ_SHIM_MAX_LINES`.
 /// Entries may only decrease or be removed when migrated under `fuzz/`.
 const LEGACY_IN_CRATE_FUZZ_FILE_BUDGETS: &[(&str, usize)] = &[
-    ("crates/aioduct/src/cache/fuzz_harness.rs", 331),
     (
         "crates/aioduct/src/client/connection_lifecycle/fuzz_harness.rs",
         3_091,
     ),
     ("crates/aioduct/src/client/flow_fuzz_harness.rs", 1_776),
-    ("crates/aioduct/src/digest_auth/fuzz_harness.rs", 753),
     ("crates/aioduct/src/dns/system_conf/fuzz_harness.rs", 1_008),
     ("crates/aioduct/src/dns/wire/fuzz_harness.rs", 1_215),
     ("crates/aioduct/src/forward/fuzz_harness.rs", 2_722),
-    ("crates/aioduct/src/happy_eyeballs/fuzz_harness.rs", 2_547),
-    (
-        "crates/aioduct/src/message_signatures/fuzz_harness.rs",
-        1_880,
-    ),
     ("crates/aioduct/src/observer/fuzz_harness.rs", 2_094),
     (
         "crates/aioduct/src/pool/scheduler/supervisor_fuzz_harness.rs",
@@ -107,7 +100,6 @@ const LEGACY_INLINE_FUZZ_MOD_BUDGETS: &[(&str, usize)] = &[
 /// Legacy in-crate `*fuzz*.rs` files that still embed `#[cfg(test)]` modules.
 /// Regression tests belong in `fuzz/seeds/` or `fuzz/src/` unit tests.
 const LEGACY_IN_CRATE_FUZZ_CFG_TEST_FILES: &[&str] = &[
-    "crates/aioduct/src/digest_auth/fuzz_harness.rs",
     "crates/aioduct/src/dns/system_conf/fuzz_harness.rs",
     "crates/aioduct/src/pool/scheduler/tcp_wait_fuzz_harness.rs",
 ];

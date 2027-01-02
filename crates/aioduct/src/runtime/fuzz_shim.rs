@@ -5,6 +5,7 @@
 //! transitions.
 
 use super::task_group::TaskGroup;
+pub use super::transport::{DialTicket, DisposalReceipt, connect_send};
 
 /// Opaque fuzz wrapper around crate-private [`TaskGroup`].
 #[derive(Clone, Default)]

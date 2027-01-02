@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use http::header::HeaderName;
 
 use super::params::serialize_sf_string;
@@ -44,7 +46,7 @@ pub enum MessageSignatureStructuredFieldType {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum MessageSignatureComponentKind {
+pub enum MessageSignatureComponentKind {
     Method,
     Scheme,
     Authority,
@@ -58,7 +60,7 @@ pub(crate) enum MessageSignatureComponentKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MessageSignatureComponentTarget {
+pub enum MessageSignatureComponentTarget {
     Request,
     Response,
     RequestOrResponse,

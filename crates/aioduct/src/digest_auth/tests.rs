@@ -1543,3 +1543,33 @@ fn full_nonce_table_never_self_evicts_existing_low_count_nonce() {
     }
     assert_eq!(auth.nonce_counts.lock().unwrap().len(), MAX_TRACKED_NONCES);
 }
+
+#[test]
+fn quoted_opaque_containing_forbidden_param_names_parses_cleanly() {
+    let challenge = concat!(
+        "Digest realm=\"http-auth@example.org\", ",
+        "qop=\"auth, auth-int\", ",
+        "algorithm=MD5, ",
+        "nonce=\"7ypf/xcCAzFZH4GiTo0v\", ",
+        "opaque=\"FQhe/qaU925kf#nfnzjCev0cipy7QMkPqMe, stale=true, qop=\\\"auth\\\", nc=\\\"00000001\\\", algorithm=\\\"MD5\\\"\""
+    );
+    let parsed = parse_challenges(challenge).expect("quoted opaque challenge must parse");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].scheme, "digest");
+    assert!(!parsed[0].has_duplicate_param);
+
+    let auth = DigestAuth::new("alice".to_owned(), "secret".to_owned());
+    let headers = www_auth_header(challenge);
+    let prepared = auth.prepare(&headers).expect("challenge must prepare");
+    assert_eq!(prepared.realm, "http-auth@example.org");
+    assert_eq!(prepared.nonce, "7ypf/xcCAzFZH4GiTo0v");
+    assert_eq!(prepared.algorithm, DigestAlgorithm::Md5);
+    assert_eq!(prepared.qop, DigestQop::Auth);
+    assert!(!prepared.stale);
+    assert!(
+        prepared
+            .opaque
+            .as_deref()
+            .is_some_and(|o| o.contains("stale=true, qop=\"auth\""))
+    );
+}

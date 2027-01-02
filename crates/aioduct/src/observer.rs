@@ -647,6 +647,9 @@ pub trait ConnectionObservation: Send + Sync + 'static {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod connection_owner;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub(crate) mod fuzz_shim;
 #[cfg(any(
     feature = "wasi-p2",
     all(feature = "__fuzz", not(target_arch = "wasm32"))

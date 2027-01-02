@@ -23,7 +23,7 @@ use crate::error::AioductError;
 //#    o  Connection Attempt Delay (Section 5): The time to wait between
 //#       connection attempts in the absence of RTT data.  Recommended to be
 //#       250 milliseconds.
-pub(crate) const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
 //= references/rfc/rfc8305.txt#section-5
 //# The Connection Attempt Delay MUST have a lower bound, especially if
@@ -34,7 +34,7 @@ pub(crate) const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 //#    o  Minimum Connection Attempt Delay (Section 5): The minimum time to
 //#       wait between connection attempts.  Recommended to be 100
 //#       milliseconds.  MUST NOT be less than 10 milliseconds.
-pub(crate) const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
+pub const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 
 //= references/rfc/rfc8305.txt#section-5
 //# The Connection Attempt
@@ -65,11 +65,11 @@ pub(crate) fn interleave_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     interleave(addrs)
 }
 
-pub(super) fn is_canonical_ipv6(addr: SocketAddr) -> bool {
+pub fn is_canonical_ipv6(addr: SocketAddr) -> bool {
     addr.ip().to_canonical().is_ipv6()
 }
 
-pub(super) fn interleave<M: Copy + Into<SocketAddr>>(addrs: &[M]) -> Vec<M> {
+pub fn interleave<M: Copy + Into<SocketAddr>>(addrs: &[M]) -> Vec<M> {
     // Interleave by canonical address family so neither starves the other and
     // IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) align with
     // `AddressFamily::apply`. The family of the first address leads,
@@ -110,7 +110,7 @@ pub(super) fn interleave<M: Copy + Into<SocketAddr>>(addrs: &[M]) -> Vec<M> {
 
 /// Capacity admission outcome reported back to [`HappyEyeballsMachine`].
 #[derive(Debug)]
-pub(super) enum AdmissionOutcome {
+pub enum AdmissionOutcome {
     /// Physical capacity was granted; the candidate is ready to start dialing.
     Ready,
     /// Candidate was removed before dialing; skip it without arming a timer.
@@ -126,7 +126,7 @@ pub(super) enum AdmissionOutcome {
 /// The transport stream payload stays owned by the driver; the machine tracks
 /// only the candidate identity, lifecycle transitions, and retryable error.
 #[derive(Debug)]
-pub(super) enum AttemptOutcome {
+pub enum AttemptOutcome {
     /// Attempt connected and won the race.
     Connected,
     /// Candidate was withdrawn; ignore without masking prior retryable errors.
@@ -141,7 +141,7 @@ pub(super) enum AttemptOutcome {
 
 /// Synchronous input events for [`HappyEyeballsMachine::handle_event`].
 #[derive(Debug)]
-pub(super) enum HappyEyeballsEvent {
+pub enum HappyEyeballsEvent {
     /// Begin racing the configured candidate list at `now`.
     Start { now: MonoTime },
     /// Capacity admission for candidate `id` settled with `outcome` at `now`.
@@ -177,7 +177,7 @@ pub(super) enum HappyEyeballsEvent {
 
 /// Terminal outcome emitted via [`HappyEyeballsAction::Finish`].
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum RaceOutcome<M> {
+pub enum RaceOutcome<M> {
     /// Candidate `id` (`member`) won the race.
     Winner { id: usize, member: M },
     /// Route was withdrawn or every candidate was skipped without a failure.
@@ -188,7 +188,7 @@ pub(super) enum RaceOutcome<M> {
 
 /// Synchronous commands emitted by [`HappyEyeballsMachine::poll_action`].
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum HappyEyeballsAction<M> {
+pub enum HappyEyeballsAction<M> {
     /// Request capacity admission for candidate `id` (`member`).
     Admit { id: usize, member: M },
     /// Cancel the currently pending capacity admission for candidate `id`.
@@ -365,7 +365,7 @@ impl<M> ActionQueue<M> {
 /// alternative, first-poll start receipt sequencing, loser cancellation, and
 /// last-retryable-error preservation.
 #[derive(Debug)]
-pub(super) struct HappyEyeballsMachine<M> {
+pub struct HappyEyeballsMachine<M> {
     candidates: Candidates<M>,
     started: bool,
     finished: bool,
@@ -385,30 +385,30 @@ pub(super) struct HappyEyeballsMachine<M> {
 impl<M> HappyEyeballsMachine<M> {
     /// Return the interleaved candidate slice in race order.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(super) fn candidates(&self) -> &[M] {
+    pub fn candidates(&self) -> &[M] {
         self.candidates.as_slice()
     }
 
     /// Next monotonic deadline at which the driver must feed
     /// [`HappyEyeballsEvent::Timeout`], if any.
-    pub(super) const fn next_timeout(&self) -> Option<MonoTime> {
+    pub const fn next_timeout(&self) -> Option<MonoTime> {
         self.delay_until
     }
 
     /// Whether the machine is currently waiting for parallel backup permission
     /// before admitting candidate 1 while candidate 0 is still active.
-    pub(super) const fn awaiting_parallel_gate(&self) -> bool {
+    pub const fn awaiting_parallel_gate(&self) -> bool {
         self.awaiting_parallel_gate
     }
 
     /// Whether the machine has emitted [`HappyEyeballsAction::Finish`].
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(super) const fn is_finished(&self) -> bool {
+    pub const fn is_finished(&self) -> bool {
         self.finished
     }
 
     /// Pop the next queued action to execute in the driver.
-    pub(super) fn poll_action(&mut self) -> Option<HappyEyeballsAction<M>> {
+    pub fn poll_action(&mut self) -> Option<HappyEyeballsAction<M>> {
         self.actions.pop_front()
     }
 
@@ -419,7 +419,7 @@ impl<M> HappyEyeballsMachine<M> {
     /// this error in case a winner is later withdrawn during post-connect setup
     /// or diagnostics need prior retryable context. On exhaustion, the error
     /// has already been moved into [`RaceOutcome::Failed`].
-    pub(super) fn take_last_failure(&mut self) -> Option<AioductError> {
+    pub fn take_last_failure(&mut self) -> Option<AioductError> {
         self.last_failure.take()
     }
 }
@@ -427,7 +427,7 @@ impl<M> HappyEyeballsMachine<M> {
 impl<M: Copy + Into<SocketAddr>> HappyEyeballsMachine<M> {
     /// Create a new machine for `addrs`, interleaving canonical address
     /// families per RFC 8305 §4.
-    pub(super) fn new(addrs: &[M]) -> Self {
+    pub fn new(addrs: &[M]) -> Self {
         Self {
             candidates: Candidates::from_slice(addrs),
             started: false,
@@ -447,7 +447,7 @@ impl<M: Copy + Into<SocketAddr>> HappyEyeballsMachine<M> {
     }
 
     /// Feed one event into the state machine and enqueue resulting actions.
-    pub(super) fn handle_event(&mut self, event: HappyEyeballsEvent) {
+    pub fn handle_event(&mut self, event: HappyEyeballsEvent) {
         if self.finished {
             return;
         }

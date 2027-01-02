@@ -379,7 +379,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_happy_eyeballs"
-path = "fuzz_targets/fuzz_happy_eyeballs.rs"
+path = "fuzz_targets/fuzz_happy_eyeballs/main.rs"
 test = false
 doc = false
 bench = false
@@ -407,7 +407,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_message_signature_verify"
-path = "fuzz_targets/fuzz_message_signature_verify.rs"
+path = "fuzz_targets/fuzz_message_signature_verify/main.rs"
 test = false
 doc = false
 bench = false

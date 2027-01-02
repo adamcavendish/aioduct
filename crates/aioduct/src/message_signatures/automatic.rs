@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use std::sync::Arc;
 
 use http::header::HeaderMap;
@@ -15,7 +17,7 @@ use super::{
 };
 
 #[derive(Clone)]
-pub(crate) struct AutomaticMessageSignature {
+pub struct AutomaticMessageSignature {
     config: MessageSignatureConfig,
     signer: AutomaticMessageSignatureSigner,
 }
@@ -27,31 +29,28 @@ enum AutomaticMessageSignatureSigner {
     AsyncLocal(Arc<dyn MessageSignatureLocalAsyncSigner>),
 }
 
-pub(crate) struct PreparedAutomaticMessageSignature {
+pub struct PreparedAutomaticMessageSignature {
     config: MessageSignatureConfig,
     base: MessageSignatureBase,
     signer: AutomaticMessageSignatureSigner,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ForwardResponseSignatureRequirements {
-    pub(crate) has_related_request_components: bool,
-    pub(crate) has_trailer_components: bool,
-    pub(crate) requires_full_downstream_target_uri: bool,
+pub struct ForwardResponseSignatureRequirements {
+    pub has_related_request_components: bool,
+    pub has_trailer_components: bool,
+    pub requires_full_downstream_target_uri: bool,
 }
 
 impl AutomaticMessageSignature {
-    pub(crate) fn new(
-        config: MessageSignatureConfig,
-        signer: Arc<dyn MessageSignatureSigner>,
-    ) -> Self {
+    pub fn new(config: MessageSignatureConfig, signer: Arc<dyn MessageSignatureSigner>) -> Self {
         Self {
             config,
             signer: AutomaticMessageSignatureSigner::Sync(signer),
         }
     }
 
-    pub(crate) fn new_async_send(
+    pub fn new_async_send(
         config: MessageSignatureConfig,
         signer: Arc<dyn MessageSignatureAsyncSigner>,
     ) -> Self {
@@ -61,7 +60,7 @@ impl AutomaticMessageSignature {
         }
     }
 
-    pub(crate) fn new_async_local(
+    pub fn new_async_local(
         config: MessageSignatureConfig,
         signer: Arc<dyn MessageSignatureLocalAsyncSigner>,
     ) -> Self {
@@ -71,7 +70,7 @@ impl AutomaticMessageSignature {
         }
     }
 
-    pub(crate) fn covers_host(&self) -> bool {
+    pub fn covers_host(&self) -> bool {
         self.config.components().iter().any(|component| {
             matches!(component.kind(), MessageSignatureComponentKind::Header(name) if name == http::header::HOST)
                 && !component.has_trailer_parameter()
@@ -86,7 +85,7 @@ impl AutomaticMessageSignature {
         headers::remove_label(headers, self.config.label())
     }
 
-    pub(crate) fn prepare_headers(
+    pub fn prepare_headers(
         &self,
         method: &Method,
         target_uri: &Uri,
@@ -104,7 +103,7 @@ impl AutomaticMessageSignature {
         })
     }
 
-    pub(crate) fn forward_response_requirements(
+    pub fn forward_response_requirements(
         &self,
     ) -> Result<ForwardResponseSignatureRequirements, AioductError> {
         self.config.validate_components()?;
@@ -149,7 +148,7 @@ impl AutomaticMessageSignature {
         Ok(requirements)
     }
 
-    pub(crate) fn prepare_response_headers(
+    pub fn prepare_response_headers(
         &self,
         status: StatusCode,
         headers: &mut HeaderMap,
@@ -163,7 +162,7 @@ impl AutomaticMessageSignature {
         })
     }
 
-    pub(crate) fn prepare_request_response_headers(
+    pub fn prepare_request_response_headers(
         &self,
         method: &Method,
         target_uri: &Uri,
@@ -196,7 +195,7 @@ impl PreparedAutomaticMessageSignature {
         M::sign_message_signature(PreparedMessageSignatureToken(self)).await
     }
 
-    pub(crate) async fn sign_send(self) -> Result<MessageSignatureHeaders, AioductError> {
+    pub async fn sign_send(self) -> Result<MessageSignatureHeaders, AioductError> {
         let signature = match self.signer {
             AutomaticMessageSignatureSigner::Sync(signer) => signer.sign(self.base.as_bytes())?,
             AutomaticMessageSignatureSigner::AsyncSend(signer) => signer.sign(self.base).await?,
@@ -210,7 +209,7 @@ impl PreparedAutomaticMessageSignature {
         self.config.headers_from_signature(signature)
     }
 
-    pub(crate) async fn sign_local(self) -> Result<MessageSignatureHeaders, AioductError> {
+    pub async fn sign_local(self) -> Result<MessageSignatureHeaders, AioductError> {
         let signature = match self.signer {
             AutomaticMessageSignatureSigner::Sync(signer) => signer.sign(self.base.as_bytes())?,
             AutomaticMessageSignatureSigner::AsyncSend(signer) => signer.sign(self.base).await?,

@@ -426,7 +426,7 @@ where
 
 /// Races a future against a deadline. Returns `Some(value)` if the future
 /// completes first, or `None` if the deadline fires (timeout).
-pub(crate) async fn race_deadline<F, S, T>(future: F, deadline: S) -> Option<T>
+pub async fn race_deadline<F, S, T>(future: F, deadline: S) -> Option<T>
 where
     F: Future<Output = T>,
     S: Future<Output = ()>,

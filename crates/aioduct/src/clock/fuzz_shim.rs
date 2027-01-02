@@ -9,7 +9,7 @@ use crate::runtime::RuntimeCompletion;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::MonoClock;
-pub use crate::core::time::MonoTime;
+pub use crate::core::time::{MonoTime, Timeline};
 
 /// Opaque fuzz wrapper around crate-private [`MonoClock`].
 #[cfg(not(target_arch = "wasm32"))]
