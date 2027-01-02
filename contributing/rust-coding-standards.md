@@ -111,7 +111,12 @@ See [Google's Rust function input and output guidance](https://google.github.io/
   `Arbitrary` inputs, mocks, and oracles under `fuzz/fuzz_targets/` (single
   file `<name>.rs` for simple parsers, or directory `<name>/main.rs` with
   submodules when a target exceeds 1,500 lines), enforced by
-  `cargo xtask fuzz check-layout` (`just check-fuzz-layout`).
+  `cargo xtask fuzz check-layout` (`just check-fuzz-layout`). Keep `pub`
+  fuzz-only items and `#![cfg_attr(feature = "__fuzz", allow(missing_docs))]`
+  confined to non-public modules, place shared cross-subsystem fuzz wrappers in
+  their owning modules (`clock/fuzz_shim.rs`, `pool/fuzz_shim.rs`), and avoid
+  glob `pub use` or `pub mod *fuzz*` inside publicly reachable modules—also
+  enforced by `cargo xtask fuzz check-layout`.
 - **Keep docs, comments, and test names in English.** Update `docs/src/*.md` on
   user-visible behavior changes and add a row to `docs/src/feature_flags.md`
   for every new feature.
