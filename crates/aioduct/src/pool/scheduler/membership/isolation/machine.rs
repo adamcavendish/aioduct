@@ -39,7 +39,10 @@ pub(in crate::pool::scheduler) enum Eligibility {
 }
 
 impl Eligibility {
-    pub(super) fn allows_setup(self, owner: Option<PhysicalId>) -> bool {
+    pub(in crate::pool::scheduler::membership) fn allows_setup(
+        self,
+        owner: Option<PhysicalId>,
+    ) -> bool {
         match self {
             Self::Ready => true,
             Self::Recovering(id) => Some(id) == owner,
@@ -56,7 +59,7 @@ pub(in crate::pool::scheduler) enum Failure {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum FailureOutcome {
+pub(in crate::pool::scheduler::membership) enum FailureOutcome {
     NoAction,
     Isolated(Failure),
     Extended,
@@ -77,7 +80,11 @@ impl IsolationMachine {
         }
     }
 
-    pub(super) fn eligibility(&self, transport: TransportKind, now: MonoTime) -> Eligibility {
+    pub(in crate::pool::scheduler::membership) fn eligibility(
+        &self,
+        transport: TransportKind,
+        now: MonoTime,
+    ) -> Eligibility {
         let state = match transport {
             TransportKind::Tcp => self.tcp,
             TransportKind::Quic => self.quic,
@@ -94,7 +101,7 @@ impl IsolationMachine {
 
     // The caller has reserved physical capacity. Never replace a live owner
     // or start a probe before its cooldown expires.
-    pub(super) fn start_recovery(
+    pub(in crate::pool::scheduler::membership) fn start_recovery(
         &mut self,
         transport: TransportKind,
         id: PhysicalId,
@@ -112,14 +119,14 @@ impl IsolationMachine {
 
     // The first claim resets ordinary failures. A recovery still owns the
     // dial until the winning sender is published to waiting callers.
-    pub(super) fn connected(&mut self, transport: TransportKind) {
+    pub(in crate::pool::scheduler::membership) fn connected(&mut self, transport: TransportKind) {
         let state = self.state_mut(transport);
         if matches!(state, Passive::Suspect) {
             *state = Passive::Healthy;
         }
     }
 
-    pub(super) fn finish_recovery(
+    pub(in crate::pool::scheduler::membership) fn finish_recovery(
         &mut self,
         transport: TransportKind,
         id: PhysicalId,
@@ -144,7 +151,7 @@ impl IsolationMachine {
 
     // Only the owner can extend a cooldown. Concurrent failures from the
     // previous cohort must not advance backoff or steal a recovery.
-    pub(super) fn failed(
+    pub(in crate::pool::scheduler::membership) fn failed(
         &mut self,
         transport: TransportKind,
         cause: Failure,

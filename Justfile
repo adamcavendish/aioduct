@@ -294,6 +294,7 @@ miri-shard shard:
                 proxy::error::tests client::proxy_connect::handshake:: \
                 client::discovery::machine:: \
                 pool::scheduler::membership::isolation::machine:: \
+                pool::scheduler::membership::machine:: \
                 chunk_download::validator:: chunk_download::machine::
             ;;
         platform)
