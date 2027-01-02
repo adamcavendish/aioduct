@@ -1,22 +1,20 @@
-//! Type-erased `hyper::rt::{Read, Write}` stream wrappers for `SendMode` and
+//! Type-erased [`PollRead`] / [`PollWrite`] stream wrappers for `SendMode` and
 //! `LocalMode` connection pipelines.
 
 #![forbid(unsafe_code)]
 
 use std::any::{Any, TypeId};
 use std::io;
-use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use hyper::rt::{Read, ReadBufCursor, Write};
-
+use crate::io::{PollRead, PollWrite, ReadStatus};
 use crate::observer::transport::TransportObservation;
 
-trait LocalIo: Read + Write + Unpin + 'static {}
-impl<T> LocalIo for T where T: Read + Write + Unpin + 'static {}
+trait LocalIo: PollRead + PollWrite + Unpin + 'static {}
+impl<T> LocalIo for T where T: PollRead + PollWrite + Unpin + 'static {}
 
 trait SendIo: LocalIo + Send {}
-impl<T> SendIo for T where T: Read + Write + Send + Unpin + 'static {}
+impl<T> SendIo for T where T: PollRead + PollWrite + Send + Unpin + 'static {}
 
 #[cold]
 #[inline(never)]
@@ -47,7 +45,7 @@ macro_rules! define_dyn_io {
             #[inline]
             pub(crate) fn new<T>(stream: T) -> Self
             where
-                T: Read + Write + $($extra_bounds)* Unpin + 'static,
+                T: PollRead + PollWrite + $($extra_bounds)* Unpin + 'static,
             {
                 if TypeId::of::<T>() == TypeId::of::<Self>() {
                     let mut slot = Some(stream);
@@ -98,47 +96,44 @@ macro_rules! define_dyn_io {
             }
         }
 
-        impl Read for $name {
+        impl PollRead for $name {
             #[inline]
             fn poll_read(
-                mut self: Pin<&mut Self>,
+                &mut self,
                 cx: &mut Context<'_>,
-                buf: ReadBufCursor<'_>,
-            ) -> Poll<io::Result<()>> {
-                Pin::new(&mut *self.io).poll_read(cx, buf)
+                buf: &mut [u8],
+            ) -> Poll<io::Result<ReadStatus>> {
+                self.io.poll_read(cx, buf)
             }
         }
 
-        impl Write for $name {
+        impl PollWrite for $name {
             #[inline]
             fn poll_write(
-                mut self: Pin<&mut Self>,
+                &mut self,
                 cx: &mut Context<'_>,
                 buf: &[u8],
             ) -> Poll<io::Result<usize>> {
-                Pin::new(&mut *self.io).poll_write(cx, buf)
+                self.io.poll_write(cx, buf)
             }
 
             #[inline]
-            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Pin::new(&mut *self.io).poll_flush(cx)
+            fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.io.poll_flush(cx)
             }
 
             #[inline]
-            fn poll_shutdown(
-                mut self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                Pin::new(&mut *self.io).poll_shutdown(cx)
+            fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.io.poll_shutdown(cx)
             }
 
             #[inline]
             fn poll_write_vectored(
-                mut self: Pin<&mut Self>,
+                &mut self,
                 cx: &mut Context<'_>,
                 bufs: &[io::IoSlice<'_>],
             ) -> Poll<io::Result<usize>> {
-                Pin::new(&mut *self.io).poll_write_vectored(cx, bufs)
+                self.io.poll_write_vectored(cx, bufs)
             }
 
             #[inline]
@@ -174,8 +169,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::task::Waker;
 
-    use hyper::rt::ReadBuf;
-
+    use crate::io::empty_read_buf_error;
     use crate::observer::{
         ConnectionObservation, ConnectionObservationEvent, ConnectionObservationOwner, Interest,
         NoopRequestObservation, Observer, RequestInfo,
@@ -241,30 +235,36 @@ mod tests {
         }
     }
 
-    impl Read for RecordingSendIo {
+    impl PollRead for RecordingSendIo {
         fn poll_read(
-            mut self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            mut buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             match self.read_chunks.pop_front() {
                 Some(Poll::Pending) => Poll::Pending,
                 Some(Poll::Ready(Ok(bytes))) => {
-                    buf.put_slice(&bytes);
-                    Poll::Ready(Ok(()))
+                    if bytes.is_empty() {
+                        return Poll::Ready(Ok(ReadStatus::Eof));
+                    }
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Poll::Ready(Ok(ReadStatus::Bytes(n)))
                 }
                 Some(Poll::Ready(Err(err))) => Poll::Ready(Err(err)),
-                None => Poll::Ready(Ok(())),
+                None => Poll::Ready(Ok(ReadStatus::Eof)),
             }
         }
     }
 
-    impl Write for RecordingSendIo {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for RecordingSendIo {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
             if let Some(res) = self.write_results.pop_front() {
                 return res;
             }
@@ -272,18 +272,18 @@ mod tests {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.flushes.fetch_add(1, Ordering::Relaxed);
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.shutdowns.fetch_add(1, Ordering::Relaxed);
             Poll::Ready(Ok(()))
         }
 
         fn poll_write_vectored(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
             bufs: &[IoSlice<'_>],
         ) -> Poll<io::Result<usize>> {
@@ -317,39 +317,40 @@ mod tests {
         }
     }
 
-    impl Read for RecordingLocalIo {
+    impl PollRead for RecordingLocalIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            mut buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
-            buf.put_slice(b"ok");
-            Poll::Ready(Ok(()))
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
+            let src = b"ok";
+            let n = src.len().min(buf.len());
+            buf[..n].copy_from_slice(&src[..n]);
+            Poll::Ready(Ok(ReadStatus::Bytes(n)))
         }
     }
 
-    impl Write for RecordingLocalIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for RecordingLocalIo {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             self.written.lock().unwrap().extend_from_slice(buf);
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.flushes.set(self.flushes.get() + 1);
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.shutdowns.set(self.shutdowns.get() + 1);
             Poll::Ready(Ok(()))
         }
 
         fn poll_write_vectored(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
             bufs: &[IoSlice<'_>],
         ) -> Poll<io::Result<usize>> {
@@ -434,50 +435,38 @@ mod tests {
         assert!(second.is_write_vectored());
 
         let mut cx = Context::from_waker(Waker::noop());
-        let mut raw = [0u8; 8];
-        let mut rbuf = ReadBuf::new(&mut raw);
-        assert!(
-            Pin::new(&mut second)
-                .poll_read(&mut cx, rbuf.unfilled())
-                .is_pending()
-        );
         assert!(matches!(
-            Pin::new(&mut second).poll_read(&mut cx, rbuf.unfilled()),
-            Poll::Ready(Ok(()))
+            second.poll_read(&mut cx, &mut []),
+            Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::InvalidInput
         ));
-        assert_eq!(rbuf.filled(), b"pong");
+        let mut raw = [0u8; 8];
+        assert!(second.poll_read(&mut cx, &mut raw).is_pending());
         assert!(matches!(
-            Pin::new(&mut second).poll_read(&mut cx, rbuf.unfilled()),
+            second.poll_read(&mut cx, &mut raw),
+            Poll::Ready(Ok(ReadStatus::Bytes(4)))
+        ));
+        assert_eq!(&raw[..4], b"pong");
+        assert!(matches!(
+            second.poll_read(&mut cx, &mut raw),
             Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe
         ));
         assert!(matches!(
-            Pin::new(&mut second).poll_read(&mut cx, rbuf.unfilled()),
-            Poll::Ready(Ok(()))
+            second.poll_read(&mut cx, &mut raw),
+            Poll::Ready(Ok(ReadStatus::Eof))
         ));
-        assert_eq!(rbuf.filled(), b"pong");
 
-        assert!(
-            Pin::new(&mut second)
-                .poll_write(&mut cx, b"ignored")
-                .is_pending()
-        );
+        assert!(second.poll_write(&mut cx, b"ignored").is_pending());
         assert!(matches!(
-            Pin::new(&mut second).poll_write(&mut cx, b"hi "),
+            second.poll_write(&mut cx, b"hi "),
             Poll::Ready(Ok(3))
         ));
         let bufs = [IoSlice::new(b"hello "), IoSlice::new(b"world")];
         assert!(matches!(
-            Pin::new(&mut second).poll_write_vectored(&mut cx, &bufs),
+            second.poll_write_vectored(&mut cx, &bufs),
             Poll::Ready(Ok(11))
         ));
-        assert!(matches!(
-            Pin::new(&mut second).poll_flush(&mut cx),
-            Poll::Ready(Ok(()))
-        ));
-        assert!(matches!(
-            Pin::new(&mut second).poll_shutdown(&mut cx),
-            Poll::Ready(Ok(()))
-        ));
+        assert!(matches!(second.poll_flush(&mut cx), Poll::Ready(Ok(()))));
+        assert!(matches!(second.poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
         assert_eq!(h.vectored_calls.load(Ordering::Relaxed), 1);
         assert_eq!(h.flushes.load(Ordering::Relaxed), 1);
         assert_eq!(h.shutdowns.load(Ordering::Relaxed), 1);
@@ -525,29 +514,22 @@ mod tests {
 
         let mut cx = Context::from_waker(Waker::noop());
         let mut raw = [0u8; 4];
-        let mut rbuf = ReadBuf::new(&mut raw);
         assert!(matches!(
-            Pin::new(&mut second).poll_read(&mut cx, rbuf.unfilled()),
-            Poll::Ready(Ok(()))
+            second.poll_read(&mut cx, &mut raw),
+            Poll::Ready(Ok(ReadStatus::Bytes(2)))
         ));
-        assert_eq!(rbuf.filled(), b"ok");
+        assert_eq!(&raw[..2], b"ok");
         assert!(matches!(
-            Pin::new(&mut second).poll_write(&mut cx, b"!"),
+            second.poll_write(&mut cx, b"!"),
             Poll::Ready(Ok(1))
         ));
         let bufs = [IoSlice::new(b"ab"), IoSlice::new(b"cde")];
         assert!(matches!(
-            Pin::new(&mut second).poll_write_vectored(&mut cx, &bufs),
+            second.poll_write_vectored(&mut cx, &bufs),
             Poll::Ready(Ok(5))
         ));
-        assert!(matches!(
-            Pin::new(&mut second).poll_flush(&mut cx),
-            Poll::Ready(Ok(()))
-        ));
-        assert!(matches!(
-            Pin::new(&mut second).poll_shutdown(&mut cx),
-            Poll::Ready(Ok(()))
-        ));
+        assert!(matches!(second.poll_flush(&mut cx), Poll::Ready(Ok(()))));
+        assert!(matches!(second.poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
         assert_eq!(calls.get(), 1);
         assert_eq!(flushes.get(), 1);
         assert_eq!(shutdowns.get(), 1);

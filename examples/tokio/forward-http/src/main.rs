@@ -16,7 +16,9 @@ async fn start_upstream() -> SocketAddr {
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = aioduct_example_support::hyper_io::HyperIo::new(
+                aioduct::runtime::tokio_rt::TokioIo::new(stream),
+            );
             tokio::spawn(async move {
                 let _ = server_http1::Builder::new()
                     .serve_connection(

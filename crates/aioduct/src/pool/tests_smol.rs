@@ -1,6 +1,7 @@
 use super::*;
 use crate::body::BoxBodySend;
 use crate::runtime::SmolRuntime;
+use crate::runtime::hyper_io::HyperIo;
 use crate::runtime::smol_rt::SmolIo;
 use crate::runtime::{RuntimeCompletion, RuntimePoll};
 
@@ -24,7 +25,7 @@ async fn make_h1_conn() -> PooledConnection<BoxBodySend> {
     })
     .detach();
 
-    let io = SmolIo::new(client_tcp);
+    let io = HyperIo::new(SmolIo::new(client_tcp));
     let (sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .expect("h1 handshake should succeed");

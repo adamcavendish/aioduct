@@ -13,7 +13,6 @@ use std::task::{Context, Poll, Waker};
 use bytes::Bytes;
 use http::{Response as HttpResponse, Uri};
 use http_body::{Body, Frame, SizeHint};
-use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
@@ -21,6 +20,7 @@ use crate::error::{AioductError, HttpProtocolError};
 use crate::h3_proto::error::H3ErrorCode;
 use crate::h3_proto::frame::encode_data_header;
 use crate::h3_proto::stream::ResponseEvent;
+use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 use crate::mode::ExecutionMode;
 use crate::quic::{QuicConnectionStats, StoppedRejection};
 use crate::response::{Response, ResponseBody};
@@ -1218,23 +1218,18 @@ impl H3UpgradeIo {
         }
     }
 
-    fn pop_buffered_read(state: &mut UpgradeState, buf: &mut ReadBufCursor<'_>) -> bool {
-        if state.read_head.is_empty()
-            && let Some(next) = state.read_chunks.pop_front()
-        {
-            state.read_head = next;
+    fn pop_buffered_read(state: &mut UpgradeState, buf: &mut [u8]) -> Option<usize> {
+        while state.read_head.is_empty() {
+            state.read_head = state.read_chunks.pop_front()?;
         }
-        if !state.read_head.is_empty() {
-            let n = state.read_head.len().min(buf.remaining());
-            buf.put_slice(&state.read_head[..n]);
-            if n == state.read_head.len() {
-                state.read_head = Bytes::new();
-            } else {
-                let _ = state.read_head.split_to(n);
-            }
-            return true;
+        let n = state.read_head.len().min(buf.len());
+        buf[..n].copy_from_slice(&state.read_head[..n]);
+        if n == state.read_head.len() {
+            state.read_head = Bytes::new();
+        } else {
+            let _ = state.read_head.split_to(n);
         }
-        false
+        Some(n)
     }
 
     /// Shared lock, waker, panic-guard, and raced-revocation choreography for
@@ -1389,22 +1384,17 @@ impl<T> OptionReplaceExt<T> for Option<T> {
     }
 }
 
-impl Read for H3UpgradeIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
+impl PollRead for H3UpgradeIo {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
         }
 
         let waker = cx.waker().clone();
         let (owner, old_waker, immediate) = {
-            let mut state = this.record.0.lock().unwrap_or_else(|e| e.into_inner());
-            if Self::pop_buffered_read(&mut state, &mut buf) {
-                (None, None, Some(Poll::Ready(Ok(()))))
+            let mut state = self.record.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = Self::pop_buffered_read(&mut state, buf) {
+                (None, None, Some(Poll::Ready(Ok(ReadStatus::Bytes(n)))))
             } else if state.owner.is_none() && !state.snapshot_finished {
                 // Wait for an in-flight `snapshot_and_drop` to finish
                 // publishing any coalesced tunnel DATA / EOF before observing
@@ -1417,7 +1407,11 @@ impl Read for H3UpgradeIo {
                     Some(Poll::Ready(Err(io_err))),
                 )
             } else if state.recv_eof {
-                (None, state.read_waker.take(), Some(Poll::Ready(Ok(()))))
+                (
+                    None,
+                    state.read_waker.take(),
+                    Some(Poll::Ready(Ok(ReadStatus::Eof))),
+                )
             } else if state.owner.is_none() {
                 if let Some(cause) = state.cause.clone() {
                     (
@@ -1444,65 +1438,83 @@ impl Read for H3UpgradeIo {
         };
 
         let mut guard = UpgradePollGuard {
-            record: &this.record,
+            record: &self.record,
             armed: true,
         };
 
         enum ReadStep {
             Pending,
-            Data(Bytes),
+            Data { written: usize, rem: Bytes },
             Eof,
             Error(AioductError),
         }
 
         let step = if let Some(parts) = owner.parts.as_mut() {
-            match parts.recv.poll_next_event(cx) {
-                Poll::Pending => ReadStep::Pending,
-                Poll::Ready(Ok(Some(ResponseEvent::Data(mut bytes)))) => {
-                    let n = bytes.len().min(buf.remaining());
-                    buf.put_slice(&bytes[..n]);
-                    let rem = if n < bytes.len() {
-                        bytes.split_off(n)
-                    } else {
-                        Bytes::new()
-                    };
-                    ReadStep::Data(rem)
-                }
-                Poll::Ready(Ok(None)) => {
-                    if let Some(lease) = &parts.lease {
-                        lease.response_finished();
+            loop {
+                match parts.recv.poll_next_event(cx) {
+                    Poll::Pending => break ReadStep::Pending,
+                    Poll::Ready(Ok(Some(ResponseEvent::Data(mut bytes)))) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        let rem = if n < bytes.len() {
+                            bytes.split_off(n)
+                        } else {
+                            Bytes::new()
+                        };
+                        break ReadStep::Data { written: n, rem };
                     }
-                    ReadStep::Eof
+                    Poll::Ready(Ok(None)) => {
+                        if let Some(lease) = &parts.lease {
+                            lease.response_finished();
+                        }
+                        break ReadStep::Eof;
+                    }
+                    Poll::Ready(Ok(Some(
+                        ResponseEvent::Interim(_)
+                        | ResponseEvent::Head(_)
+                        | ResponseEvent::Trailers(_),
+                    ))) => {
+                        break ReadStep::Error(prefer_driver_error(
+                            H3Operation::ReceiveData,
+                            AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                                code: None,
+                                message:
+                                    "unexpected non-DATA event on active HTTP/3 CONNECT tunnel"
+                                        .to_owned(),
+                            }),
+                            &self.lifecycle,
+                        ));
+                    }
+                    Poll::Ready(Err(err)) => {
+                        break ReadStep::Error(prefer_driver_error(
+                            H3Operation::ReceiveData,
+                            err,
+                            &self.lifecycle,
+                        ));
+                    }
                 }
-                Poll::Ready(Ok(Some(
-                    ResponseEvent::Interim(_) | ResponseEvent::Head(_) | ResponseEvent::Trailers(_),
-                ))) => ReadStep::Error(prefer_driver_error(
-                    H3Operation::ReceiveData,
-                    AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
-                        code: None,
-                        message: "unexpected non-DATA event on active HTTP/3 CONNECT tunnel"
-                            .to_owned(),
-                    }),
-                    &this.lifecycle,
-                )),
-                Poll::Ready(Err(err)) => ReadStep::Error(prefer_driver_error(
-                    H3Operation::ReceiveData,
-                    err,
-                    &this.lifecycle,
-                )),
             }
         } else {
             ReadStep::Eof
         };
 
         let (raced, cleared_waker, step) = {
-            let mut state = this.record.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.record.0.lock().unwrap_or_else(|e| e.into_inner());
             let (cleared, step) = match step {
-                ReadStep::Data(rem) => {
+                ReadStep::Data { written, rem } => {
                     if !rem.is_empty() {
                         state.read_head = rem;
                     }
-                    (state.read_waker.take(), ReadStep::Data(Bytes::new()))
+                    (
+                        state.read_waker.take(),
+                        ReadStep::Data {
+                            written,
+                            rem: Bytes::new(),
+                        },
+                    )
                 }
                 ReadStep::Eof => {
                     state.recv_eof = true;
@@ -1541,13 +1553,14 @@ impl Read for H3UpgradeIo {
 
         if let Some((owner, cause, ctx)) = raced {
             guard.armed = false;
-            this.record.snapshot_and_drop(owner, cause.clone(), ctx);
+            self.record.snapshot_and_drop(owner, cause.clone(), ctx);
             return match step {
-                ReadStep::Data(_) | ReadStep::Eof => Poll::Ready(Ok(())),
+                ReadStep::Data { written, .. } => Poll::Ready(Ok(ReadStatus::Bytes(written))),
+                ReadStep::Eof => Poll::Ready(Ok(ReadStatus::Eof)),
                 ReadStep::Error(err) => {
                     let final_err = if should_replace_error(&err, &cause) {
                         let replaced = h3_protocol_error(H3Operation::ReceiveData, cause);
-                        let mut state = this.record.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut state = self.record.0.lock().unwrap_or_else(|e| e.into_inner());
                         state.read_error = Some(replaced.clone());
                         replaced
                     } else {
@@ -1556,15 +1569,15 @@ impl Read for H3UpgradeIo {
                     Poll::Ready(Err(h3_error_to_io(&final_err)))
                 }
                 ReadStep::Pending => {
-                    let mut state = this.record.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if Self::pop_buffered_read(&mut state, &mut buf) {
-                        return Poll::Ready(Ok(()));
+                    let mut state = self.record.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(n) = Self::pop_buffered_read(&mut state, buf) {
+                        return Poll::Ready(Ok(ReadStatus::Bytes(n)));
                     }
                     if let Some(err) = state.read_error.as_ref() {
                         return Poll::Ready(Err(h3_error_to_io(err)));
                     }
                     if state.recv_eof {
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(ReadStatus::Eof));
                     }
                     Poll::Ready(Err(h3_error_to_io(&h3_protocol_error(
                         H3Operation::ReceiveData,
@@ -1575,25 +1588,21 @@ impl Read for H3UpgradeIo {
         }
 
         match step {
-            ReadStep::Data(_) | ReadStep::Eof => Poll::Ready(Ok(())),
+            ReadStep::Data { written, .. } => Poll::Ready(Ok(ReadStatus::Bytes(written))),
+            ReadStep::Eof => Poll::Ready(Ok(ReadStatus::Eof)),
             ReadStep::Error(err) => Poll::Ready(Err(h3_error_to_io(&err))),
             ReadStep::Pending => Poll::Pending,
         }
     }
 }
 
-impl Write for H3UpgradeIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
+impl PollWrite for H3UpgradeIo {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
 
-        this.poll_write_op(
+        self.poll_write_op(
             cx,
             H3Operation::SendData,
             false,
@@ -1698,8 +1707,8 @@ impl Write for H3UpgradeIo {
         )
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().poll_write_op(
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_write_op(
             cx,
             H3Operation::SendData,
             false,
@@ -1725,8 +1734,8 @@ impl Write for H3UpgradeIo {
         )
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().poll_write_op(
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_write_op(
             cx,
             H3Operation::FinishUpload,
             true,

@@ -856,8 +856,7 @@ mod tests {
         use crate::body::BoxBodySend;
         use crate::client::HttpEngineCore;
         use crate::client::connection_lifecycle::PooledSendOutcome;
-        use crate::runtime::test_runtime::DevPollRuntime;
-        use aioduct_test_server::TokioIo;
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTokioIo};
         use http_body_util::BodyExt;
 
         for (poll_result, prior_submission) in [(true, false), (false, false), (false, true)] {
@@ -873,7 +872,7 @@ mod tests {
                 DevPollRuntime,
                 _,
                 crate::pool::H2Body<BoxBodySend>,
-            >(TokioIo::new(io), None);
+            >(DevTokioIo::new(io), None);
             let control = std::sync::Arc::clone(sender.control());
             // Drive the handshake inline until peer SETTINGS arrives, then
             // stop polling `driver` so `send` stays queued until `drop(driver)`.

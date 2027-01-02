@@ -3,14 +3,15 @@ use super::*;
 use crate::client::HttpEngineLocal;
 #[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::client::HttpEngineSend;
+use crate::io::{PollRead, PollWrite, ReadStatus};
 use crate::pool::HttpConnection;
+use crate::runtime::test_runtime::DevTokioIo;
 #[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::runtime::{ConnectorSend, RuntimePoll};
-use aioduct_test_server::TokioIo;
 use std::io;
 
 struct DropIo {
-    io: Option<TokioIo<tokio::io::DuplexStream>>,
+    io: Option<DevTokioIo<tokio::io::DuplexStream>>,
     disposed: Arc<AtomicUsize>,
     on_dispose: Option<oneshot::Sender<()>>,
 }
@@ -25,29 +26,21 @@ impl Drop for DropIo {
     }
 }
 
-impl ::hyper::rt::Read for DropIo {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ::hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(self.io.as_mut().unwrap()).poll_read(cx, buf)
+impl PollRead for DropIo {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        self.io.as_mut().unwrap().poll_read(cx, buf)
     }
 }
 
-impl ::hyper::rt::Write for DropIo {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(self.io.as_mut().unwrap()).poll_write(cx, buf)
+impl PollWrite for DropIo {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.io.as_mut().unwrap().poll_write(cx, buf)
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self.io.as_mut().unwrap()).poll_flush(cx)
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.as_mut().unwrap().poll_flush(cx)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self.io.as_mut().unwrap()).poll_shutdown(cx)
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.as_mut().unwrap().poll_shutdown(cx)
     }
 }
 
@@ -71,7 +64,7 @@ fn io_pair() -> (DropIo, tokio::io::DuplexStream, Arc<AtomicUsize>) {
     let disposed = Arc::new(AtomicUsize::new(0));
     (
         DropIo {
-            io: Some(TokioIo::new(client)),
+            io: Some(DevTokioIo::new(client)),
             disposed: disposed.clone(),
             on_dispose: None,
         },

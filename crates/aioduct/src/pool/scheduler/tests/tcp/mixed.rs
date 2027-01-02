@@ -219,23 +219,16 @@ fn negotiation_peer(
     (addr, tls, counter, stop, peer)
 }
 
-async fn echo_byte<T: ::hyper::rt::Read + ::hyper::rt::Write + Unpin>(io: &mut T) {
+async fn echo_byte<T: crate::io::PollRead + crate::io::PollWrite>(io: &mut T) {
     use std::future::poll_fn;
-    use std::pin::Pin;
 
-    let written = poll_fn(|cx| Pin::new(&mut *io).poll_write(cx, b"x"))
-        .await
-        .unwrap();
+    let written = poll_fn(|cx| io.poll_write(cx, b"x")).await.unwrap();
     assert_eq!(written, 1);
-    poll_fn(|cx| Pin::new(&mut *io).poll_flush(cx))
-        .await
-        .unwrap();
+    poll_fn(|cx| io.poll_flush(cx)).await.unwrap();
     let mut byte = [0];
-    let mut read = ::hyper::rt::ReadBuf::new(&mut byte);
-    poll_fn(|cx| Pin::new(&mut *io).poll_read(cx, read.unfilled()))
-        .await
-        .unwrap();
-    assert_eq!(read.filled(), b"x");
+    let status = poll_fn(|cx| io.poll_read(cx, &mut byte)).await.unwrap();
+    assert_eq!(status, crate::io::ReadStatus::Bytes(1));
+    assert_eq!(&byte, b"x");
 }
 
 enum TunnelDisposition {

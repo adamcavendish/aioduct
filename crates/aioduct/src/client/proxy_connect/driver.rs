@@ -1,10 +1,10 @@
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use hyper::rt::{Read, Write};
 
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeKey, H2cProbeToken};
+use crate::io::{PollRead, PollWrite};
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
     AcquisitionPhases, AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
@@ -118,7 +118,7 @@ async fn resolve_target<R: RuntimeCompletion, B: 'static>(
 }
 
 /// Run a single HTTP CONNECT, SOCKS4, SOCKS4a, or SOCKS5 handshake over any
-/// `hyper::rt` byte stream (`DynIoSend` or `DynIoLocal`).
+/// [`PollRead`] + [`PollWrite`] byte stream (`DynIoSend` or `DynIoLocal`).
 ///
 /// For HTTP `CONNECT`, wraps the returned stream in [`PrefixedIo`] only when
 /// pipelined tunnel bytes arrived after the final `2xx` header terminator so
@@ -189,7 +189,7 @@ fn finish_proxy_connection<B>(
 
 /// Mode-specific proxy stream wrapping hooks for [`HttpEngineInner`].
 pub(in crate::client) trait ProxyMode<R, C>: TcpMode<R, C> {
-    type ProxyStream: Read + Write + Unpin + 'static;
+    type ProxyStream: PollRead + PollWrite + Unpin + 'static;
 
     fn wrap_stream(stream: Self::Stream) -> Self::ProxyStream;
 
@@ -644,7 +644,6 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
     use std::time::Duration;
@@ -656,39 +655,40 @@ mod tests {
     use crate::body::{BoxBodyLocal, BoxBodySend};
     use crate::client::HttpEngineSend;
     use crate::h2c_probe::{H2cProbeAction, H2cProbeCache};
+    use crate::io::{ReadStatus, empty_read_buf_error};
     use crate::pool::{ConnectionPool, PoolKey, ProtocolHint, ProxyRoute};
     use crate::proxy::{ProxyChain, ProxyConfig, ProxyDispatchRoute};
     use crate::runtime::TransportLifetime;
     use crate::runtime::fake::FakeRuntime;
+    use crate::runtime::hyper_io::HyperIo;
 
     use super::*;
 
     struct DummyIo;
 
-    impl Read for DummyIo {
+    impl PollRead for DummyIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            _buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             Poll::Pending
         }
     }
 
-    impl Write for DummyIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for DummyIo {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -744,7 +744,7 @@ mod tests {
     }
 
     fn dummy_h1_connection() -> PooledConnection<BoxBodySend> {
-        let (sender, _conn) = hyper::client::conn::http1::handshake(DummyIo)
+        let (sender, _conn) = hyper::client::conn::http1::handshake(HyperIo::new(DummyIo))
             .now_or_never()
             .expect("h1 handshake must not yield")
             .expect("h1 handshake");
@@ -1274,63 +1274,57 @@ mod tests {
             }
         }
 
-        impl Read for ScriptedIo {
+        impl PollRead for ScriptedIo {
             fn poll_read(
-                self: Pin<&mut Self>,
+                &mut self,
                 _cx: &mut Context<'_>,
-                mut buf: hyper::rt::ReadBufCursor<'_>,
-            ) -> Poll<io::Result<()>> {
-                let this = self.get_mut();
-                while let Some(front) = this.chunks.front_mut() {
+                buf: &mut [u8],
+            ) -> Poll<io::Result<ReadStatus>> {
+                if buf.is_empty() {
+                    return Poll::Ready(Err(empty_read_buf_error()));
+                }
+                while let Some(front) = self.chunks.front_mut() {
                     if front.is_empty() {
-                        this.chunks.pop_front();
+                        self.chunks.pop_front();
                         continue;
                     }
-                    let n = front.len().min(buf.remaining());
-                    buf.put_slice(&front[..n]);
+                    let n = front.len().min(buf.len());
+                    buf[..n].copy_from_slice(&front[..n]);
                     front.drain(..n);
                     if front.is_empty() {
-                        this.chunks.pop_front();
+                        self.chunks.pop_front();
                     }
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(ReadStatus::Bytes(n)));
                 }
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(ReadStatus::Eof))
             }
         }
 
-        impl Write for ScriptedIo {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                self.get_mut().written.extend_from_slice(buf);
+        impl PollWrite for ScriptedIo {
+            fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+                self.written.extend_from_slice(buf);
                 Poll::Ready(Ok(buf.len()))
             }
 
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
 
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
         }
 
-        fn drain_all<S: Read + Unpin>(mut stream: S) -> Vec<u8> {
+        fn drain_all<S: PollRead>(mut stream: S) -> Vec<u8> {
             let mut out = Vec::new();
             let mut cx = Context::from_waker(Waker::noop());
             let mut buf = [0u8; 7];
             loop {
-                let mut rbuf = hyper::rt::ReadBuf::new(&mut buf);
-                match Pin::new(&mut stream).poll_read(&mut cx, rbuf.unfilled()) {
-                    Poll::Ready(Ok(())) => {
-                        let filled = rbuf.filled();
-                        if filled.is_empty() {
-                            break;
-                        }
-                        out.extend_from_slice(filled);
+                match stream.poll_read(&mut cx, &mut buf) {
+                    Poll::Ready(Ok(ReadStatus::Bytes(n))) => {
+                        out.extend_from_slice(&buf[..n]);
                     }
+                    Poll::Ready(Ok(ReadStatus::Eof)) => break,
                     other => panic!("unexpected poll_read result while draining: {other:?}"),
                 }
             }

@@ -289,7 +289,7 @@ miri-shard shard:
         core)
             set -- \
                 entropy::tests ::time::tests clock::tests \
-                runtime::read_buf::tests runtime::fake::tests \
+                io::tests runtime::hyper_io::tests runtime::fake::tests \
                 proxy::socks4_proto:: proxy::socks5_proto:: proxy::connect_proto:: \
                 proxy::error::tests client::proxy_connect::handshake:: \
                 client::discovery::machine:: \

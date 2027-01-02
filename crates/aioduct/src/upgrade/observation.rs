@@ -279,18 +279,22 @@ impl Channel {
         self.bytes.as_ref().map(|bytes| bytes.1)
     }
 
-    pub fn read(&mut self, available: usize, delivered: usize) {
+    pub fn read(&mut self, status: crate::io::ReadStatus) {
         if self.detached || self.read_eof {
             return;
         }
-        if let Some(bytes) = &mut self.bytes {
-            bytes.0 = bytes.0.saturating_add(delivered as u64);
-        }
-        if available != 0 && delivered == 0 {
-            self.read_eof = true;
-            self.receiver.on_channel_io(&ChannelIoEvent::ReadEof {
-                read_bytes_so_far: self.read_bytes(),
-            });
+        match status {
+            crate::io::ReadStatus::Bytes(delivered) => {
+                if let Some(bytes) = &mut self.bytes {
+                    bytes.0 = bytes.0.saturating_add(delivered as u64);
+                }
+            }
+            crate::io::ReadStatus::Eof => {
+                self.read_eof = true;
+                self.receiver.on_channel_io(&ChannelIoEvent::ReadEof {
+                    read_bytes_so_far: self.read_bytes(),
+                });
+            }
         }
     }
 

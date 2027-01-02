@@ -3,7 +3,7 @@
 
 use std::task::Poll;
 
-use aioduct_test_server::{TokioIo, peer_runtime};
+use aioduct_test_server::peer_runtime;
 
 use super::*;
 use crate::pool::PooledConnection;
@@ -79,7 +79,7 @@ mod contract {
                             R,
                             _,
                             crate::pool::H2Body<$body>,
-                        >(TokioIo::new(client), None);
+                        >(crate::runtime::test_runtime::DevTokioIo::new(client), None);
                         let task = group.track(driver).unwrap();
                         R::$spawn(task);
                         let mut conn = Connection::new_h2(sender);

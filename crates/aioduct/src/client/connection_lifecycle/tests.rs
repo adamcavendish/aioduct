@@ -173,7 +173,7 @@ async fn connection_protocol_returns_h1_for_h1_connection() {
 #[tokio::test]
 async fn connection_protocol_returns_h2_for_h2_connection() {
     use crate::pool::PooledConnection;
-    use crate::runtime::test_runtime::DevPollRuntime;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTokioIo};
     use aioduct_test_server::TokioIo;
 
     let (client_io, server_io) = tokio::io::duplex(65536);
@@ -195,7 +195,7 @@ async fn connection_protocol_returns_h2_for_h2_connection() {
             .await;
     });
 
-    let io = TokioIo::new(client_io);
+    let io = DevTokioIo::new(client_io);
     let (sender, conn) =
         crate::h2_transport::handshake::<DevPollRuntime, _, crate::pool::H2Body<BoxBodySend>>(
             io, None,
@@ -210,7 +210,7 @@ async fn connection_protocol_returns_h2_for_h2_connection() {
 async fn checkin_connection_multiplex_clone_skips_pool() {
     use crate::client::HttpEngineSend;
     use crate::pool::{PoolKey, PooledConnection};
-    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector, DevTokioIo};
     use aioduct_test_server::TokioIo;
     let engine = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .build()
@@ -235,7 +235,7 @@ async fn checkin_connection_multiplex_clone_skips_pool() {
             .await;
     });
 
-    let io = TokioIo::new(client_io);
+    let io = DevTokioIo::new(client_io);
     let (sender, conn) =
         crate::h2_transport::handshake::<DevPollRuntime, _, crate::pool::H2Body<BoxBodySend>>(
             io, None,
@@ -800,7 +800,6 @@ fn h2_extended_connect_retains_scheme_and_path_and_validates_protocol() {
 mod observer_helpers {
     use std::any::Any;
     use std::io;
-    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
 
@@ -809,12 +808,14 @@ mod observer_helpers {
 
     use crate::body::BoxBodySend;
     use crate::error::AioductError;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
     use crate::observer::{
         AttemptEvent, AttemptObserver, ConnectionAcquisitionEvent, Interest,
         NoopConnectionObservation, Observer, RequestInfo, RequestObservation,
         RequestObservationHandle,
     };
     use crate::pool::{H2Body, PooledConnection};
+    use crate::runtime::hyper_io::HyperIo;
 
     use super::{
         ConnectionSource, ReplayReason, observe_connection_acquired, observe_pool_lookup_result,
@@ -823,39 +824,39 @@ mod observer_helpers {
 
     struct NullIo;
 
-    impl hyper::rt::Read for NullIo {
+    impl PollRead for NullIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            _buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             Poll::Pending
         }
     }
 
-    impl hyper::rt::Write for NullIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for NullIo {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
 
     fn sync_h1_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
-        let (sender, driver) = hyper::client::conn::http1::handshake::<_, BoxBodySend>(NullIo)
-            .now_or_never()
-            .expect("http1 handshake resolves immediately")
-            .expect("http1 handshake succeeds");
+        let (sender, driver) =
+            hyper::client::conn::http1::handshake::<_, BoxBodySend>(HyperIo::new(NullIo))
+                .now_or_never()
+                .expect("http1 handshake resolves immediately")
+                .expect("http1 handshake succeeds");
         (PooledConnection::new_h1(sender), Box::new(driver))
     }
 

@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::{ConnectorLocal, ConnectorSend, SocketConfig, TransportLifetime};
 use aioduct_dpdk_net::{DpdkTcpStream, TcpConnStats};
-use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::config::Ipv4Cidr;
 use crate::discovery::{DpdkEndpointDirectory, to_ipv4_socket_addr};
@@ -20,7 +20,7 @@ use crate::worker::{ConnectTcpReply, TcpConnId, WorkerHandle};
 
 /// Connected DPDK user-space TCP stream paired with its [`TransportLifetime`] disposal authority.
 ///
-/// Implements [`hyper::rt::Read`], [`hyper::rt::Write`], and [`SocketConfig`]. Dropping this
+/// Implements [`PollRead`], [`PollWrite`], and [`SocketConfig`]. Dropping this
 /// transport initiates graceful TCP close / `RST` on the owning worker and confirms
 /// [`TransportLifetime::finish`] only after the TCB leaves active state and any `rte_flow` /
 /// steering rule has been removed.
@@ -75,56 +75,62 @@ impl Drop for DpdkTcpTransport {
     }
 }
 
-impl Read for DpdkTcpTransport {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for DpdkTcpTransport {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PollRead::poll_read requires a non-empty buffer",
+            )));
+        }
         match self.stream.as_mut() {
-            Some(stream) => Pin::new(stream).poll_read(cx, buf),
+            Some(stream) => stream.poll_read(cx, buf),
             None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 }
 
-impl Write for DpdkTcpTransport {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for DpdkTcpTransport {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         match self.stream.as_mut() {
-            Some(stream) => Pin::new(stream).poll_write(cx, buf),
+            Some(stream) => stream.poll_write(cx, buf),
             None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.stream.as_mut() {
-            Some(stream) => Pin::new(stream).poll_flush(cx),
+            Some(stream) => stream.poll_flush(cx),
             None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.stream.as_mut() {
-            Some(stream) => Pin::new(stream).poll_shutdown(cx),
+            Some(stream) => stream.poll_shutdown(cx),
             None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.stream.as_ref().is_some_and(Write::is_write_vectored)
+        self.stream
+            .as_ref()
+            .is_some_and(PollWrite::is_write_vectored)
     }
 
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
+        &mut self,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if bufs.iter().all(|s| s.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
         match self.stream.as_mut() {
-            Some(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Some(stream) => stream.poll_write_vectored(cx, bufs),
             None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
@@ -362,42 +368,34 @@ impl<K> HybridTcpStream<K> {
     }
 }
 
-impl<K: Read + Unpin> Read for HybridTcpStream<K> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Dpdk(stream) => Pin::new(stream).poll_read(cx, buf),
-            Self::Kernel(stream) => Pin::new(stream).poll_read(cx, buf),
+impl<K: PollRead> PollRead for HybridTcpStream<K> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        match self {
+            Self::Dpdk(stream) => stream.poll_read(cx, buf),
+            Self::Kernel(stream) => stream.poll_read(cx, buf),
         }
     }
 }
 
-impl<K: Write + Unpin> Write for HybridTcpStream<K> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Dpdk(stream) => Pin::new(stream).poll_write(cx, buf),
-            Self::Kernel(stream) => Pin::new(stream).poll_write(cx, buf),
+impl<K: PollWrite> PollWrite for HybridTcpStream<K> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match self {
+            Self::Dpdk(stream) => stream.poll_write(cx, buf),
+            Self::Kernel(stream) => stream.poll_write(cx, buf),
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Dpdk(stream) => Pin::new(stream).poll_flush(cx),
-            Self::Kernel(stream) => Pin::new(stream).poll_flush(cx),
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self {
+            Self::Dpdk(stream) => stream.poll_flush(cx),
+            Self::Kernel(stream) => stream.poll_flush(cx),
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Dpdk(stream) => Pin::new(stream).poll_shutdown(cx),
-            Self::Kernel(stream) => Pin::new(stream).poll_shutdown(cx),
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self {
+            Self::Dpdk(stream) => stream.poll_shutdown(cx),
+            Self::Kernel(stream) => stream.poll_shutdown(cx),
         }
     }
 
@@ -409,13 +407,13 @@ impl<K: Write + Unpin> Write for HybridTcpStream<K> {
     }
 
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        &mut self,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Dpdk(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
-            Self::Kernel(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+        match self {
+            Self::Dpdk(stream) => stream.poll_write_vectored(cx, bufs),
+            Self::Kernel(stream) => stream.poll_write_vectored(cx, bufs),
         }
     }
 }

@@ -54,17 +54,22 @@ fn from_io_error_routes_wrapped_rustls_error_to_tls() {
 #[tokio::test]
 async fn from_hyper_error_extracts_transport_rustls_but_preserves_user_body_errors() {
     use std::io;
-    use std::pin::Pin;
     use std::task::{Context, Poll};
+
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
+    use crate::runtime::hyper_io::HyperIo;
 
     struct FailingTlsReadIo;
 
-    impl hyper::rt::Read for FailingTlsReadIo {
+    impl PollRead for FailingTlsReadIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            _buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate),
@@ -72,26 +77,22 @@ async fn from_hyper_error_extracts_transport_rustls_but_preserves_user_body_erro
         }
     }
 
-    impl hyper::rt::Write for FailingTlsReadIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for FailingTlsReadIo {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
 
     // 1. Transport I/O error carrying rustls::Error -> AioductError::Tls(PeerAlert(42)).
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(FailingTlsReadIo)
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(HyperIo::new(FailingTlsReadIo))
         .await
         .expect("handshake should succeed");
     tokio::spawn(async move {
@@ -121,37 +122,37 @@ async fn from_hyper_error_extracts_transport_rustls_but_preserves_user_body_erro
     // 2. User request-body error wrapping rustls::Error must stay RequestBody (not Tls).
     struct PendingReadOkWriteIo;
 
-    impl hyper::rt::Read for PendingReadOkWriteIo {
+    impl PollRead for PendingReadOkWriteIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            _buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             Poll::Pending
         }
     }
 
-    impl hyper::rt::Write for PendingReadOkWriteIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for PendingReadOkWriteIo {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
 
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(PendingReadOkWriteIo)
-        .await
-        .expect("handshake should succeed");
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(HyperIo::new(PendingReadOkWriteIo))
+            .await
+            .expect("handshake should succeed");
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -355,43 +356,49 @@ async fn is_connect_for_hyper_connection_error() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn from_hyper_error_user_body_passes_through_upload_local_and_isolates_transport_errors() {
-    use std::pin::Pin;
     use std::task::{Context, Poll};
+
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
+    use crate::runtime::hyper_io::HyperIo;
 
     struct PendingReadOkWriteIo;
 
-    impl hyper::rt::Read for PendingReadOkWriteIo {
+    impl PollRead for PendingReadOkWriteIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            _buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<std::io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<std::io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             Poll::Pending
         }
     }
 
-    impl hyper::rt::Write for PendingReadOkWriteIo {
+    impl PollWrite for PendingReadOkWriteIo {
         fn poll_write(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
 
     async fn send_body_error(body_err: AioductError) -> AioductError {
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(PendingReadOkWriteIo)
-            .await
-            .expect("handshake");
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(HyperIo::new(PendingReadOkWriteIo))
+                .await
+                .expect("handshake");
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -459,17 +466,22 @@ async fn from_hyper_error_user_body_passes_through_upload_local_and_isolates_tra
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn from_hyper_error_canceled_with_unexpected_eof_remains_closed_and_stale() {
-    use std::pin::Pin;
     use std::task::{Context, Poll};
+
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
+    use crate::runtime::hyper_io::HyperIo;
 
     struct UnexpectedEofReadIo;
 
-    impl hyper::rt::Read for UnexpectedEofReadIo {
+    impl PollRead for UnexpectedEofReadIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            _buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<std::io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<std::io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "idle eof",
@@ -477,27 +489,28 @@ async fn from_hyper_error_canceled_with_unexpected_eof_remains_closed_and_stale(
         }
     }
 
-    impl hyper::rt::Write for UnexpectedEofReadIo {
+    impl PollWrite for UnexpectedEofReadIo {
         fn poll_write(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
 
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(UnexpectedEofReadIo)
-        .await
-        .expect("handshake");
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(HyperIo::new(UnexpectedEofReadIo))
+            .await
+            .expect("handshake");
     tokio::spawn(async move {
         let _ = conn.await;
     });

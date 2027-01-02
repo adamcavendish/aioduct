@@ -11,7 +11,6 @@ description = "Pure safe Rust L2/L3/TCP/UDP user-space packet engine and determi
 [dependencies]
 aioduct = { workspace = true, features = ["__internal-no-runtime"] }
 atomic-waker.workspace = true
-hyper.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 

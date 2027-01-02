@@ -110,6 +110,8 @@ pub mod hsts;
 pub mod http2;
 mod http_date;
 mod http_field;
+/// Runtime-agnostic poll-based byte-stream I/O traits.
+pub mod io;
 /// Link header parsing (RFC 8288).
 pub mod link;
 mod message_framing;

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::runtime::compio_rt::TcpConnector as CompioTcpConnector;
 use aioduct::runtime::smol_rt::TcpConnector as SmolTcpConnector;
 use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime};
@@ -214,14 +215,22 @@ impl AsyncRead for TokioIoAdapter {
         cx: &mut Context<'_>,
         buf: &mut TokioReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut scratch = [0u8; 16 * 1024];
-        let cap = buf.remaining().min(scratch.len());
-        let mut hbuf = HyperReadBuf::new(&mut scratch[..cap]);
-        match Pin::new(&mut self.0).poll_read(cx, hbuf.unfilled()) {
-            Poll::Ready(Ok(())) => {
-                buf.put_slice(hbuf.filled());
+        let cap = buf.remaining();
+        if cap == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        match self.0.poll_read(cx, buf.initialize_unfilled()) {
+            Poll::Ready(Ok(ReadStatus::Bytes(n))) => {
+                if n == 0 || n > cap {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "PollRead returned an out-of-range byte count",
+                    )));
+                }
+                buf.advance(n);
                 Poll::Ready(Ok(()))
             }
+            Poll::Ready(Ok(ReadStatus::Eof)) => Poll::Ready(Ok(())),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }
@@ -234,15 +243,117 @@ impl AsyncWrite for TokioIoAdapter {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        self.0.poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        self.0.poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        self.0.poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.0.poll_write_vectored(cx, bufs)
+    }
+}
+
+struct PollHyperIo<T>(T);
+
+impl<T: PollRead + Unpin> HyperRead for PollHyperIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let mut scratch = [0u8; 16 * 1024];
+        let cap = buf.remaining().min(scratch.len());
+        match self.0.poll_read(cx, &mut scratch[..cap]) {
+            Poll::Ready(Ok(ReadStatus::Bytes(n))) => {
+                if n == 0 || n > cap {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "PollRead returned an out-of-range byte count",
+                    )));
+                }
+                buf.put_slice(&scratch[..n]);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Ok(ReadStatus::Eof)) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T: PollWrite + Unpin> HyperWrite for PollHyperIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match self.0.poll_write(cx, buf) {
+            Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "PollWrite accepted zero bytes for a non-empty buffer",
+            ))),
+            Poll::Ready(Ok(n)) if n > buf.len() => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PollWrite reported more bytes written than offered",
+            ))),
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let offered = bufs
+            .iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+        if offered == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        match self.0.poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "PollWrite accepted zero bytes for a non-empty buffer",
+            ))),
+            Poll::Ready(Ok(n)) if n > offered => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PollWrite reported more bytes written than offered",
+            ))),
+            other => other,
+        }
     }
 }
 
@@ -360,7 +471,7 @@ fn spawn_dpdk_h1_echo_server(listener: DpdkTcpListener) -> tokio::task::JoinHand
         while let Ok((stream, _peer)) = listener.accept().await {
             tokio::spawn(async move {
                 let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(stream, service_fn(echo_dpdk_service))
+                    .serve_connection(PollHyperIo(stream), service_fn(echo_dpdk_service))
                     .await;
             });
         }
@@ -409,6 +520,53 @@ fn spawn_dpdk_h3_echo_server(endpoint: DpdkH3ServerEndpoint) -> tokio::task::Joi
             });
         }
     })
+}
+
+async fn poll_read_exact<T: PollRead>(io: &mut T, len: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    let mut scratch = [0u8; 4096];
+    while out.len() < len {
+        let want = (len - out.len()).min(scratch.len());
+        match poll_fn(|cx| io.poll_read(cx, &mut scratch[..want])).await? {
+            ReadStatus::Bytes(n) => out.extend_from_slice(&scratch[..n]),
+            ReadStatus::Eof => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn poll_read_to_eof<T: PollRead>(io: &mut T) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 4096];
+    loop {
+        match poll_fn(|cx| io.poll_read(cx, &mut scratch)).await? {
+            ReadStatus::Bytes(n) => out.extend_from_slice(&scratch[..n]),
+            ReadStatus::Eof => return Ok(out),
+        }
+    }
+}
+
+async fn poll_write_all<T: PollWrite>(io: &mut T, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        let n = poll_fn(|cx| io.poll_write(cx, data)).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "write zero on upgraded stream",
+            ));
+        }
+        data = &data[n..];
+    }
+    poll_fn(|cx| io.poll_flush(cx)).await
+}
+
+async fn poll_shutdown<T: PollWrite>(io: &mut T) -> io::Result<()> {
+    poll_fn(|cx| io.poll_shutdown(cx)).await
 }
 
 async fn hyper_read_exact<T: HyperRead + Unpin>(io: &mut T, len: usize) -> io::Result<Vec<u8>> {
@@ -678,7 +836,7 @@ async fn dpdk_tcp_websocket_upgrade_and_half_close() {
             )
         });
         let _ = hyper::server::conn::http1::Builder::new()
-            .serve_connection(stream, svc)
+            .serve_connection(PollHyperIo(stream), svc)
             .with_upgrades()
             .await;
     });
@@ -708,15 +866,13 @@ async fn dpdk_tcp_websocket_upgrade_and_half_close() {
 
     let mut upgraded = resp.upgrade().await.unwrap();
     let payload: Vec<u8> = (0..(16 * 1024)).map(|i| (i % 251) as u8).collect();
-    hyper_write_all(&mut upgraded, &payload).await.unwrap();
-    let echoed = hyper_read_exact(&mut upgraded, payload.len())
-        .await
-        .unwrap();
+    poll_write_all(&mut upgraded, &payload).await.unwrap();
+    let echoed = poll_read_exact(&mut upgraded, payload.len()).await.unwrap();
     assert_eq!(echoed, payload);
 
     // Half-close write side; server detects FIN, replies with trailer, and closes cleanly.
-    hyper_shutdown(&mut upgraded).await.unwrap();
-    let trailer = hyper_read_to_eof(&mut upgraded).await.unwrap();
+    poll_shutdown(&mut upgraded).await.unwrap();
+    let trailer = poll_read_to_eof(&mut upgraded).await.unwrap();
     assert_eq!(trailer, b"dpdk-ws-bye");
 
     drop(upgraded);
@@ -2102,7 +2258,7 @@ async fn dpdk_client_integrates_with_dynamic_discovery_rolling_drain_and_smol_ru
                     tokio::spawn(async move {
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(
-                                stream,
+                                PollHyperIo(stream),
                                 service_fn(move |_req: Request<hyper::body::Incoming>| {
                                     let counter = Arc::clone(&counter);
                                     async move {
@@ -2398,7 +2554,7 @@ fn spawn_range_http1_server(listener: DpdkTcpListener, cfg: RangeServerConfig) -
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(stream, svc)
+                    .serve_connection(PollHyperIo(stream), svc)
                     .await;
             });
         }
@@ -2717,7 +2873,7 @@ async fn dpdk_client_work_stealing_parallel_upload_with_retry_failover_and_smol_
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(stream, svc)
+                    .serve_connection(PollHyperIo(stream), svc)
                     .await;
             });
         }

@@ -6,7 +6,7 @@
 //! out-of-order response demultiplexing, orphan accounting, idle timeout
 //! deadlines, and RFC 7766 §6.2.4 / RFC 7858 §3.4 close/retry decisions live
 //! in the pure Sans-IO [`crate::dns::proto::framed::FramedDnsMachine`]. This
-//! module owns only the async `hyper::rt::Read + hyper::rt::Write` stream,
+//! module owns only the async [`PollRead`] + [`PollWrite`] stream,
 //! lock-guarded submission queue, synchronous caller-drop orphan flag,
 //! [`ArmedMonoSleep`] timer, and [`ShutdownSubscription`].
 
@@ -14,9 +14,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
-use std::io;
 use std::marker::PhantomData;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -31,6 +29,10 @@ use crate::dns::driver::transport::{DnsTransport, map_io_error, map_read_error};
 use crate::dns::proto::framed::{FramedDnsEvent, FramedDnsMachine, FramedDnsQuery, FramedQueryId};
 use crate::dns::proto::pool_conn::TimerDeadline;
 use crate::dns::proto::{ConnReuse, RetryDisposition};
+use crate::io::{
+    PollRead, PollWrite, ReadStatus, poll_retry_interrupted, validate_read_status,
+    validate_write_len,
+};
 
 /// Maximum consecutive ready passes inside one `poll()` before cooperatively
 /// yielding back to single-threaded executors (`CompioRuntime`, `SmolRuntime`,
@@ -191,7 +193,7 @@ pub(super) fn new_framed_mux<S, T, E>(
     on_evict: E,
 ) -> (FramedMuxHandle, FramedMuxDriver<S, T, E>)
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     E: FnOnce(u64) + 'static,
 {
@@ -225,7 +227,7 @@ where
 /// [`FramedDnsMachine`] over it.
 pub(super) struct FramedMuxDriver<S, T, E>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     E: FnOnce(u64) + 'static,
 {
@@ -243,7 +245,7 @@ where
 
 impl<S, T, E> FramedMuxDriver<S, T, E>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     E: FnOnce(u64) + 'static,
 {
@@ -483,15 +485,24 @@ where
         let mut progressed = false;
 
         while !self.machine.pending_write().is_empty() {
-            match Pin::new(&mut self.stream).poll_write(cx, self.machine.pending_write()) {
-                Poll::Ready(Ok(n)) => {
-                    self.machine.on_bytes_written(n);
-                    progressed = true;
-                    if self.finish_if_closed() {
+            let offered = self.machine.pending_write().len();
+            match poll_retry_interrupted(|| {
+                self.stream.poll_write(cx, self.machine.pending_write())
+            }) {
+                Poll::Ready(Ok(n)) => match validate_write_len(n, offered) {
+                    Ok(n) => {
+                        self.machine.on_bytes_written(n);
+                        progressed = true;
+                        if self.finish_if_closed() {
+                            return true;
+                        }
+                    }
+                    Err(err) => {
+                        self.machine.on_write_error(map_io_error(err));
+                        self.drain_machine_events();
                         return true;
                     }
-                }
-                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                },
                 Poll::Ready(Err(err)) => {
                     self.machine.on_write_error(map_io_error(err));
                     self.drain_machine_events();
@@ -502,21 +513,17 @@ where
         }
 
         if self.machine.needs_flush() {
-            loop {
-                match Pin::new(&mut self.stream).poll_flush(cx) {
-                    Poll::Ready(Ok(())) => {
-                        self.machine.on_flushed();
-                        progressed = true;
-                        break;
-                    }
-                    Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Poll::Ready(Err(err)) => {
-                        self.machine.on_write_error(map_io_error(err));
-                        self.drain_machine_events();
-                        return true;
-                    }
-                    Poll::Pending => break,
+            match poll_retry_interrupted(|| self.stream.poll_flush(cx)) {
+                Poll::Ready(Ok(())) => {
+                    self.machine.on_flushed();
+                    progressed = true;
                 }
+                Poll::Ready(Err(err)) => {
+                    self.machine.on_write_error(map_io_error(err));
+                    self.drain_machine_events();
+                    return true;
+                }
+                Poll::Pending => {}
             }
         }
 
@@ -526,20 +533,22 @@ where
     fn poll_read_and_dispatch(&mut self, cx: &mut Context<'_>) -> bool {
         let read_res = {
             let dst = self.machine.read_buffer();
-            loop {
-                let mut rbuf = hyper::rt::ReadBuf::new(dst);
-                match Pin::new(&mut self.stream).poll_read(cx, rbuf.unfilled()) {
-                    Poll::Ready(Ok(())) => break Poll::Ready(Ok(rbuf.filled().len())),
-                    Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Poll::Ready(Err(err)) => break Poll::Ready(Err(err)),
-                    Poll::Pending => break Poll::Pending,
-                }
+            let cap = dst.len();
+            match poll_retry_interrupted(|| self.stream.poll_read(cx, dst)) {
+                Poll::Ready(Ok(status)) => Poll::Ready(validate_read_status(status, cap)),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
             }
         };
 
         match read_res {
-            Poll::Ready(Ok(n)) => {
+            Poll::Ready(Ok(ReadStatus::Bytes(n))) => {
                 self.machine.on_bytes_read(n, T::now());
+                self.drain_machine_events();
+                true
+            }
+            Poll::Ready(Ok(ReadStatus::Eof)) => {
+                self.machine.on_bytes_read(0, T::now());
                 self.drain_machine_events();
                 true
             }
@@ -630,7 +639,7 @@ where
 
 impl<S, T, E> Drop for FramedMuxDriver<S, T, E>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     E: FnOnce(u64) + 'static,
 {

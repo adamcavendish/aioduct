@@ -89,7 +89,7 @@ async fn forward_response_signature_covers_response_hook_and_strips_hop_by_hop()
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -180,7 +180,7 @@ async fn forward_response_content_digest_is_signed_and_preserves_body() {
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -254,7 +254,7 @@ async fn forward_response_content_digest_rejects_body_over_limit() {
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -324,7 +324,7 @@ async fn forward_response_content_digest_preserves_existing_field() {
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -376,7 +376,7 @@ async fn forward_response_content_digest_skips_head_response() {
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -426,7 +426,7 @@ async fn forward_response_content_digest_skips_not_modified_response() {
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -475,7 +475,7 @@ async fn forward_response_signature_related_request_uses_inbound_request() {
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -616,7 +616,7 @@ async fn forward_response_signature_accepts_absolute_inbound_target_uri() {
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -738,7 +738,7 @@ async fn forward_response_signature_replaces_owned_label_and_preserves_others() 
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -858,7 +858,7 @@ async fn forward_response_async_signing_is_included_in_timeout() {
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
         server_attempts.fetch_add(1, Ordering::SeqCst);
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -909,7 +909,7 @@ async fn forward_response_signing_failure_returns_error() {
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,

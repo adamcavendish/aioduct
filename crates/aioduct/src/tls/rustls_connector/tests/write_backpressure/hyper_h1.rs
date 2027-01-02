@@ -99,7 +99,7 @@ async fn hyper_h1_multipart_upload_resumes_after_tls_backpressure() {
                 .await
                 .unwrap();
         }
-        std::future::poll_fn(|cx| Pin::new(&mut server_stream).poll_flush(cx))
+        std::future::poll_fn(|cx| server_stream.poll_flush(cx))
             .await
             .unwrap();
 
@@ -135,9 +135,10 @@ async fn hyper_h1_multipart_upload_resumes_after_tls_backpressure() {
         release_control.set_write_budget(None);
     });
 
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(client_tls)
-        .await
-        .unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(crate::runtime::hyper_io::HyperIo::new(client_tls))
+            .await
+            .unwrap();
     let connection_task = tokio::spawn(connection);
     let request = http::Request::builder()
         .method(http::Method::POST)

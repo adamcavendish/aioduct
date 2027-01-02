@@ -152,7 +152,7 @@ transport.
 
 These are pulled in regardless of feature flags:
 
-- `hyper` 1.x — HTTP/1.1 protocol engine and I/O traits (HTTP/2 is driven by aioduct's built-in engine)
+- `hyper` 1.x — HTTP/1.1 protocol engine (I/O traits live in `aioduct::io`, and HTTP/2 is driven by aioduct's built-in engine)
 - `http` — Standard HTTP types (Method, StatusCode, HeaderMap, etc.)
 - `http-body-util` — Body combinators for hyper
 - `bytes` — Zero-copy byte buffers

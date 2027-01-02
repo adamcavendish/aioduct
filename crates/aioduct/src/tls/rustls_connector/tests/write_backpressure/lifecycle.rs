@@ -8,16 +8,12 @@ struct FlushBackpressureIo {
     pending: bool,
 }
 
-impl Write for FlushBackpressureIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for FlushBackpressureIo {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.pending {
             Poll::Pending
         } else {
@@ -25,7 +21,7 @@ impl Write for FlushBackpressureIo {
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -53,7 +49,7 @@ fn async_writer_flush_preserves_transport_backpressure() {
 async fn poll_write_rejects_data_after_shutdown() {
     let (mut client_tls, _server_stream, _srv_conn, _control) = connected_budget_client().await;
     tokio::time::timeout(Duration::from_secs(2), async {
-        std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_shutdown(cx)).await
+        std::future::poll_fn(|cx| client_tls.poll_shutdown(cx)).await
     })
     .await
     .expect("TLS shutdown should not hang")
@@ -61,11 +57,11 @@ async fn poll_write_rejects_data_after_shutdown() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_write(&mut cx, b"after close") {
+    match client_tls.poll_write(&mut cx, b"after close") {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
         result => panic!("writes after TLS shutdown must fail, got {result:?}"),
     }
-    match Pin::new(&mut client_tls).poll_write(&mut cx, &[]) {
+    match client_tls.poll_write(&mut cx, &[]) {
         Poll::Ready(Ok(0)) => {}
         result => panic!("empty writes should remain no-ops after shutdown, got {result:?}"),
     }
@@ -78,13 +74,13 @@ async fn poll_write_rejects_data_while_shutdown_is_pending() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_shutdown(&mut cx) {
+    match client_tls.poll_shutdown(&mut cx) {
         Poll::Pending => {}
         result => panic!("shutdown should wait for transport capacity, got {result:?}"),
     }
     assert_eq!(control.write_calls(), 1);
 
-    match Pin::new(&mut client_tls).poll_write(&mut cx, b"after close") {
+    match client_tls.poll_write(&mut cx, b"after close") {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
         result => panic!("writes must fail once shutdown begins, got {result:?}"),
     }
@@ -107,7 +103,7 @@ async fn poll_flush_propagates_transport_would_block_without_converting_it_to_pe
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+    match client_tls.poll_flush(&mut cx) {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
         result => panic!("a ready WouldBlock error must remain ready, got {result:?}"),
     }
@@ -126,7 +122,7 @@ async fn poll_flush_errors_on_zero_ciphertext_write() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+    match client_tls.poll_flush(&mut cx) {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WriteZero => {}
         result => panic!("poll_flush should report WriteZero, got {result:?}"),
     }
@@ -140,7 +136,7 @@ async fn poll_shutdown_errors_on_zero_ciphertext_write() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_shutdown(&mut cx) {
+    match client_tls.poll_shutdown(&mut cx) {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WriteZero => {}
         result => panic!("poll_shutdown should report WriteZero, got {result:?}"),
     }
@@ -163,7 +159,7 @@ async fn poll_flush_retries_repeated_interrupted_operations() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+    match client_tls.poll_flush(&mut cx) {
         Poll::Ready(Ok(())) => {}
         result => panic!("poll_flush should retry Interrupted, got {result:?}"),
     }
@@ -181,7 +177,7 @@ async fn poll_shutdown_retries_repeated_interrupted_operations() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_shutdown(&mut cx) {
+    match client_tls.poll_shutdown(&mut cx) {
         Poll::Ready(Ok(())) => {}
         result => panic!("poll_shutdown should retry Interrupted, got {result:?}"),
     }
@@ -201,13 +197,13 @@ async fn poll_flush_bounds_persistent_interrupted_ciphertext_writes() {
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     for remaining in [17, 1] {
-        match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+        match client_tls.poll_flush(&mut cx) {
             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
             result => panic!("persistent Interrupted should be surfaced, got {result:?}"),
         }
         assert_eq!(control.remaining_scripted_writes(), remaining);
     }
-    match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+    match client_tls.poll_flush(&mut cx) {
         Poll::Ready(Ok(())) => {}
         result => panic!("poll_flush should succeed after interruptions stop, got {result:?}"),
     }
@@ -222,14 +218,14 @@ async fn poll_flush_bounds_persistent_direct_flush_interruptions() {
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     for _ in 0..2 {
-        match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+        match client_tls.poll_flush(&mut cx) {
             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
             result => {
                 panic!("persistent direct flush interruptions should surface, got {result:?}")
             }
         }
     }
-    match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+    match client_tls.poll_flush(&mut cx) {
         Poll::Ready(Ok(())) => {}
         result => panic!("poll_flush should succeed after interruptions stop, got {result:?}"),
     }
@@ -243,12 +239,12 @@ async fn poll_shutdown_bounds_persistent_interrupted_shutdowns() {
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     for _ in 0..2 {
-        match Pin::new(&mut client_tls).poll_shutdown(&mut cx) {
+        match client_tls.poll_shutdown(&mut cx) {
             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
             result => panic!("persistent shutdown interruptions should surface, got {result:?}"),
         }
     }
-    match Pin::new(&mut client_tls).poll_shutdown(&mut cx) {
+    match client_tls.poll_shutdown(&mut cx) {
         Poll::Ready(Ok(())) => {}
         result => panic!("poll_shutdown should succeed after interruptions stop, got {result:?}"),
     }

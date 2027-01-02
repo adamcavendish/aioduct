@@ -5,8 +5,7 @@ pub(crate) mod fake;
 mod fallback_resolver;
 #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
 pub(crate) mod fuzz_shim;
-#[cfg(any(test, feature = "smol", feature = "compio", feature = "dns"))]
-pub(crate) mod read_buf;
+pub(crate) mod hyper_io;
 pub(crate) mod resolve_plan;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 pub(crate) mod system_resolver;
@@ -2095,7 +2094,6 @@ mod plan_tests {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
-    use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
@@ -2208,36 +2206,39 @@ mod tests {
     #[derive(Debug)]
     struct DummyStream;
 
-    impl hyper::rt::Read for DummyStream {
+    impl crate::io::PollRead for DummyStream {
         fn poll_read(
-            self: std::pin::Pin<&mut Self>,
+            &mut self,
             _cx: &mut std::task::Context<'_>,
-            _buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+            buf: &mut [u8],
+        ) -> Poll<io::Result<crate::io::ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(crate::io::empty_read_buf_error()));
+            }
+            Poll::Ready(Ok(crate::io::ReadStatus::Eof))
         }
     }
 
-    impl hyper::rt::Write for DummyStream {
+    impl crate::io::PollWrite for DummyStream {
         fn poll_write(
-            self: std::pin::Pin<&mut Self>,
+            &mut self,
             _cx: &mut std::task::Context<'_>,
-            _buf: &[u8],
+            buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Ok(0))
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "dummy stream does not accept writes",
+            )))
         }
 
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -2480,46 +2481,54 @@ mod tests {
         assert_eq!(result, vec![addr2]);
     }
 
-    // ── DummyStream: Read/Write trait behavior ──────────────────────────
+    // ── DummyStream: PollRead/PollWrite trait behavior ──────────────────
 
     #[test]
-    fn dummy_stream_read_returns_ready_ok() {
-        use hyper::rt::Read;
+    fn dummy_stream_read_returns_eof_and_rejects_empty_buf() {
+        use crate::io::{PollRead, ReadStatus};
         let mut cx = Context::from_waker(Waker::noop());
         let mut stream = DummyStream;
+        let err = match stream.poll_read(&mut cx, &mut []) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected InvalidInput for empty buf, got {other:?}"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let mut buf = [0u8; 64];
-        let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
-        let result = Pin::new(&mut stream).poll_read(&mut cx, read_buf.unfilled());
-        assert!(matches!(result, Poll::Ready(Ok(()))));
+        let result = stream.poll_read(&mut cx, &mut buf);
+        assert!(matches!(result, Poll::Ready(Ok(ReadStatus::Eof))));
     }
 
     #[test]
-    fn dummy_stream_write_returns_zero() {
-        use hyper::rt::Write;
+    fn dummy_stream_write_returns_write_zero_for_non_empty_and_zero_for_empty() {
+        use crate::io::PollWrite;
         let mut cx = Context::from_waker(Waker::noop());
         let mut stream = DummyStream;
-        let result = Pin::new(&mut stream).poll_write(&mut cx, b"hello");
-        match result {
-            Poll::Ready(Ok(n)) => assert_eq!(n, 0),
-            other => panic!("expected Poll::Ready(Ok(0)), got {other:?}"),
-        }
+        assert!(matches!(
+            stream.poll_write(&mut cx, &[]),
+            Poll::Ready(Ok(0))
+        ));
+        let err = match stream.poll_write(&mut cx, b"hello") {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected WriteZero for non-empty write, got {other:?}"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
     }
 
     #[test]
     fn dummy_stream_flush_returns_ready_ok() {
-        use hyper::rt::Write;
+        use crate::io::PollWrite;
         let mut cx = Context::from_waker(Waker::noop());
         let mut stream = DummyStream;
-        let result = Pin::new(&mut stream).poll_flush(&mut cx);
+        let result = stream.poll_flush(&mut cx);
         assert!(matches!(result, Poll::Ready(Ok(()))));
     }
 
     #[test]
     fn dummy_stream_shutdown_returns_ready_ok() {
-        use hyper::rt::Write;
+        use crate::io::PollWrite;
         let mut cx = Context::from_waker(Waker::noop());
         let mut stream = DummyStream;
-        let result = Pin::new(&mut stream).poll_shutdown(&mut cx);
+        let result = stream.poll_shutdown(&mut cx);
         assert!(matches!(result, Poll::Ready(Ok(()))));
     }
 

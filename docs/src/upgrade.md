@@ -19,7 +19,7 @@ let resp = client
 assert_eq!(resp.status(), http::StatusCode::SWITCHING_PROTOCOLS);
 
 let upgraded = resp.upgrade().await?;
-// `upgraded` implements hyper's Read + Write traits
+// `upgraded` implements aioduct::io::PollRead + PollWrite
 // With the `tokio` feature, it also implements tokio::io::AsyncRead + AsyncWrite
 # Ok(())
 # }
@@ -96,11 +96,12 @@ across all three runtimes.
 `SendMode` and is `Send`; `Upgraded<LocalMode>` is `!Send` for completion-based
 runtimes):
 
-- Implements `hyper::rt::Read` and `hyper::rt::Write` (always available)
+- Implements `aioduct::io::PollRead` and `aioduct::io::PollWrite` (always available)
 - Implements `tokio::io::AsyncRead` and `tokio::io::AsyncWrite` (when the `tokio` feature is enabled)
 - Calling `.into_inner()` detaches channel observation and returns a
-  `RawUpgraded<M>` handle implementing Hyper's `Read` and `Write`. With the
-  `tokio` feature it also implements Tokio's async I/O traits.
+  `RawUpgraded<M>` handle implementing `aioduct::io::PollRead` and
+  `aioduct::io::PollWrite`. With the `tokio` feature it also implements Tokio's
+  async I/O traits.
 - On `SendMode`, can be constructed from `hyper::upgrade::Upgraded` via `Upgraded::from()`
 
 Code that used `downcast::<T>()` or `RawUpgradedParts<T>::read_buf` can read and

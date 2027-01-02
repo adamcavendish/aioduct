@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use http_body::Body;
-use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
@@ -26,6 +25,7 @@ use crate::h2_proto::client::{
 };
 use crate::h2_proto::frame::Reason;
 use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
+use crate::io::{PollRead, PollWrite, ReadStatus, validate_read_status, validate_write_len};
 use crate::pool::connection::ConnectionMetrics;
 #[cfg(any(test, feature = "__fuzz"))]
 use crate::runtime::RuntimeCompletion;
@@ -503,32 +503,32 @@ trait H2Io {
     fn poll_read_dyn(
         &mut self,
         cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>>;
+        buf: &mut [u8],
+    ) -> Poll<io::Result<ReadStatus>>;
 
     fn poll_write_dyn(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
 
     fn poll_flush_dyn(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 }
 
-impl<S: Read + Write + Unpin> H2Io for S {
+impl<S: PollRead + PollWrite> H2Io for S {
     #[inline]
     fn poll_read_dyn(
         &mut self,
         cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(self).poll_read(cx, buf)
+        buf: &mut [u8],
+    ) -> Poll<io::Result<ReadStatus>> {
+        self.poll_read(cx, buf)
     }
 
     #[inline]
     fn poll_write_dyn(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(self).poll_write(cx, buf)
+        self.poll_write(cx, buf)
     }
 
     #[inline]
     fn poll_flush_dyn(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self).poll_flush(cx)
+        self.poll_flush(cx)
     }
 }
 
@@ -667,7 +667,7 @@ where
 pub(crate) struct H2Driver<C, S, B>
 where
     C: H2Clock,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,
@@ -680,7 +680,7 @@ where
 impl<C, S, B> Unpin for H2Driver<C, S, B>
 where
     C: H2Clock,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,
@@ -690,7 +690,7 @@ where
 impl<C, S, B> H2Driver<C, S, B>
 where
     C: H2Clock,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,
@@ -823,20 +823,19 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), AioductError>> {
         while !self.write_failed && !self.proto.outgoing_bytes().is_empty() {
+            let offered = self.proto.outgoing_bytes().len();
             match io.poll_write_dyn(cx, self.proto.outgoing_bytes()) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(0)) => {
-                    let io_err = io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "HTTP/2 socket write returned 0 bytes",
-                    );
-                    self.on_write_error(&io_err, timers);
-                    break;
-                }
-                Poll::Ready(Ok(n)) => {
-                    self.proto.advance_outgoing(n);
-                    self.needs_flush = true;
-                }
+                Poll::Ready(Ok(n)) => match validate_write_len(n, offered) {
+                    Ok(n) => {
+                        self.proto.advance_outgoing(n);
+                        self.needs_flush = true;
+                    }
+                    Err(io_err) => {
+                        self.on_write_error(&io_err, timers);
+                        break;
+                    }
+                },
                 Poll::Ready(Err(io_err)) => {
                     self.on_write_error(&io_err, timers);
                     break;
@@ -1440,24 +1439,23 @@ where
             && writes < MAX_WRITES_PER_PASS
             && bytes_written < MAX_WRITE_BYTES_PER_PASS
         {
+            let offered = self.proto.outgoing_bytes().len();
             let poll = io.poll_write_dyn(cx, self.proto.outgoing_bytes());
             match poll {
                 Poll::Pending => break,
-                Poll::Ready(Ok(0)) => {
-                    let io_err = io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "HTTP/2 socket write returned 0 bytes",
-                    );
-                    self.on_write_error(&io_err, timers);
-                    return true;
-                }
-                Poll::Ready(Ok(n)) => {
-                    self.proto.advance_outgoing(n);
-                    self.needs_flush = true;
-                    progressed = true;
-                    writes += 1;
-                    bytes_written = bytes_written.saturating_add(n);
-                }
+                Poll::Ready(Ok(n)) => match validate_write_len(n, offered) {
+                    Ok(n) => {
+                        self.proto.advance_outgoing(n);
+                        self.needs_flush = true;
+                        progressed = true;
+                        writes += 1;
+                        bytes_written = bytes_written.saturating_add(n);
+                    }
+                    Err(io_err) => {
+                        self.on_write_error(&io_err, timers);
+                        return true;
+                    }
+                },
                 Poll::Ready(Err(io_err)) => {
                     self.on_write_error(&io_err, timers);
                     return true;
@@ -1527,29 +1525,35 @@ where
             {
                 break;
             }
-            let mut read_buf = ReadBuf::new(&mut *self.read_buf);
-            match io.poll_read_dyn(cx, read_buf.unfilled()) {
+            match io.poll_read_dyn(cx, &mut *self.read_buf) {
                 Poll::Pending => break,
-                Poll::Ready(Ok(())) => {
+                Poll::Ready(Ok(status)) => {
                     progressed = true;
                     let now = timers.now();
-                    let filled = read_buf.filled();
-                    if filled.is_empty() {
-                        self.read_ended = true;
-                        if self.eof_at.is_none() {
-                            self.eof_at = Some(now);
+                    match validate_read_status(status, DRIVER_READ_BUF_LEN) {
+                        Ok(ReadStatus::Eof) => {
+                            self.read_ended = true;
+                            if self.eof_at.is_none() {
+                                self.eof_at = Some(now);
+                            }
+                            self.proto.feed_eof(now);
+                            break;
                         }
-                        self.proto.feed_eof(now);
-                        break;
-                    }
-                    let filled_len = filled.len();
-                    self.proto.feed_bytes(filled, now);
-                    // A short read (< full scratch buffer) indicates the kernel
-                    // socket buffer is already drained; break now so queued
-                    // response events and control replies flush immediately
-                    // before the next pass re-arms the reactor with `Pending`.
-                    if filled_len < DRIVER_READ_BUF_LEN {
-                        break;
+                        Ok(ReadStatus::Bytes(filled_len)) => {
+                            self.proto.feed_bytes(&self.read_buf[..filled_len], now);
+                            // A short read (< full scratch buffer) indicates the kernel
+                            // socket buffer is already drained; break now so queued
+                            // response events and control replies flush immediately
+                            // before the next pass re-arms the reactor with `Pending`.
+                            if filled_len < DRIVER_READ_BUF_LEN {
+                                break;
+                            }
+                        }
+                        Err(io_err) => {
+                            self.read_ended = true;
+                            self.record_io_error(&io_err, timers);
+                            break;
+                        }
                     }
                 }
                 Poll::Ready(Err(io_err)) => {
@@ -2130,7 +2134,7 @@ where
 impl<C, S, B> Future for H2Driver<C, S, B>
 where
     C: H2Clock,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,
@@ -2147,7 +2151,7 @@ where
 impl<C, S, B> Drop for H2Driver<C, S, B>
 where
     C: H2Clock,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,

@@ -282,7 +282,7 @@ async fn forward_h1_upgrade_constrains_an_expanded_hook_offer() {
     let upstream_addr = upstream.local_addr().unwrap();
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -479,7 +479,7 @@ async fn forward_h1_upgrade_preserves_headers() {
 
     tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -770,7 +770,7 @@ async fn forward_h2_extended_connect_rejected_when_peer_omits_enable_connect_pro
             let Ok((stream, _)) = upstream.accept().await else {
                 break;
             };
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = aioduct_test_server::TokioIo::new(stream);
             let server_connects = server_connects.clone();
             tokio::spawn(async move {
                 // Intentionally omit `.enable_connect_protocol()` so SETTINGS does not opt in.

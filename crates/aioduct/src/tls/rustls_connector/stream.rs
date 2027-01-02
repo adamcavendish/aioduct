@@ -1,48 +1,24 @@
 use std::io;
 use std::io::{BufRead as _, Read as StdRead, Write as StdWrite};
-use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use hyper::rt::{self, Read, Write};
+use crate::io::{
+    PollRead, PollWrite, ReadStatus, empty_read_buf_error, poll_retry_interrupted,
+    validate_read_status, validate_write_len,
+};
 
-const INTERRUPTED_RETRY_LIMIT: usize = 16;
-
-fn should_retry_interrupted(retries: &mut usize) -> bool {
-    *retries += 1;
-    *retries < INTERRUPTED_RETRY_LIMIT
-}
-
-pub(super) fn poll_flush_retry<S: Write + Unpin>(
+pub(super) fn poll_flush_retry<S: PollWrite>(
     stream: &mut S,
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<()>> {
-    let mut interrupted_retries = 0;
-    loop {
-        match Pin::new(&mut *stream).poll_flush(cx) {
-            Poll::Ready(Err(e))
-                if e.kind() == io::ErrorKind::Interrupted
-                    && should_retry_interrupted(&mut interrupted_retries) => {}
-            result => return result,
-        }
-    }
+    poll_retry_interrupted(|| stream.poll_flush(cx))
 }
 
-fn poll_shutdown_retry<S: Write + Unpin>(
-    stream: &mut S,
-    cx: &mut Context<'_>,
-) -> Poll<io::Result<()>> {
-    let mut interrupted_retries = 0;
-    loop {
-        match Pin::new(&mut *stream).poll_shutdown(cx) {
-            Poll::Ready(Err(e))
-                if e.kind() == io::ErrorKind::Interrupted
-                    && should_retry_interrupted(&mut interrupted_retries) => {}
-            result => return result,
-        }
-    }
+fn poll_shutdown_retry<S: PollWrite>(stream: &mut S, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    poll_retry_interrupted(|| stream.poll_shutdown(cx))
 }
 
-/// A TLS-wrapped stream implementing hyper's `Read` and `Write`.
+/// A TLS-wrapped stream implementing [`PollRead`] and [`PollWrite`].
 pub struct TlsStream<S> {
     pub(super) inner: S,
     pub(super) tls: rustls::ClientConnection,
@@ -63,10 +39,18 @@ impl<S> TlsStream<S> {
         }
     }
 
-    fn finish_read_error(&mut self, total: usize, err: io::Error) -> Poll<io::Result<()>> {
+    fn finish_read_ok(total: usize) -> Poll<io::Result<ReadStatus>> {
+        if total > 0 {
+            Poll::Ready(Ok(ReadStatus::Bytes(total)))
+        } else {
+            Poll::Ready(Ok(ReadStatus::Eof))
+        }
+    }
+
+    fn finish_read_error(&mut self, total: usize, err: io::Error) -> Poll<io::Result<ReadStatus>> {
         if total > 0 {
             self.pending_read_error = Some(err);
-            Poll::Ready(Ok(()))
+            Poll::Ready(Ok(ReadStatus::Bytes(total)))
         } else {
             self.pending_read_error = None;
             Poll::Ready(Err(err))
@@ -94,16 +78,17 @@ enum PlaintextDrain {
 
 fn drain_plaintext(
     tls: &mut rustls::ClientConnection,
-    buf: &mut rt::ReadBufCursor<'_>,
+    buf: &mut [u8],
     total: &mut usize,
 ) -> io::Result<PlaintextDrain> {
     let mut reader = tls.reader();
-    while buf.remaining() > 0 {
+    while *total < buf.len() {
         match reader.fill_buf() {
             Ok([]) => return Ok(PlaintextDrain::Eof),
             Ok(chunk) => {
-                let n = chunk.len().min(buf.remaining());
-                buf.put_slice(&chunk[..n]);
+                let remaining = buf.len() - *total;
+                let n = chunk.len().min(remaining);
+                buf[*total..*total + n].copy_from_slice(&chunk[..n]);
                 reader.consume(n);
                 *total += n;
             }
@@ -116,71 +101,66 @@ fn drain_plaintext(
     Ok(PlaintextDrain::Filled)
 }
 
-impl<S> Read for TlsStream<S>
+impl<S> PollRead for TlsStream<S>
 where
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
 {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
         }
 
-        let this = self.get_mut();
         let mut total = 0usize;
         let mut write_pending = false;
 
         // Drain already-decrypted plaintext and keep pulling ready ciphertext
-        // until the caller's cursor is full, EOF/error is reached, or the
+        // until the caller's slice is full, EOF/error is reached, or the
         // underlying transport returns Pending. Returning after a single 16 KiB
-        // TLS record caps Hyper's adaptive HTTP/1 read buffer and forces extra
+        // TLS record caps adaptive HTTP read buffers and forces extra
         // body-channel handoffs.
         loop {
-            match drain_plaintext(&mut this.tls, &mut buf, &mut total) {
+            match drain_plaintext(&mut self.tls, buf, &mut total) {
                 Ok(PlaintextDrain::Filled | PlaintextDrain::Eof) => {
-                    return Poll::Ready(Ok(()));
+                    return Self::finish_read_ok(total);
                 }
                 Ok(PlaintextDrain::NeedCiphertext) => {}
-                Err(e) => return this.finish_read_error(total, e),
+                Err(e) => return self.finish_read_error(total, e),
             }
 
-            if let Some(e) = this.pending_read_error.take() {
-                return this.finish_read_error(total, e);
+            if let Some(e) = self.pending_read_error.take() {
+                return self.finish_read_error(total, e);
             }
 
-            match read_tls(&mut this.tls, &mut this.inner, cx) {
+            match read_tls(&mut self.tls, &mut self.inner, cx) {
                 Poll::Ready(Ok(0)) => {
-                    return match drain_plaintext(&mut this.tls, &mut buf, &mut total) {
+                    return match drain_plaintext(&mut self.tls, buf, &mut total) {
                         Ok(
                             PlaintextDrain::Filled
                             | PlaintextDrain::Eof
                             | PlaintextDrain::NeedCiphertext,
-                        ) => Poll::Ready(Ok(())),
-                        Err(e) => this.finish_read_error(total, e),
+                        ) => Self::finish_read_ok(total),
+                        Err(e) => self.finish_read_error(total, e),
                     };
                 }
                 Poll::Ready(Ok(_n)) => {
-                    if let Err(e) = this.tls.process_new_packets() {
-                        return this.finish_read_error(
+                    if let Err(e) = self.tls.process_new_packets() {
+                        return self.finish_read_error(
                             total,
                             io::Error::new(io::ErrorKind::InvalidData, e),
                         );
                     }
-                    if this.tls.wants_write() && !write_pending {
-                        match write_tls(&mut this.tls, &mut this.inner, cx) {
+                    if self.tls.wants_write() && !write_pending {
+                        match write_tls(&mut self.tls, &mut self.inner, cx) {
                             Poll::Ready(Ok(_)) => {}
                             Poll::Pending => write_pending = true,
-                            Poll::Ready(Err(e)) => return this.finish_read_error(total, e),
+                            Poll::Ready(Err(e)) => return self.finish_read_error(total, e),
                         }
                     }
                 }
-                Poll::Ready(Err(e)) => return this.finish_read_error(total, e),
+                Poll::Ready(Err(e)) => return self.finish_read_error(total, e),
                 Poll::Pending => {
                     return if total > 0 {
-                        Poll::Ready(Ok(()))
+                        Poll::Ready(Ok(ReadStatus::Bytes(total)))
                     } else {
                         Poll::Pending
                     };
@@ -190,33 +170,28 @@ where
     }
 }
 
-impl<S> Write for TlsStream<S>
+impl<S> PollWrite for TlsStream<S>
 where
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
 {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
 
-        let this = self.get_mut();
-        if this.write_shutdown {
+        if self.write_shutdown {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "TLS write side is shut down",
             )));
         }
-        if let Some(e) = this.pending_write_error.take() {
+        if let Some(e) = self.pending_write_error.take() {
             return Poll::Ready(Err(e));
         }
 
         loop {
-            while this.tls.wants_write() {
-                match write_tls(&mut this.tls, &mut this.inner, cx) {
+            while self.tls.wants_write() {
+                match write_tls(&mut self.tls, &mut self.inner, cx) {
                     Poll::Ready(Ok(_)) => {}
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Pending,
@@ -225,9 +200,9 @@ where
 
             // Writing can queue a TLS control record without accepting
             // application data. Drain it before retrying the plaintext.
-            let n = this.tls.writer().write(buf)?;
+            let n = self.tls.writer().write(buf)?;
             if n == 0 {
-                if this.tls.wants_write() {
+                if self.tls.wants_write() {
                     continue;
                 }
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
@@ -235,11 +210,11 @@ where
 
             // Plaintext is accepted at this point, so any transport failure
             // must be reported by a later operation rather than replacing n.
-            while this.tls.wants_write() {
-                match write_tls(&mut this.tls, &mut this.inner, cx) {
+            while self.tls.wants_write() {
+                match write_tls(&mut self.tls, &mut self.inner, cx) {
                     Poll::Ready(Ok(_)) => {}
                     Poll::Ready(Err(e)) => {
-                        this.pending_write_error = Some(e);
+                        self.pending_write_error = Some(e);
                         return Poll::Ready(Ok(n));
                     }
                     Poll::Pending => return Poll::Ready(Ok(n)),
@@ -249,46 +224,44 @@ where
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if let Some(e) = this.pending_write_error.take() {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(e) = self.pending_write_error.take() {
             return Poll::Ready(Err(e));
         }
 
         // Drain all remaining ciphertext from rustls to the underlying stream
-        while this.tls.wants_write() {
-            match write_tls(&mut this.tls, &mut this.inner, cx) {
+        while self.tls.wants_write() {
+            match write_tls(&mut self.tls, &mut self.inner, cx) {
                 Poll::Ready(Ok(_)) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
         }
         // Also flush the underlying stream.
-        poll_flush_retry(&mut this.inner, cx)
+        poll_flush_retry(&mut self.inner, cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.write_shutdown = true;
-        if let Some(e) = this.pending_write_error.take() {
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write_shutdown = true;
+        if let Some(e) = self.pending_write_error.take() {
             return Poll::Ready(Err(e));
         }
-        this.tls.send_close_notify();
+        self.tls.send_close_notify();
 
         // Drain the close_notify
-        while this.tls.wants_write() {
-            match write_tls(&mut this.tls, &mut this.inner, cx) {
+        while self.tls.wants_write() {
+            match write_tls(&mut self.tls, &mut self.inner, cx) {
                 Poll::Ready(Ok(_)) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
         }
-        poll_shutdown_retry(&mut this.inner, cx)
+        poll_shutdown_retry(&mut self.inner, cx)
     }
 }
 
 /// Read ciphertext from the async stream into rustls.
-pub(super) fn read_tls<S: Read + Unpin>(
+pub(super) fn read_tls<S: PollRead>(
     tls: &mut rustls::ClientConnection,
     stream: &mut S,
     cx: &mut Context<'_>,
@@ -299,21 +272,21 @@ pub(super) fn read_tls<S: Read + Unpin>(
         pending: bool,
     }
 
-    impl<S: Read + Unpin> StdRead for AsyncReader<'_, '_, S> {
+    impl<S: PollRead> StdRead for AsyncReader<'_, '_, S> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let mut interrupted_retries = 0;
-            loop {
-                let mut read_buf = rt::ReadBuf::new(buf);
-                match Pin::new(&mut *self.stream).poll_read(self.cx, read_buf.unfilled()) {
-                    Poll::Ready(Ok(())) => return Ok(read_buf.filled().len()),
-                    Poll::Ready(Err(e))
-                        if e.kind() == io::ErrorKind::Interrupted
-                            && should_retry_interrupted(&mut interrupted_retries) => {}
-                    Poll::Ready(Err(e)) => return Err(e),
-                    Poll::Pending => {
-                        self.pending = true;
-                        return Err(io::ErrorKind::WouldBlock.into());
-                    }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let cap = buf.len();
+            match poll_retry_interrupted(|| self.stream.poll_read(self.cx, buf)) {
+                Poll::Ready(Ok(status)) => match validate_read_status(status, cap)? {
+                    ReadStatus::Bytes(n) => Ok(n),
+                    ReadStatus::Eof => Ok(0),
+                },
+                Poll::Ready(Err(e)) => Err(e),
+                Poll::Pending => {
+                    self.pending = true;
+                    Err(io::ErrorKind::WouldBlock.into())
                 }
             }
         }
@@ -351,19 +324,17 @@ impl<'a, 'b, S> AsyncWriter<'a, 'b, S> {
     }
 }
 
-impl<S: Write + Unpin> StdWrite for AsyncWriter<'_, '_, S> {
+impl<S: PollWrite> StdWrite for AsyncWriter<'_, '_, S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut interrupted_retries = 0;
-        loop {
-            match Pin::new(&mut *self.stream).poll_write(self.cx, buf) {
-                Poll::Ready(Err(e))
-                    if e.kind() == io::ErrorKind::Interrupted
-                        && should_retry_interrupted(&mut interrupted_retries) => {}
-                Poll::Ready(r) => return r,
-                Poll::Pending => {
-                    self.pending = true;
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match poll_retry_interrupted(|| self.stream.poll_write(self.cx, buf)) {
+            Poll::Ready(Ok(n)) => validate_write_len(n, buf.len()),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Pending => {
+                self.pending = true;
+                Err(io::ErrorKind::WouldBlock.into())
             }
         }
     }
@@ -380,7 +351,7 @@ impl<S: Write + Unpin> StdWrite for AsyncWriter<'_, '_, S> {
 }
 
 /// Write ciphertext from rustls to the async stream.
-pub(super) fn write_tls<S: Write + Unpin>(
+pub(super) fn write_tls<S: PollWrite>(
     tls: &mut rustls::ClientConnection,
     stream: &mut S,
     cx: &mut Context<'_>,

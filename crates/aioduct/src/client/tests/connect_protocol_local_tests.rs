@@ -3,6 +3,7 @@
 mod compio_tests {
     use crate::client::HttpEngineLocal;
     use crate::runtime::compio_rt::{CompioIo, CompioRuntime, TcpConnector};
+    use crate::runtime::hyper_io::HyperIo;
 
     /// Helper: build a `LocalMode` `HttpEngine` with default settings.
     fn make_local_engine() -> HttpEngineLocal<CompioRuntime, TcpConnector> {
@@ -68,7 +69,7 @@ mod compio_tests {
 
             // Spawn an h2 server on the server side
             compio_runtime::spawn(async move {
-                let io = CompioIo::new(server_tcp);
+                let io = HyperIo::new(CompioIo::new(server_tcp));
                 let builder = hyper::server::conn::http2::Builder::new(
                     crate::runtime::executor::completion_executor::<CompioRuntime>(),
                 );
@@ -145,7 +146,7 @@ mod compio_tests {
 
             // Spawn an h2 server
             compio_runtime::spawn(async move {
-                let io = CompioIo::new(server_tcp);
+                let io = HyperIo::new(CompioIo::new(server_tcp));
                 let builder = hyper::server::conn::http2::Builder::new(
                     crate::runtime::executor::completion_executor::<CompioRuntime>(),
                 );
@@ -186,7 +187,7 @@ mod compio_tests {
 
             // Spawn an h2 server
             compio_runtime::spawn(async move {
-                let io = CompioIo::new(server_tcp);
+                let io = HyperIo::new(CompioIo::new(server_tcp));
                 let builder = hyper::server::conn::http2::Builder::new(
                     crate::runtime::executor::completion_executor::<CompioRuntime>(),
                 );

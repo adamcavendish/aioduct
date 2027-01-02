@@ -32,9 +32,11 @@ async fn start_upstream() -> SocketAddr {
             );
             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(summary))))
         });
-        let io = Box::pin(aioduct::runtime::compio_rt::CompioIo::new(
-            compio_io::compat::AsyncStream::new(stream),
-        ));
+        let io = aioduct_example_support::hyper_io::HyperIo::new(
+            aioduct::runtime::compio_rt::CompioIo::new(Box::pin(
+                compio_io::compat::AsyncStream::new(stream),
+            )),
+        );
         http1::Builder::new()
             .serve_connection(io, service)
             .await
@@ -72,9 +74,11 @@ async fn start_broker(upstream: SocketAddr) -> SocketAddr {
                 Ok::<_, Infallible>(response)
             }
         });
-        let io = Box::pin(aioduct::runtime::compio_rt::CompioIo::new(
-            compio_io::compat::AsyncStream::new(stream),
-        ));
+        let io = aioduct_example_support::hyper_io::HyperIo::new(
+            aioduct::runtime::compio_rt::CompioIo::new(Box::pin(
+                compio_io::compat::AsyncStream::new(stream),
+            )),
+        );
         http1::Builder::new()
             .serve_connection(io, service)
             .await

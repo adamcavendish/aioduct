@@ -1,7 +1,6 @@
 #![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use std::io;
-use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes};
@@ -9,12 +8,17 @@ use futures_channel::oneshot;
 
 use crate::client::DynIoLocal;
 use crate::error::AioductError;
+use crate::io::{
+    PollRead, PollWrite, ReadStatus, empty_read_buf_error, total_io_slice_len,
+    validate_read_status, validate_write_len,
+};
 use crate::mode::{
     ExecutionMode, LocalMode, SendMode,
     sealed::{LocalUpgradeIo, SendUpgradeIo},
 };
 use crate::response::{Response, ResponseBody};
 use crate::runtime::RuntimePoll;
+use crate::runtime::hyper_io::HyperUpgradedIo;
 use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
 
 use super::managed::{ManagedIo, closed};
@@ -78,65 +82,85 @@ fn finish_upgrade_handoff<M: ExecutionMode>(
 pub(crate) struct SendIo(SendIoInner);
 
 enum SendIoInner {
-    Managed(ManagedIo<hyper::upgrade::Upgraded>),
-    Hyper(hyper::upgrade::Upgraded),
+    // TODO(#810): Replace `HyperUpgradedIo` variants once native `h1_transport`
+    // replaces `hyper::client::conn::http1` and `hyper::upgrade`.
+    Managed(ManagedIo<HyperUpgradedIo>),
+    Hyper(HyperUpgradedIo),
     H2(crate::h2_transport::H2UpgradeIo),
     #[cfg(all(feature = "http3", feature = "rustls"))]
     H3(crate::h3_transport::H3UpgradeIo),
 }
 
-impl hyper::rt::Read for SendIo {
+impl PollRead for SendIo {
     #[inline]
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().0 {
-            SendIoInner::Managed(io) => Pin::new(io).poll_read(cx, buf),
-            SendIoInner::Hyper(io) => Pin::new(io).poll_read(cx, buf),
-            SendIoInner::H2(io) => Pin::new(io).poll_read(cx, buf),
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        match &mut self.0 {
+            SendIoInner::Managed(io) => io.poll_read(cx, buf),
+            SendIoInner::Hyper(io) => io.poll_read(cx, buf),
+            SendIoInner::H2(io) => io.poll_read(cx, buf),
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            SendIoInner::H3(io) => Pin::new(io).poll_read(cx, buf),
+            SendIoInner::H3(io) => io.poll_read(cx, buf),
         }
     }
 }
 
-impl hyper::rt::Write for SendIo {
+impl PollWrite for SendIo {
     #[inline]
-    fn poll_write(
-        self: Pin<&mut Self>,
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match &mut self.0 {
+            SendIoInner::Managed(io) => io.poll_write(cx, buf),
+            SendIoInner::Hyper(io) => io.poll_write(cx, buf),
+            SendIoInner::H2(io) => io.poll_write(cx, buf),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            SendIoInner::H3(io) => io.poll_write(cx, buf),
+        }
+    }
+
+    #[inline]
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.0 {
+            SendIoInner::Managed(io) => io.poll_flush(cx),
+            SendIoInner::Hyper(io) => io.poll_flush(cx),
+            SendIoInner::H2(io) => io.poll_flush(cx),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            SendIoInner::H3(io) => io.poll_flush(cx),
+        }
+    }
+
+    #[inline]
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.0 {
+            SendIoInner::Managed(io) => io.poll_shutdown(cx),
+            SendIoInner::Hyper(io) => io.poll_shutdown(cx),
+            SendIoInner::H2(io) => io.poll_shutdown(cx),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            SendIoInner::H3(io) => io.poll_shutdown(cx),
+        }
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        match &self.0 {
+            SendIoInner::Managed(io) => io.is_write_vectored(),
+            SendIoInner::Hyper(io) => io.is_write_vectored(),
+            SendIoInner::H2(io) => io.is_write_vectored(),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            SendIoInner::H3(io) => io.is_write_vectored(),
+        }
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        match &mut self.get_mut().0 {
-            SendIoInner::Managed(io) => Pin::new(io).poll_write(cx, buf),
-            SendIoInner::Hyper(io) => Pin::new(io).poll_write(cx, buf),
-            SendIoInner::H2(io) => Pin::new(io).poll_write(cx, buf),
+        match &mut self.0 {
+            SendIoInner::Managed(io) => io.poll_write_vectored(cx, bufs),
+            SendIoInner::Hyper(io) => io.poll_write_vectored(cx, bufs),
+            SendIoInner::H2(io) => io.poll_write_vectored(cx, bufs),
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            SendIoInner::H3(io) => Pin::new(io).poll_write(cx, buf),
-        }
-    }
-
-    #[inline]
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().0 {
-            SendIoInner::Managed(io) => Pin::new(io).poll_flush(cx),
-            SendIoInner::Hyper(io) => Pin::new(io).poll_flush(cx),
-            SendIoInner::H2(io) => Pin::new(io).poll_flush(cx),
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            SendIoInner::H3(io) => Pin::new(io).poll_flush(cx),
-        }
-    }
-
-    #[inline]
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().0 {
-            SendIoInner::Managed(io) => Pin::new(io).poll_shutdown(cx),
-            SendIoInner::Hyper(io) => Pin::new(io).poll_shutdown(cx),
-            SendIoInner::H2(io) => Pin::new(io).poll_shutdown(cx),
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            SendIoInner::H3(io) => Pin::new(io).poll_shutdown(cx),
+            SendIoInner::H3(io) => io.poll_write_vectored(cx, bufs),
         }
     }
 }
@@ -144,7 +168,7 @@ impl hyper::rt::Write for SendIo {
 impl RawUpgraded<SendMode> {
     fn from_hyper(io: hyper::upgrade::Upgraded) -> Self {
         Self {
-            io: SendUpgradeIo(SendIo(SendIoInner::Hyper(io))),
+            io: SendUpgradeIo(SendIo(SendIoInner::Hyper(HyperUpgradedIo::new(io)))),
             close: None,
         }
     }
@@ -166,7 +190,7 @@ impl RawUpgraded<SendMode> {
 }
 
 pub(crate) struct PendingUpgradeSend {
-    ready: oneshot::Receiver<Result<ManagedIo<hyper::upgrade::Upgraded>, hyper::Error>>,
+    ready: oneshot::Receiver<Result<ManagedIo<HyperUpgradedIo>, hyper::Error>>,
     close: CloseOnDrop,
 }
 
@@ -186,7 +210,7 @@ impl PendingUpgradeSend {
         let task = group.track(async move {
             match upgrade.await {
                 Ok(upgraded) => {
-                    let (io, owner) = ManagedIo::new(upgraded);
+                    let (io, owner) = ManagedIo::new(HyperUpgradedIo::new(upgraded));
                     if send.send(Ok(io)).is_ok() {
                         owner.await;
                     }
@@ -214,7 +238,7 @@ impl PendingUpgradeSend {
 
     #[cfg(any(test, all(feature = "__fuzz", not(target_arch = "wasm32"))))]
     pub(super) fn from_parts_for_test(
-        ready: oneshot::Receiver<Result<ManagedIo<hyper::upgrade::Upgraded>, hyper::Error>>,
+        ready: oneshot::Receiver<Result<ManagedIo<HyperUpgradedIo>, hyper::Error>>,
         close: CloseOnDrop,
     ) -> Self {
         Self { ready, close }
@@ -230,6 +254,8 @@ impl Upgraded<SendMode> {
     }
 }
 
+// TODO(#810): Remove this conversion once native `h1_transport` replaces
+// `hyper::upgrade::Upgraded` and `hyper` is removed from production dependencies.
 impl From<hyper::upgrade::Upgraded> for Upgraded<SendMode> {
     fn from(inner: hyper::upgrade::Upgraded) -> Self {
         Self::new(inner)
@@ -265,10 +291,7 @@ pub struct LocalBufferedIo {
 }
 
 impl LocalBufferedIo {
-    pub(super) fn new<T: hyper::rt::Read + hyper::rt::Write + Unpin + 'static>(
-        io: T,
-        read_buf: Bytes,
-    ) -> Self {
+    pub(super) fn new<T: PollRead + PollWrite + Unpin + 'static>(io: T, read_buf: Bytes) -> Self {
         Self {
             io: DynIoLocal::new(io),
             // Drop any empty slice immediately so it never pins a larger HTTP/1 buffer.
@@ -281,45 +304,71 @@ impl LocalBufferedIo {
     }
 }
 
-impl hyper::rt::Read for LocalBufferedIo {
+impl PollRead for LocalBufferedIo {
     #[inline]
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
         if !self.read_buf.is_empty() {
-            let to_copy = self.read_buf.len().min(buf.remaining());
-            buf.put_slice(&self.read_buf[..to_copy]);
+            let to_copy = self.read_buf.len().min(buf.len());
+            buf[..to_copy].copy_from_slice(&self.read_buf[..to_copy]);
             if to_copy == self.read_buf.len() {
                 self.read_buf = Bytes::new();
             } else {
                 Buf::advance(&mut self.read_buf, to_copy);
             }
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(ReadStatus::Bytes(to_copy)));
         }
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        let cap = buf.len();
+        match self.io.poll_read(cx, buf) {
+            Poll::Ready(Ok(status)) => Poll::Ready(validate_read_status(status, cap)),
+            other => other,
+        }
     }
 }
 
-impl hyper::rt::Write for LocalBufferedIo {
+impl PollWrite for LocalBufferedIo {
     #[inline]
-    fn poll_write(
-        mut self: Pin<&mut Self>,
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match self.io.poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, buf.len())),
+            other => other,
+        }
+    }
+
+    #[inline]
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.poll_flush(cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.poll_shutdown(cx)
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
-    }
-
-    #[inline]
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    #[inline]
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        let offered = total_io_slice_len(bufs);
+        if offered == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        match self.io.poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, offered)),
+            other => other,
+        }
     }
 }
 
@@ -327,69 +376,90 @@ pub(crate) struct LocalIo(LocalIoInner);
 
 enum LocalIoInner {
     Managed(ManagedIo<LocalBufferedIo>),
-    Hyper(hyper::upgrade::Upgraded),
+    // TODO(#810): Remove once native `h1_transport` replaces `hyper::upgrade`.
+    Hyper(HyperUpgradedIo),
     Buffered(LocalBufferedIo),
     H2(crate::h2_transport::H2UpgradeIo),
     #[cfg(all(feature = "http3", feature = "rustls"))]
     H3(crate::h3_transport::H3UpgradeIo),
 }
 
-impl hyper::rt::Read for LocalIo {
+impl PollRead for LocalIo {
     #[inline]
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().0 {
-            LocalIoInner::Managed(io) => Pin::new(io).poll_read(cx, buf),
-            LocalIoInner::Hyper(io) => Pin::new(io).poll_read(cx, buf),
-            LocalIoInner::Buffered(io) => Pin::new(io).poll_read(cx, buf),
-            LocalIoInner::H2(io) => Pin::new(io).poll_read(cx, buf),
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        match &mut self.0 {
+            LocalIoInner::Managed(io) => io.poll_read(cx, buf),
+            LocalIoInner::Hyper(io) => io.poll_read(cx, buf),
+            LocalIoInner::Buffered(io) => io.poll_read(cx, buf),
+            LocalIoInner::H2(io) => io.poll_read(cx, buf),
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            LocalIoInner::H3(io) => Pin::new(io).poll_read(cx, buf),
+            LocalIoInner::H3(io) => io.poll_read(cx, buf),
         }
     }
 }
 
-impl hyper::rt::Write for LocalIo {
+impl PollWrite for LocalIo {
     #[inline]
-    fn poll_write(
-        self: Pin<&mut Self>,
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match &mut self.0 {
+            LocalIoInner::Managed(io) => io.poll_write(cx, buf),
+            LocalIoInner::Hyper(io) => io.poll_write(cx, buf),
+            LocalIoInner::Buffered(io) => io.poll_write(cx, buf),
+            LocalIoInner::H2(io) => io.poll_write(cx, buf),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            LocalIoInner::H3(io) => io.poll_write(cx, buf),
+        }
+    }
+
+    #[inline]
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.0 {
+            LocalIoInner::Managed(io) => io.poll_flush(cx),
+            LocalIoInner::Hyper(io) => io.poll_flush(cx),
+            LocalIoInner::Buffered(io) => io.poll_flush(cx),
+            LocalIoInner::H2(io) => io.poll_flush(cx),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            LocalIoInner::H3(io) => io.poll_flush(cx),
+        }
+    }
+
+    #[inline]
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.0 {
+            LocalIoInner::Managed(io) => io.poll_shutdown(cx),
+            LocalIoInner::Hyper(io) => io.poll_shutdown(cx),
+            LocalIoInner::Buffered(io) => io.poll_shutdown(cx),
+            LocalIoInner::H2(io) => io.poll_shutdown(cx),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            LocalIoInner::H3(io) => io.poll_shutdown(cx),
+        }
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        match &self.0 {
+            LocalIoInner::Managed(io) => io.is_write_vectored(),
+            LocalIoInner::Hyper(io) => io.is_write_vectored(),
+            LocalIoInner::Buffered(io) => io.is_write_vectored(),
+            LocalIoInner::H2(io) => io.is_write_vectored(),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            LocalIoInner::H3(io) => io.is_write_vectored(),
+        }
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        match &mut self.get_mut().0 {
-            LocalIoInner::Managed(io) => Pin::new(io).poll_write(cx, buf),
-            LocalIoInner::Hyper(io) => Pin::new(io).poll_write(cx, buf),
-            LocalIoInner::Buffered(io) => Pin::new(io).poll_write(cx, buf),
-            LocalIoInner::H2(io) => Pin::new(io).poll_write(cx, buf),
+        match &mut self.0 {
+            LocalIoInner::Managed(io) => io.poll_write_vectored(cx, bufs),
+            LocalIoInner::Hyper(io) => io.poll_write_vectored(cx, bufs),
+            LocalIoInner::Buffered(io) => io.poll_write_vectored(cx, bufs),
+            LocalIoInner::H2(io) => io.poll_write_vectored(cx, bufs),
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            LocalIoInner::H3(io) => Pin::new(io).poll_write(cx, buf),
-        }
-    }
-
-    #[inline]
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().0 {
-            LocalIoInner::Managed(io) => Pin::new(io).poll_flush(cx),
-            LocalIoInner::Hyper(io) => Pin::new(io).poll_flush(cx),
-            LocalIoInner::Buffered(io) => Pin::new(io).poll_flush(cx),
-            LocalIoInner::H2(io) => Pin::new(io).poll_flush(cx),
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            LocalIoInner::H3(io) => Pin::new(io).poll_flush(cx),
-        }
-    }
-
-    #[inline]
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().0 {
-            LocalIoInner::Managed(io) => Pin::new(io).poll_shutdown(cx),
-            LocalIoInner::Hyper(io) => Pin::new(io).poll_shutdown(cx),
-            LocalIoInner::Buffered(io) => Pin::new(io).poll_shutdown(cx),
-            LocalIoInner::H2(io) => Pin::new(io).poll_shutdown(cx),
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            LocalIoInner::H3(io) => Pin::new(io).poll_shutdown(cx),
+            LocalIoInner::H3(io) => io.poll_write_vectored(cx, bufs),
         }
     }
 }
@@ -404,7 +474,7 @@ impl RawUpgraded<LocalMode> {
 
     fn from_hyper(io: hyper::upgrade::Upgraded) -> Self {
         Self {
-            io: LocalUpgradeIo(LocalIo(LocalIoInner::Hyper(io))),
+            io: LocalUpgradeIo(LocalIo(LocalIoInner::Hyper(HyperUpgradedIo::new(io)))),
             close: None,
         }
     }
@@ -424,10 +494,7 @@ impl RawUpgraded<LocalMode> {
         }
     }
 
-    pub(super) fn new<T: hyper::rt::Read + hyper::rt::Write + Unpin + 'static>(
-        io: T,
-        read_buf: Bytes,
-    ) -> Self {
+    pub(super) fn new<T: PollRead + PollWrite + Unpin + 'static>(io: T, read_buf: Bytes) -> Self {
         Self {
             io: LocalUpgradeIo(LocalIo(LocalIoInner::Buffered(LocalBufferedIo::new(
                 io, read_buf,
@@ -439,10 +506,7 @@ impl RawUpgraded<LocalMode> {
 
 #[cfg(test)]
 impl Upgraded<LocalMode> {
-    fn new_local<T: hyper::rt::Read + hyper::rt::Write + Unpin + 'static>(
-        io: T,
-        read_buf: Bytes,
-    ) -> Self {
+    fn new_local<T: PollRead + PollWrite + Unpin + 'static>(io: T, read_buf: Bytes) -> Self {
         Self {
             inner: RawUpgraded::<LocalMode>::new(io, read_buf),
             continuation: None,

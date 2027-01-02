@@ -31,7 +31,7 @@ where
             let (stream, _) = listener.accept().await.unwrap();
             let handler = handler.clone();
             tokio::spawn(async move {
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let _ = http1::Builder::new()
                     .serve_connection(io, service_fn(handler))
                     .await;

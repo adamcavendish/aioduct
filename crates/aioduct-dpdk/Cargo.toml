@@ -18,6 +18,7 @@ probe = [
     "dep:aioduct-test-server",
     "dep:http-body",
     "dep:http-body-util",
+    "dep:hyper",
     "dep:rustls",
     "dep:tokio",
     "dep:tokio-rustls",
@@ -39,7 +40,7 @@ futures-util.workspace = true
 http.workspace = true
 http-body = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-hyper.workspace = true
+hyper = { workspace = true, optional = true }
 libc.workspace = true
 parking_lot.workspace = true
 rustls = { workspace = true, features = ["std"], optional = true }

@@ -18,7 +18,6 @@ use http::header::{
     USER_AGENT,
 };
 use http::uri::{Authority, Scheme};
-use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::address_family::AddressFamily;
 use crate::auto_tune::AutoTuneConfig;
@@ -30,6 +29,7 @@ use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeAction, H2cProbeKey};
 use crate::hsts::HstsStore;
 use crate::http2::Http2Config;
+use crate::io::{PollRead, PollWrite, ReadStatus};
 use crate::message_signatures::MessageSignatureConfig;
 use crate::mode::{EngineMode, LocalMode, SendMode};
 use crate::netrc::Netrc;
@@ -55,26 +55,22 @@ use super::{BuildEngineMode, HttpEngine, HttpEngineBuilder};
 
 struct NoopStream;
 
-impl Read for NoopStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        _: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for NoopStream {
+    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
         unreachable!("NoopStream is never read")
     }
 }
 
-impl Write for NoopStream {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+impl PollWrite for NoopStream {
+    fn poll_write(&mut self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
         unreachable!("NoopStream is never written")
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         unreachable!("NoopStream is never flushed")
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         unreachable!("NoopStream is never shut down")
     }
 }

@@ -14,13 +14,13 @@ use std::time::Duration;
 
 use aioduct::RuntimeCompletion;
 use aioduct::body::StreamingBody;
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct_test_server::ConnectionCounter;
 use bytes::Bytes;
 use futures_channel::oneshot as futures_oneshot;
 use futures_util::future::{Either, select};
 use http::StatusCode;
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use hyper::rt::{Read as HyperRead, ReadBuf, Write as HyperWrite};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -304,29 +304,27 @@ impl ScriptedPeer {
     }
 }
 
-async fn read_exact_hyper<I: HyperRead + Unpin>(io: &mut I, len: usize) -> io::Result<Vec<u8>> {
+async fn read_exact_poll<I: PollRead>(io: &mut I, len: usize) -> io::Result<Vec<u8>> {
     let mut out = vec![0_u8; len];
     let mut filled = 0_usize;
     while filled < len {
-        let mut buf = ReadBuf::new(&mut out[filled..]);
-        let before = buf.filled().len();
-        poll_fn(|cx| Pin::new(&mut *io).poll_read(cx, buf.unfilled())).await?;
-        let n = buf.filled().len() - before;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("unexpected EOF after {filled}/{len} tunnel bytes"),
-            ));
+        match poll_fn(|cx| io.poll_read(cx, &mut out[filled..])).await? {
+            ReadStatus::Bytes(n) => filled += n,
+            ReadStatus::Eof => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("unexpected EOF after {filled}/{len} tunnel bytes"),
+                ));
+            }
         }
-        filled += n;
     }
     Ok(out)
 }
 
-async fn write_all_hyper<I: HyperWrite + Unpin>(io: &mut I, data: &[u8]) -> io::Result<()> {
+async fn write_all_poll<I: PollWrite>(io: &mut I, data: &[u8]) -> io::Result<()> {
     let mut written = 0_usize;
     while written < data.len() {
-        let n = poll_fn(|cx| Pin::new(&mut *io).poll_write(cx, &data[written..])).await?;
+        let n = poll_fn(|cx| io.poll_write(cx, &data[written..])).await?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -335,7 +333,7 @@ async fn write_all_hyper<I: HyperWrite + Unpin>(io: &mut I, data: &[u8]) -> io::
         }
         written += n;
     }
-    poll_fn(|cx| Pin::new(&mut *io).poll_flush(cx)).await
+    poll_fn(|cx| io.poll_flush(cx)).await
 }
 
 /// Streaming upload body that yields one initial chunk and then stays pending
@@ -540,28 +538,27 @@ macro_rules! http1_wire_baselines_contract {
         mod $name {
             mod core {
                 use std::future::poll_fn;
-                use std::pin::Pin;
                 use std::sync::Arc;
                 use std::sync::atomic::{AtomicUsize, Ordering};
                 use std::time::Duration;
 
                 use aioduct::$client as Client;
                 use aioduct::AioductError;
+                use aioduct::io::PollWrite;
                 use aioduct::runtime::$runtime;
                 use bytes::Bytes;
                 use futures_util::future::{Either, select};
                 use http::header::{CONNECTION, EXPECT, HOST, HeaderValue, LINK, UPGRADE};
                 use http::{Method, Request, StatusCode, Version};
                 use http_body_util::{BodyExt, Empty};
-                use hyper::rt::Write as HyperWrite;
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
                 use super::super::super::{
                     FirstChunkThenPendingBody, IO_TIMEOUT, OnceSlot, RuntimeCompletion,
                     ScriptedPeer, WireRecorder, assert_ok_body, drain_until_eof, futures_oneshot,
-                    parse_content_length_from_head, read_exact_body, read_exact_hyper,
+                    parse_content_length_from_head, read_exact_body, read_exact_poll,
                     read_request_head, recv_with_timeout, reset_tcp_stream, serve_keepalive_loop,
-                    wait_until, write_all_hyper,
+                    wait_until, write_all_poll,
                 };
 
                 // ── 1. HTTP/1.0 wire baselines ───────────────────────────────
@@ -1183,18 +1180,16 @@ macro_rules! http1_wire_baselines_contract {
                         assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
 
                         let mut tunnel = resp.upgrade().await.unwrap();
-                        let coalesced = read_exact_hyper(&mut tunnel, 15).await.unwrap();
+                        let coalesced = read_exact_poll(&mut tunnel, 15).await.unwrap();
                         assert_eq!(coalesced, b"COALESCED-HELLO");
 
-                        write_all_hyper(&mut tunnel, b"PING-FROM-CLIENT")
+                        write_all_poll(&mut tunnel, b"PING-FROM-CLIENT")
                             .await
                             .unwrap();
-                        let pong = read_exact_hyper(&mut tunnel, 16).await.unwrap();
+                        let pong = read_exact_poll(&mut tunnel, 16).await.unwrap();
                         assert_eq!(pong, b"PONG-FROM-SERVER");
 
-                        poll_fn(|cx| Pin::new(&mut tunnel).poll_shutdown(cx))
-                            .await
-                            .unwrap();
+                        poll_fn(|cx| tunnel.poll_shutdown(cx)).await.unwrap();
                         drop(tunnel);
 
                         let saw_clean_eof =

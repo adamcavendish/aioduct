@@ -15,6 +15,7 @@ use aioduct::__fuzz::chunk_download::{
 use aioduct::chunk_download::{ChunkDownload, ChunkEngineProvider, ChunkSink};
 use aioduct::client::{HttpEngine, HttpEngineBuilder};
 use aioduct::error::{AioductError, ChunkDownloadError};
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::mode::{
     ChunkDownloadMode, ChunkParallelMode, ChunkSinkMode, ExecutionMode, LocalMode, SendMode,
 };
@@ -25,7 +26,6 @@ use aioduct::runtime::{
 };
 use bytes::Bytes;
 use http_body::{Body, SizeHint};
-use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::oracle::parse_range_header;
 use crate::runtime::*;
@@ -68,39 +68,31 @@ impl<S> FuzzTcpTransport<S> {
     }
 }
 
-impl<S: Read + Unpin> Read for FuzzTcpTransport<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+impl<S: PollRead> PollRead for FuzzTcpTransport<S> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        self.stream.poll_read(cx, buf)
     }
 }
 
-impl<S: Write + Unpin> Write for FuzzTcpTransport<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+impl<S: PollWrite> PollWrite for FuzzTcpTransport<S> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.stream.poll_write(cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream.poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream.poll_shutdown(cx)
     }
 
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
+        &mut self,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+        self.stream.poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -307,12 +299,14 @@ impl FuzzRangeStubStream {
     }
 }
 
-impl Read for FuzzRangeStubStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for FuzzRangeStubStream {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PollRead::poll_read requires a non-empty buffer",
+            )));
+        }
         if self.resp_buf.is_empty() {
             self.read_waker = Some(cx.waker().clone());
             return Poll::Pending;
@@ -323,22 +317,22 @@ impl Read for FuzzRangeStubStream {
             return Poll::Pending;
         }
         let remaining = &self.resp_buf[self.resp_offset..];
-        let n = remaining
-            .len()
-            .min(buf.remaining())
-            .min(self.read_chunk_cap);
-        buf.put_slice(&remaining[..n]);
+        if remaining.is_empty() {
+            self.read_waker = None;
+            return Poll::Ready(Ok(ReadStatus::Eof));
+        }
+        let n = remaining.len().min(buf.len()).min(self.read_chunk_cap);
+        buf[..n].copy_from_slice(&remaining[..n]);
         self.resp_offset += n;
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(ReadStatus::Bytes(n)))
     }
 }
 
-impl Write for FuzzRangeStubStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for FuzzRangeStubStream {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         self.req_buf.extend_from_slice(buf);
         if self.resp_buf.is_empty() && self.req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
             let resp = self
@@ -354,11 +348,11 @@ impl Write for FuzzRangeStubStream {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }

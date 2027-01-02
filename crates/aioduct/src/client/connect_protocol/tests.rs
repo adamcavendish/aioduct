@@ -48,54 +48,57 @@ fn tls_feature_missing_error_explains_missing_rustls_feature() {
 #[cfg(feature = "rustls")]
 pub(super) mod tls {
     use std::io;
-    use std::pin::{Pin, pin};
+    use std::pin::pin;
     use std::slice;
     use std::task::{Context, Poll, Waker};
 
     use hyper::client::conn::http1;
-    use hyper::rt::{Read, ReadBufCursor, Write};
     use rcgen::generate_simple_self_signed;
     use rustls::pki_types::{PrivateKeyDer, ServerName};
     use rustls::{ClientConnection, ServerConfig, ServerConnection};
 
     use crate::body::BoxBodyLocal;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
+    use crate::runtime::hyper_io::HyperIo;
     use crate::tls::crypto_provider;
 
     use super::*;
 
     struct PendingIo;
 
-    impl Read for PendingIo {
+    impl PollRead for PendingIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            _buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             Poll::Pending
         }
     }
 
-    impl Write for PendingIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for PendingIo {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
             Poll::Pending
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Pending
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Pending
         }
     }
 
     fn make_local_h1_pooled() -> PooledConnection<BoxBodyLocal> {
         let mut cx = Context::from_waker(Waker::noop());
-        let mut handshake = pin!(http1::handshake::<_, BoxBodyLocal>(PendingIo));
+        let mut handshake = pin!(http1::handshake::<_, BoxBodyLocal>(HyperIo::new(PendingIo)));
         let Poll::Ready(Ok((sender, _conn))) = handshake.as_mut().poll(&mut cx) else {
             panic!("http1 handshake on PendingIo should complete synchronously");
         };

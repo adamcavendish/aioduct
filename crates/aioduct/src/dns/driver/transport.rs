@@ -7,7 +7,6 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::SystemTime;
 
@@ -30,39 +29,47 @@ use crate::dns::mdns::{
 use crate::dns::proto::doh::DohExchangeReply;
 pub(super) use crate::dns::proto::framed::FramedDnsQuery;
 use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame};
+use crate::io::{
+    MAX_EINTR_RETRIES, PollRead, PollWrite, ReadStatus, empty_read_buf_error,
+    poll_retry_interrupted, read_status_from_len, total_io_slice_len, validate_read_status,
+    validate_write_len,
+};
 
 /// Maximum UDP datagram receive buffer capacity in octets (covers EDNS0 replies
 /// up to 4096 bytes while keeping per-exchange allocations bounded).
 pub(super) const UDP_RECV_BUF_LEN: usize = 4096;
 
-/// Safe `hyper::rt::Read` + `hyper::rt::Write` TCP stream wrapper over
+/// Safe [`PollRead`] + [`PollWrite`] TCP stream wrapper over
 /// `async_io::Async<std::net::TcpStream>` for custom `RuntimeCompletion`
 /// runtimes.
 pub(super) struct AsyncIoTcpStream(async_io::Async<std::net::TcpStream>);
 
-impl hyper::rt::Read for AsyncIoTcpStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        crate::runtime::read_buf::poll_initialized(buf, |dst| {
-            if dst.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            loop {
-                match io::Read::read(&mut self.0.get_ref(), dst) {
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                    res => return Poll::Ready(res),
+impl PollRead for AsyncIoTcpStream {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
+        let cap = buf.len();
+        let mut retries = 0usize;
+        loop {
+            match io::Read::read(&mut self.0.get_ref(), buf) {
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        && retries + 1 < MAX_EINTR_RETRIES =>
+                {
+                    retries += 1;
+                    continue;
                 }
-                match self.0.poll_readable(cx) {
-                    Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                    Poll::Pending => return Poll::Pending,
-                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Ok(n) => return Poll::Ready(read_status_from_len(n, cap)),
+                Err(err) => return Poll::Ready(Err(err)),
             }
-        })
+            match self.0.poll_readable(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
     }
 }
 
@@ -70,14 +77,26 @@ impl AsyncIoTcpStream {
     fn poll_write_op(
         &self,
         cx: &mut Context<'_>,
+        offered: usize,
         mut write_once: impl FnMut(&mut &std::net::TcpStream) -> io::Result<usize>,
     ) -> Poll<io::Result<usize>> {
+        if offered == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let mut retries = 0usize;
         loop {
             let mut stream = self.0.get_ref();
             match write_once(&mut stream) {
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        && retries + 1 < MAX_EINTR_RETRIES =>
+                {
+                    retries += 1;
+                    continue;
+                }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                res => return Poll::Ready(res),
+                Ok(n) => return Poll::Ready(validate_write_len(n, offered)),
+                Err(err) => return Poll::Ready(Err(err)),
             }
             match self.0.poll_writable(cx) {
                 Poll::Ready(Ok(())) => {}
@@ -88,33 +107,34 @@ impl AsyncIoTcpStream {
     }
 }
 
-impl hyper::rt::Write for AsyncIoTcpStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.poll_write_op(cx, |stream| io::Write::write(stream, buf))
+impl PollWrite for AsyncIoTcpStream {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_write_op(cx, buf.len(), |stream| io::Write::write(stream, buf))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(io::Write::flush(&mut self.0.get_ref()))
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| Poll::Ready(io::Write::flush(&mut self.0.get_ref())))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.0.get_ref().shutdown(std::net::Shutdown::Write) {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(err) if err.kind() == io::ErrorKind::NotConnected => Poll::Ready(Ok(())),
-            Err(err) => Poll::Ready(Err(err)),
-        }
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(
+            || match self.0.get_ref().shutdown(std::net::Shutdown::Write) {
+                Ok(()) => Poll::Ready(Ok(())),
+                Err(err) if err.kind() == io::ErrorKind::NotConnected => Poll::Ready(Ok(())),
+                Err(err) => Poll::Ready(Err(err)),
+            },
+        )
     }
 
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        &mut self,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.poll_write_op(cx, |stream| io::Write::write_vectored(stream, bufs))
+        let offered = total_io_slice_len(bufs);
+        self.poll_write_op(cx, offered, |stream| {
+            io::Write::write_vectored(stream, bufs)
+        })
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -159,7 +179,7 @@ pub(super) trait DnsTransport: 'static {
     type Sleep: Future<Output = ()>;
     /// Runtime-native TCP stream adapter for stream DNS transports (TCP, DoT,
     /// DoH).
-    type TcpStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static;
+    type TcpStream: PollRead + PollWrite + Unpin + 'static;
 
     /// Return the current monotonic timestamp on this transport's clock.
     ///
@@ -442,7 +462,7 @@ fn zero_length_frame_error() -> DnsError {
 }
 
 /// Execute one 2-byte length-prefixed DNS exchange over any poll-based
-/// `hyper::rt::Read + hyper::rt::Write` stream (`TokioIo`, `SmolIo`,
+/// [`PollRead`] + [`PollWrite`] stream (`TokioIo`, `SmolIo`, `CompioIo`,
 /// `AsyncIoTcpStream`, or `TlsStream` for DoT).
 ///
 /// Writes the 2-byte length prefix and DNS query payload in a single contiguous
@@ -454,12 +474,12 @@ pub(super) async fn framed_dns_exchange<S>(
     query: &FramedDnsQuery,
 ) -> Result<Vec<u8>, DnsError>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin,
+    S: PollRead + PollWrite,
 {
-    write_all_hyper(stream, query.as_bytes())
+    write_all_poll(stream, query.as_bytes())
         .await
         .map_err(map_io_error)?;
-    flush_hyper(stream).await.map_err(map_io_error)?;
+    flush_poll(stream).await.map_err(map_io_error)?;
 
     let mut wire = Vec::new();
     let mut filled = 0usize;
@@ -476,74 +496,48 @@ where
                 if wire.len() < target {
                     wire.resize(target, 0);
                 }
-                let n = read_some_hyper(stream, &mut wire[filled..target])
+                match read_some_poll(stream, &mut wire[filled..target])
                     .await
-                    .map_err(map_read_error)?;
-                if n == 0 {
-                    return Err(DnsError::UnexpectedEof);
+                    .map_err(map_read_error)?
+                {
+                    ReadStatus::Eof => return Err(DnsError::UnexpectedEof),
+                    ReadStatus::Bytes(n) => filled += n,
                 }
-                filled += n;
             }
         }
     }
 }
 
-async fn write_all_hyper<S>(stream: &mut S, buf: &[u8]) -> io::Result<()>
+async fn write_all_poll<S>(stream: &mut S, buf: &[u8]) -> io::Result<()>
 where
-    S: hyper::rt::Write + Unpin,
+    S: PollWrite,
 {
     let mut written = 0usize;
     while let Some(remaining) = buf.get(written..) {
         if remaining.is_empty() {
             break;
         }
-        match poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, remaining)).await {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write complete DNS stream frame",
-                ));
-            }
-            Ok(n) => written += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
+        let offered = remaining.len();
+        let n = poll_fn(|cx| poll_retry_interrupted(|| stream.poll_write(cx, remaining))).await?;
+        written += validate_write_len(n, offered)?;
     }
     Ok(())
 }
 
-async fn flush_hyper<S>(stream: &mut S) -> io::Result<()>
+async fn flush_poll<S>(stream: &mut S) -> io::Result<()>
 where
-    S: hyper::rt::Write + Unpin,
+    S: PollWrite,
 {
-    loop {
-        match poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
+    poll_fn(|cx| poll_retry_interrupted(|| stream.poll_flush(cx))).await
 }
 
-async fn read_some_hyper<S>(stream: &mut S, buf: &mut [u8]) -> io::Result<usize>
+async fn read_some_poll<S>(stream: &mut S, buf: &mut [u8]) -> io::Result<ReadStatus>
 where
-    S: hyper::rt::Read + Unpin,
+    S: PollRead,
 {
-    loop {
-        let res = poll_fn(|cx| {
-            let mut rbuf = hyper::rt::ReadBuf::new(buf);
-            match Pin::new(&mut *stream).poll_read(cx, rbuf.unfilled()) {
-                Poll::Ready(Ok(())) => Poll::Ready(Ok(rbuf.filled().len())),
-                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                Poll::Pending => Poll::Pending,
-            }
-        })
-        .await;
-        match res {
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            other => return other,
-        }
-    }
+    let cap = buf.len();
+    let status = poll_fn(|cx| poll_retry_interrupted(|| stream.poll_read(cx, buf))).await?;
+    validate_read_status(status, cap)
 }
 
 /// Bind an unconnected ephemeral UDP socket configured for RFC 6762 §5.1
@@ -883,14 +877,14 @@ impl DnsTransport for SmolTransport {
             .await
             .map_err(map_connect_error)?;
         let _ = stream.set_nodelay(true);
-        let mut io = crate::runtime::smol_rt::SmolIo::new(stream);
+        let mut io = crate::runtime::smol_rt::SmolIo::new_vectored(stream);
         framed_dns_exchange(&mut io, &query).await
     }
 
     async fn tcp_connect(server: SocketAddr) -> io::Result<Self::TcpStream> {
         let stream = smol::net::TcpStream::connect(server).await?;
         let _ = stream.set_nodelay(true);
-        Ok(crate::runtime::smol_rt::SmolIo::new(stream))
+        Ok(crate::runtime::smol_rt::SmolIo::new_vectored(stream))
     }
 
     fn pooled_tcp_exchange(
@@ -1087,7 +1081,7 @@ impl DnsTransport for CompioTransport {
         let stream = compio_net::TcpStream::connect(server).await?;
         let _ = stream.set_nodelay(true);
         let poll_fd = stream.into_poll_fd()?;
-        Ok(crate::runtime::compio_rt::CompioIo::new(poll_fd))
+        Ok(crate::runtime::compio_rt::CompioIo::new_vectored(poll_fd))
     }
 
     fn pooled_tcp_exchange(
@@ -2592,11 +2586,9 @@ mod tests {
 
     #[cfg(any(feature = "dot", feature = "doh"))]
     #[test]
-    fn async_io_tcp_stream_supports_hyper_read_write_vectored_flush_and_shutdown() {
+    fn async_io_tcp_stream_supports_poll_read_write_vectored_flush_and_shutdown() {
         use std::future::poll_fn;
         use std::io::{IoSlice, Read as _, Write as _};
-
-        use hyper::rt::{Read as HyperRead, ReadBuf, Write as HyperWrite};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2616,16 +2608,14 @@ mod tests {
             let mut stream = TestAsyncIoTransport::tcp_connect(addr).await.unwrap();
             assert!(stream.is_write_vectored());
 
-            // Zero-byte poll_read returns Ready(Ok(())) without touching the OS socket.
-            let mut empty = [];
-            let mut empty_rbuf = ReadBuf::new(&mut empty);
-            poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, empty_rbuf.unfilled()))
+            // Zero-byte poll_read returns Ready(Err(InvalidInput)) without touching the OS socket.
+            let empty_err = poll_fn(|cx| stream.poll_read(cx, &mut []))
                 .await
-                .unwrap();
-            assert!(empty_rbuf.filled().is_empty());
+                .unwrap_err();
+            assert_eq!(empty_err.kind(), io::ErrorKind::InvalidInput);
 
             // Single write
-            let n1 = poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, b"hello-"))
+            let n1 = poll_fn(|cx| stream.poll_write(cx, b"hello-"))
                 .await
                 .unwrap();
             assert_eq!(n1, 6);
@@ -2635,41 +2625,35 @@ mod tests {
             let mut written = 0usize;
             while written < 9 {
                 let n = if written == 0 {
-                    poll_fn(|cx| Pin::new(&mut stream).poll_write_vectored(cx, &slices))
+                    poll_fn(|cx| stream.poll_write_vectored(cx, &slices))
                         .await
                         .unwrap()
                 } else {
-                    poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, &b"vectored!"[written..]))
+                    poll_fn(|cx| stream.poll_write(cx, &b"vectored!"[written..]))
                         .await
                         .unwrap()
                 };
                 written += n;
             }
-            poll_fn(|cx| Pin::new(&mut stream).poll_flush(cx))
-                .await
-                .unwrap();
-            poll_fn(|cx| Pin::new(&mut stream).poll_shutdown(cx))
-                .await
-                .unwrap();
+            poll_fn(|cx| stream.poll_flush(cx)).await.unwrap();
+            poll_fn(|cx| stream.poll_shutdown(cx)).await.unwrap();
 
             // Read peer reply until EOF
             let mut received = Vec::new();
             loop {
                 let mut storage = [0u8; 32];
-                let mut rbuf = ReadBuf::new(&mut storage);
-                poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, rbuf.unfilled()))
+                match poll_fn(|cx| stream.poll_read(cx, &mut storage))
                     .await
-                    .unwrap();
-                let filled = rbuf.filled();
-                if filled.is_empty() {
-                    break;
+                    .unwrap()
+                {
+                    ReadStatus::Eof => break,
+                    ReadStatus::Bytes(n) => received.extend_from_slice(&storage[..n]),
                 }
-                received.extend_from_slice(filled);
             }
             assert_eq!(received, b"world-reply");
 
             // Second shutdown after peer closed exercises already-closed/NotConnected handling.
-            let _ = poll_fn(|cx| Pin::new(&mut stream).poll_shutdown(cx)).await;
+            let _ = poll_fn(|cx| stream.poll_shutdown(cx)).await;
         });
         peer.join().unwrap();
     }
@@ -2680,8 +2664,6 @@ mod tests {
         use std::future::poll_fn;
         use std::io::{IoSlice, Read as _};
         use std::sync::mpsc;
-
-        use hyper::rt::Write as HyperWrite;
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         // Set SO_RCVBUF on the listening socket before SYN/SYN-ACK so TCP
@@ -2728,14 +2710,14 @@ mod tests {
                 while offset < payload.len() {
                     let res = poll_fn(|cx| {
                         let poll = if round % 2 == 0 {
-                            Pin::new(&mut stream).poll_write(cx, &payload[offset..])
+                            stream.poll_write(cx, &payload[offset..])
                         } else {
                             let mid = offset + ((payload.len() - offset) / 2).max(1);
                             let slices = [
                                 IoSlice::new(&payload[offset..mid]),
                                 IoSlice::new(&payload[mid..]),
                             ];
-                            Pin::new(&mut stream).poll_write_vectored(cx, &slices)
+                            stream.poll_write_vectored(cx, &slices)
                         };
                         if poll.is_pending() && !signaled {
                             signaled = true;
@@ -2755,9 +2737,7 @@ mod tests {
             if !signaled {
                 let _ = drain_tx.send(());
             }
-            poll_fn(|cx| Pin::new(&mut stream).poll_shutdown(cx))
-                .await
-                .unwrap();
+            poll_fn(|cx| stream.poll_shutdown(cx)).await.unwrap();
         });
         let received = peer.join().unwrap();
         assert!(
@@ -2767,7 +2747,7 @@ mod tests {
         assert_eq!(received, total_written);
     }
 
-    struct ScriptedHyperStream {
+    struct ScriptedPollStream {
         read_chunks: std::collections::VecDeque<io::Result<Vec<u8>>>,
         write_results: std::collections::VecDeque<io::Result<usize>>,
         flush_results: std::collections::VecDeque<io::Result<()>>,
@@ -2776,7 +2756,7 @@ mod tests {
         flush_calls: usize,
     }
 
-    impl ScriptedHyperStream {
+    impl ScriptedPollStream {
         fn new(read_chunks: impl IntoIterator<Item = io::Result<Vec<u8>>>) -> Self {
             Self {
                 read_chunks: read_chunks.into_iter().collect(),
@@ -2797,33 +2777,33 @@ mod tests {
         }
     }
 
-    impl hyper::rt::Read for ScriptedHyperStream {
+    impl PollRead for ScriptedPollStream {
         fn poll_read(
-            mut self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            mut buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             match self.read_chunks.pop_front() {
+                Some(Ok(chunk)) if chunk.is_empty() => Poll::Ready(Ok(ReadStatus::Eof)),
                 Some(Ok(chunk)) => {
-                    let n = chunk.len().min(buf.remaining());
-                    buf.put_slice(&chunk[..n]);
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
                     if n < chunk.len() {
                         self.read_chunks.push_front(Ok(chunk[n..].to_vec()));
                     }
-                    Poll::Ready(Ok(()))
+                    Poll::Ready(Ok(ReadStatus::Bytes(n)))
                 }
                 Some(Err(err)) => Poll::Ready(Err(err)),
-                None => Poll::Ready(Ok(())),
+                None => Poll::Ready(Ok(ReadStatus::Eof)),
             }
         }
     }
 
-    impl hyper::rt::Write for ScriptedHyperStream {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for ScriptedPollStream {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             self.write_calls += 1;
             match self.write_results.pop_front() {
                 Some(Ok(n)) => {
@@ -2839,7 +2819,7 @@ mod tests {
             }
         }
 
-        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.flush_calls += 1;
             match self.flush_results.pop_front() {
                 Some(res) => Poll::Ready(res),
@@ -2847,7 +2827,7 @@ mod tests {
             }
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -2888,7 +2868,7 @@ mod tests {
 
         smol::block_on(async {
             // 1. Single write + flush + split 2-byte header (1 + 1) + short reads + EINTR retries.
-            let mut split_stream = ScriptedHyperStream::new([
+            let mut split_stream = ScriptedPollStream::new([
                 Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
                 Ok(vec![0x00]),
                 Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
@@ -2916,7 +2896,7 @@ mod tests {
 
             // 2. Single contiguous write on unfragmented stream + exact frame read leaving
             //    trailing pipelined bytes untouched in the stream.
-            let mut trailing_stream = ScriptedHyperStream::new([Ok(vec![
+            let mut trailing_stream = ScriptedPollStream::new([Ok(vec![
                 0x00, 0x03, 0xAA, 0xBB, 0xCC, // first frame
                 0x00, 0x02, 0x99, 0x88, // trailing second frame
             ])]);
@@ -2940,7 +2920,7 @@ mod tests {
 
         smol::block_on(async {
             // 1. Zero-length frame rejected as Framing without reading trailing bytes.
-            let mut zero_len = ScriptedHyperStream::new([Ok(vec![0x00, 0x00, 0xFF, 0xEE])]);
+            let mut zero_len = ScriptedPollStream::new([Ok(vec![0x00, 0x00, 0xFF, 0xEE])]);
             let err_zero = framed_dns_exchange(&mut zero_len, &query)
                 .await
                 .unwrap_err();
@@ -2956,7 +2936,7 @@ mod tests {
                 vec![Ok(vec![0x00])],
                 vec![Ok(vec![0x00, 0x04]), Ok(vec![0xAA, 0xBB])],
             ] {
-                let mut eof_stream = ScriptedHyperStream::new(chunks);
+                let mut eof_stream = ScriptedPollStream::new(chunks);
                 assert_eq!(
                     framed_dns_exchange(&mut eof_stream, &query)
                         .await
@@ -2966,7 +2946,7 @@ mod tests {
             }
 
             // 3. WriteZero, write error, flush error, and read error all map to Io.
-            let mut write_zero = ScriptedHyperStream::new([]);
+            let mut write_zero = ScriptedPollStream::new([]);
             write_zero.write_results.push_back(Ok(0));
             assert!(matches!(
                 framed_dns_exchange(&mut write_zero, &query)
@@ -2975,7 +2955,7 @@ mod tests {
                 DnsError::Io { .. }
             ));
 
-            let mut write_err = ScriptedHyperStream::new([]);
+            let mut write_err = ScriptedPollStream::new([]);
             write_err
                 .write_results
                 .push_back(Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe")));
@@ -2986,7 +2966,7 @@ mod tests {
                 DnsError::Io { .. }
             ));
 
-            let mut flush_err = ScriptedHyperStream::new([]);
+            let mut flush_err = ScriptedPollStream::new([]);
             flush_err
                 .flush_results
                 .push_back(Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush")));
@@ -2997,7 +2977,7 @@ mod tests {
                 DnsError::Io { .. }
             ));
 
-            let mut read_err = ScriptedHyperStream::new([Err(io::Error::new(
+            let mut read_err = ScriptedPollStream::new([Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "rst",
             ))]);

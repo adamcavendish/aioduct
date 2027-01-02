@@ -481,8 +481,7 @@ async fn alpn_disjoint_protocols_fails_with_no_application_protocol_alert() {
                         })
                         .await;
                     }
-                    let _ = std::future::poll_fn(|cx| Pin::new(&mut server_stream).poll_flush(cx))
-                        .await;
+                    let _ = std::future::poll_fn(|cx| server_stream.poll_flush(cx)).await;
                     break;
                 }
             }
@@ -692,11 +691,11 @@ async fn alpn_session_resumption_uses_new_handshake_protocol() {
         .await
         .unwrap();
     let mut tmp = [0u8; 8];
-    let mut read_buf = rt::ReadBuf::new(&mut tmp);
-    std::future::poll_fn(|cx| Pin::new(&mut tls1).poll_read(cx, read_buf.unfilled()))
+    let status = std::future::poll_fn(|cx| tls1.poll_read(cx, &mut tmp))
         .await
         .unwrap();
-    assert_eq!(read_buf.filled(), b"ok");
+    assert_eq!(status, ReadStatus::Bytes(2));
+    assert_eq!(&tmp[..2], b"ok");
 
     // Second connection: resume same session, but offer only "http/1.1".
     // Clone the ClientConfig so the verifier Arc and session store are shared,
@@ -956,11 +955,11 @@ async fn sni_preserved_across_session_resumption() {
         .await
         .unwrap();
     let mut tmp = [0u8; 8];
-    let mut read_buf = rt::ReadBuf::new(&mut tmp);
-    std::future::poll_fn(|cx| Pin::new(&mut tls1).poll_read(cx, read_buf.unfilled()))
+    let status = std::future::poll_fn(|cx| tls1.poll_read(cx, &mut tmp))
         .await
         .unwrap();
-    assert_eq!(read_buf.filled(), b"go");
+    assert_eq!(status, ReadStatus::Bytes(2));
+    assert_eq!(&tmp[..2], b"go");
 
     // Second connection: resumed handshake sends the identical SNI extension.
     let (client_io2, server_io2) = tokio::io::duplex(16384);

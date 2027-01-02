@@ -37,10 +37,13 @@ use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
 use crate::dns::proto::pool::IdlePoolLimits;
 #[cfg(feature = "doh")]
 use crate::dns::proto::pool::{DialWaitPolicy, DohAcquireDecision, DohAcquirePolicy, IdleH1Policy};
+use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime, FakeSleep};
+#[cfg(feature = "doh")]
+use crate::runtime::hyper_io::HyperIo;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
-// ── In-memory bidirectional stream implementing hyper::rt::{Read, Write} ────
+// ── In-memory bidirectional stream implementing PollRead + PollWrite ─────────
 
 struct PipeSide {
     buf: VecDeque<u8>,
@@ -86,7 +89,7 @@ struct DuplexInner {
 }
 
 /// Pure-Rust in-memory bidirectional byte stream implementing
-/// `hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static`.
+/// `PollRead + PollWrite + Unpin + Send + 'static`.
 #[derive(Clone)]
 struct MemoryDuplex {
     inner: Arc<DuplexInner>,
@@ -198,12 +201,11 @@ async fn poll_once<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
 }
 
-impl hyper::rt::Read for MemoryDuplex {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for MemoryDuplex {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
         let mut pipe = self.rx().lock();
         if pipe.read_interrupted_once {
             pipe.read_interrupted_once = false;
@@ -216,30 +218,27 @@ impl hyper::rt::Read for MemoryDuplex {
             return Poll::Ready(Err(io::Error::new(kind, "injected read error")));
         }
         if !pipe.buf.is_empty() {
-            let max = buf.remaining().min(pipe.buf.len()).min(pipe.max_read_chunk);
-            let mut tmp = vec![0u8; max];
-            for slot in &mut tmp {
+            let max = buf.len().min(pipe.buf.len()).min(pipe.max_read_chunk);
+            for slot in &mut buf[..max] {
                 if let Some(b) = pipe.buf.pop_front() {
                     *slot = b;
                 }
             }
-            buf.put_slice(&tmp);
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(ReadStatus::Bytes(max)));
         }
         if pipe.closed {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(ReadStatus::Eof));
         }
         pipe.read_waker = Some(cx.waker().clone());
         Poll::Pending
     }
 }
 
-impl hyper::rt::Write for MemoryDuplex {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for MemoryDuplex {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let waker = {
             let mut pipe = self.tx().lock();
             if pipe.write_pending_once {
@@ -278,7 +277,7 @@ impl hyper::rt::Write for MemoryDuplex {
         Poll::Ready(Ok(waker.0))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut pipe = self.tx().lock();
         if pipe.flush_pending_once {
             pipe.flush_pending_once = false;
@@ -301,7 +300,7 @@ impl hyper::rt::Write for MemoryDuplex {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let waker = {
             let mut pipe = self.tx().lock();
             pipe.closed = true;
@@ -1513,7 +1512,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
                 }
             });
             let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(server, svc)
+                .serve_connection(HyperIo::new(server), svc)
                 .await;
         });
 
@@ -1567,7 +1566,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
                 )
             });
             let _ = hyper::server::conn::http2::Builder::new(FakeHyperExec)
-                .serve_connection(server, svc)
+                .serve_connection(HyperIo::new(server), svc)
                 .await;
         });
 
@@ -1626,7 +1625,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
                 )
             });
             let _ = hyper::server::conn::http2::Builder::new(FakeHyperExec)
-                .serve_connection(server, svc)
+                .serve_connection(HyperIo::new(server), svc)
                 .await;
         });
 
@@ -1701,7 +1700,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
             });
             let mut conn = std::pin::pin!(
                 hyper::server::conn::http2::Builder::new(FakeHyperExec)
-                    .serve_connection(server, svc)
+                    .serve_connection(HyperIo::new(server), svc)
             );
             let goaway_sub = ShutdownSubscription::new(send_goaway_srv);
             let mut goaway_sent = false;
@@ -1857,7 +1856,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
                 }
             });
             let _ = hyper::server::conn::http2::Builder::new(FakeHyperExec)
-                .serve_connection(server, svc)
+                .serve_connection(HyperIo::new(server), svc)
                 .await;
         });
 
@@ -2043,7 +2042,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
                 }
             });
             let _ = hyper::server::conn::http2::Builder::new(FakeHyperExec)
-                .serve_connection(ih2_s, svc)
+                .serve_connection(HyperIo::new(ih2_s), svc)
                 .await;
         });
 
@@ -2074,7 +2073,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
                 )
             });
             let _ = hyper::server::conn::http2::Builder::new(FakeHyperExec)
-                .serve_connection(ih2_s2, svc)
+                .serve_connection(HyperIo::new(ih2_s2), svc)
                 .await;
         });
         let ih2_2 = rt
@@ -2107,7 +2106,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
             });
             let mut conn = std::pin::pin!(
                 hyper::server::conn::http2::Builder::new(FakeHyperExec)
-                    .serve_connection(ih2_s3, svc)
+                    .serve_connection(HyperIo::new(ih2_s3), svc)
             );
             let sub = ShutdownSubscription::new(close_gate_srv);
             let _ = std::future::poll_fn(|cx| {
@@ -2609,13 +2608,16 @@ impl tokio::io::AsyncRead for TokioDuplex {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let mut tmp = vec![0u8; buf.remaining().min(4096)];
-        let mut rbuf = hyper::rt::ReadBuf::new(&mut tmp);
-        match hyper::rt::Read::poll_read(Pin::new(&mut self.0), cx, rbuf.unfilled()) {
-            Poll::Ready(Ok(())) => {
-                buf.put_slice(rbuf.filled());
+        match PollRead::poll_read(&mut self.0, cx, &mut tmp) {
+            Poll::Ready(Ok(ReadStatus::Bytes(n))) => {
+                buf.put_slice(&tmp[..n]);
                 Poll::Ready(Ok(()))
             }
+            Poll::Ready(Ok(ReadStatus::Eof)) => Poll::Ready(Ok(())),
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             Poll::Pending => Poll::Pending,
         }
@@ -2629,15 +2631,15 @@ impl tokio::io::AsyncWrite for TokioDuplex {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        hyper::rt::Write::poll_write(Pin::new(&mut self.0), cx, buf)
+        PollWrite::poll_write(&mut self.0, cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        hyper::rt::Write::poll_flush(Pin::new(&mut self.0), cx)
+        PollWrite::poll_flush(&mut self.0, cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        hyper::rt::Write::poll_shutdown(Pin::new(&mut self.0), cx)
+        PollWrite::poll_shutdown(&mut self.0, cx)
     }
 }
 
@@ -3520,7 +3522,7 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
             // Send server SETTINGS into c_ka's rx side.
             let mut s_mut = s_ka;
             rt.block_on(std::future::poll_fn(|cx| {
-                hyper::rt::Write::poll_write(Pin::new(&mut s_mut), cx, &settings).map(|_| ())
+                PollWrite::poll_write(&mut s_mut, cx, &settings).map(|_| ())
             }));
             // Keep s_mut alive inside a background future that never answers PING.
             let (ka_stop_tx, ka_stop_rx) = futures_channel::oneshot::channel::<()>();

@@ -30,7 +30,7 @@ fn main() -> Result<(), aioduct::AioductError> {
             // Get the upgraded bidirectional IO stream
             let upgraded = resp.upgrade().await?;
 
-            // `upgraded` implements hyper::rt::Read + hyper::rt::Write
+            // `upgraded` implements aioduct::io::PollRead + aioduct::io::PollWrite
             // and with the `tokio` feature, also tokio::io::AsyncRead + AsyncWrite.
             // You can pass it to a WebSocket library like tokio-tungstenite.
 

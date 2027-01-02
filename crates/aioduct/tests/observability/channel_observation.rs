@@ -2,16 +2,17 @@
     not(target_arch = "wasm32"),
     any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
+use std::{
+    future::poll_fn,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::{
     ChannelDetachReason, ChannelHandoffMode, ChannelIoEvent, ConnectionAssociation, Interest,
     Observer, RequestFinish, RequestFinishReason, RequestInfo, RequestObservation,
     ResponseChannelHandoffEvent,
-};
-use std::{
-    future::poll_fn,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    time::Duration,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,45 +128,32 @@ fn server(connect: bool) -> (String, impl Future<Output = Vec<u8>>) {
     (format!("http://{address}/"), received)
 }
 
-async fn exchange<U: hyper::rt::Read + hyper::rt::Write + Unpin>(mut channel: U) {
+async fn exchange<U: PollRead + PollWrite>(mut channel: U) {
     // Zero capacity cannot prove EOF, including with already buffered upgrade DATA.
-    let mut empty = [];
-    poll_fn(|cx| {
-        Pin::new(&mut channel).poll_read(cx, hyper::rt::ReadBuf::new(&mut empty).unfilled())
-    })
-    .await
-    .unwrap();
+    let err = poll_fn(|cx| channel.poll_read(cx, &mut []))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     let mut sent = 0;
     while sent < 3 {
-        let n = poll_fn(|cx| Pin::new(&mut channel).poll_write(cx, &b"xyz"[sent..]))
+        let n = poll_fn(|cx| channel.poll_write(cx, &b"xyz"[sent..]))
             .await
             .unwrap();
         assert!(n > 0);
         sent += n;
     }
-    poll_fn(|cx| Pin::new(&mut channel).poll_flush(cx))
-        .await
-        .unwrap();
-    poll_fn(|cx| Pin::new(&mut channel).poll_shutdown(cx))
-        .await
-        .unwrap();
+    poll_fn(|cx| channel.poll_flush(cx)).await.unwrap();
+    poll_fn(|cx| channel.poll_shutdown(cx)).await.unwrap();
     let mut received = Vec::new();
     loop {
         let mut memory = [0; 16];
-        let n = poll_fn(|cx| {
-            let mut buf = hyper::rt::ReadBuf::new(&mut memory);
-            match Pin::new(&mut channel).poll_read(cx, buf.unfilled()) {
-                std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(buf.filled().len())),
-                std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(error)),
-                std::task::Poll::Pending => std::task::Poll::Pending,
-            }
-        })
-        .await
-        .unwrap();
-        if n == 0 {
-            break;
+        match poll_fn(|cx| channel.poll_read(cx, &mut memory))
+            .await
+            .unwrap()
+        {
+            ReadStatus::Bytes(n) => received.extend_from_slice(&memory[..n]),
+            ReadStatus::Eof => break,
         }
-        received.extend_from_slice(&memory[..n]);
     }
     assert_eq!(received, b"abc");
 }
@@ -416,7 +404,7 @@ async fn h2_plain_connect_streams_share_the_actual_connection_association() {
                 let _ = hyper::server::conn::http2::Builder::new(aioduct_test_server::TokioExec)
                     .enable_connect_protocol()
                     .serve_connection(
-                        aioduct::runtime::tokio_rt::TokioIo::new(socket),
+                        aioduct_test_server::TokioIo::new(socket),
                         hyper::service::service_fn(
                             |mut request: http::Request<hyper::body::Incoming>| async move {
                                 if request.method() == http::Method::CONNECT {

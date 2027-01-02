@@ -1,3 +1,5 @@
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
+
 use super::common::{
     Arc, AtomicU32, ConnectorSend, Duration, Future, HttpEngine, IpAddr, Ordering, SocketAddr,
     TcpConnector, TokioRuntime, io, valid_forward_request,
@@ -111,37 +113,46 @@ impl aioduct::runtime::SocketConfig for KeepaliveCountingStream {
     }
 }
 
-impl hyper::rt::Read for KeepaliveCountingStream {
+impl PollRead for KeepaliveCountingStream {
     fn poll_read(
-        self: std::pin::Pin<&mut Self>,
+        &mut self,
         cx: &mut std::task::Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        buf: &mut [u8],
+    ) -> std::task::Poll<io::Result<ReadStatus>> {
+        self.inner.poll_read(cx, buf)
     }
 }
 
-impl hyper::rt::Write for KeepaliveCountingStream {
+impl PollWrite for KeepaliveCountingStream {
     fn poll_write(
-        self: std::pin::Pin<&mut Self>,
+        &mut self,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        self.inner.poll_write(cx, buf)
     }
 
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    fn poll_flush(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        self.inner.poll_flush(cx)
     }
 
     fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
+        &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        self.inner.poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.inner.poll_write_vectored(cx, bufs)
     }
 }
 

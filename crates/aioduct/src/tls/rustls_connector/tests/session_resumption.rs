@@ -22,11 +22,11 @@ async fn connect_and_drain_ticket(
         .await
         .unwrap();
     let mut tmp = [0u8; 8];
-    let mut read_buf = rt::ReadBuf::new(&mut tmp);
-    std::future::poll_fn(|cx| Pin::new(&mut tls).poll_read(cx, read_buf.unfilled()))
+    let status = std::future::poll_fn(|cx| tls.poll_read(cx, &mut tmp))
         .await
         .unwrap();
-    assert_eq!(read_buf.filled(), b"go");
+    assert_eq!(status, ReadStatus::Bytes(2));
+    assert_eq!(&tmp[..2], b"go");
     (kind, sni)
 }
 

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
-use aioduct::runtime::tokio_rt::{TcpConnector, TokioIo};
-use aioduct_test_server::ConnectionCounter;
+use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct_test_server::{ConnectionCounter, TokioIo};
 #[cfg(all(feature = "rustls", feature = "http3"))]
 use bytes::Buf;
 use bytes::Bytes;

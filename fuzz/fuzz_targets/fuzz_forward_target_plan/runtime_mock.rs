@@ -12,11 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime};
 
-use aioduct::MonoTime;
 use aioduct::__fuzz::digest_fields::{CONTENT_DIGEST, compute_sha256};
+use aioduct::MonoTime;
 use aioduct::error::AioductError;
 
 pub(crate) type BoxBodySend = Pin<Box<dyn Body<Data = Bytes, Error = AioductError> + Send>>;
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::message_signatures::{
     MessageSignatureComponent, MessageSignatureConfig, MessageSignatureSigner,
 };
@@ -32,7 +33,6 @@ use aioduct::runtime::{
 use bytes::Bytes;
 use http::header::HeaderName;
 use http_body::{Body, Frame, SizeHint};
-use hyper::rt::{Read, ReadBufCursor, Write};
 
 /// Minimal zero-dependency replacement for `http_body_util::Empty<Bytes>`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -557,31 +557,35 @@ impl<S> StubTcpTransport<S> {
     }
 }
 
-impl<S: Read + Unpin> Read for StubTcpTransport<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+impl<S: PollRead> PollRead for StubTcpTransport<S> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        self.stream.poll_read(cx, buf)
     }
 }
 
-impl<S: Write + Unpin> Write for StubTcpTransport<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
+impl<S: PollWrite> PollWrite for StubTcpTransport<S> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.stream.poll_write(cx, buf)
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream.poll_flush(cx)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream.poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        self.stream.poll_write_vectored(cx, bufs)
     }
 }
 
@@ -631,12 +635,14 @@ impl ForwardStubStream {
     }
 }
 
-impl Read for ForwardStubStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for ForwardStubStream {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PollRead::poll_read requires a non-empty buffer",
+            )));
+        }
         let chunk_limit = self.chunk_limit;
         loop {
             match self.steps.front_mut() {
@@ -649,13 +655,17 @@ impl Read for ForwardStubStream {
                     return Poll::Pending;
                 }
                 Some(StubStep::Bytes(chunk)) => {
-                    let n = chunk.len().min(buf.remaining()).min(chunk_limit);
+                    if chunk.is_empty() {
+                        self.steps.pop_front();
+                        continue;
+                    }
+                    let n = chunk.len().min(buf.len()).min(chunk_limit);
                     let part = chunk.split_to(n);
-                    buf.put_slice(&part);
+                    buf[..n].copy_from_slice(&part);
                     if chunk.is_empty() {
                         self.steps.pop_front();
                     }
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(ReadStatus::Bytes(n)));
                 }
                 Some(StubStep::Pending) => {
                     self.read_waker = Some(cx.waker().clone());
@@ -663,23 +673,26 @@ impl Read for ForwardStubStream {
                 }
                 Some(StubStep::Error) => {
                     self.steps.pop_front();
+                    self.read_waker = None;
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
                         "fuzz upstream read error",
                     )));
                 }
-                None => return Poll::Ready(Ok(())),
+                None => {
+                    self.read_waker = None;
+                    return Poll::Ready(Ok(ReadStatus::Eof));
+                }
             }
         }
     }
 }
 
-impl Write for ForwardStubStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for ForwardStubStream {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         self.written.extend_from_slice(buf);
         if let Some(waker) = self.read_waker.take() {
             waker.wake();
@@ -687,11 +700,11 @@ impl Write for ForwardStubStream {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -707,31 +720,35 @@ pub(crate) struct LocalForwardStubStream {
     _local: PhantomData<Rc<()>>,
 }
 
-impl Read for LocalForwardStubStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+impl PollRead for LocalForwardStubStream {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        self.inner.poll_read(cx, buf)
     }
 }
 
-impl Write for LocalForwardStubStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
+impl PollWrite for LocalForwardStubStream {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.inner.poll_write(cx, buf)
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_flush(cx)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        self.inner.poll_write_vectored(cx, bufs)
     }
 }
 

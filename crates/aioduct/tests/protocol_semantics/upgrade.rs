@@ -8,6 +8,7 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use tokio::net::TcpListener;
 
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::{
@@ -46,7 +47,7 @@ async fn test_upgrade_flush_and_shutdown() {
 
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         let _ = server_http1::Builder::new()
             .serve_connection(
                 io,
@@ -108,7 +109,7 @@ async fn test_upgrade_flush_and_shutdown() {
 
 #[tokio::test]
 async fn upgrade_into_inner_preserves_buffered_io_with_lifecycle_observation() {
-    use std::{future::poll_fn, pin::Pin};
+    use std::future::poll_fn;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -149,18 +150,18 @@ async fn upgrade_into_inner_preserves_buffered_io_with_lifecycle_observation() {
     );
     let mut raw = response.upgrade().await.unwrap().into_inner();
     let mut byte = [0];
-    let mut buf = hyper::rt::ReadBuf::new(&mut byte);
-    poll_fn(|cx| hyper::rt::Read::poll_read(Pin::new(&mut raw), cx, buf.unfilled()))
+    let status = poll_fn(|cx| PollRead::poll_read(&mut raw, cx, &mut byte))
         .await
         .unwrap();
-    assert_eq!(buf.filled(), b"a");
+    assert_eq!(status, ReadStatus::Bytes(1));
+    assert_eq!(&byte, b"a");
     assert_eq!(
-        poll_fn(|cx| hyper::rt::Write::poll_write(Pin::new(&mut raw), cx, b"b"))
+        poll_fn(|cx| PollWrite::poll_write(&mut raw, cx, b"b"))
             .await
             .unwrap(),
         1
     );
-    poll_fn(|cx| hyper::rt::Write::poll_flush(Pin::new(&mut raw), cx))
+    poll_fn(|cx| PollWrite::poll_flush(&mut raw, cx))
         .await
         .unwrap();
     peer.await.unwrap();

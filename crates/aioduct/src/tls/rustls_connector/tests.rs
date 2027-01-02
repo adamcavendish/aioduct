@@ -3,14 +3,13 @@ use super::*;
 use std::io;
 use std::io::{Read as StdRead, Write as StdWrite};
 use std::marker::PhantomData;
-use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::io::{PollRead, PollWrite, ReadStatus};
+use crate::runtime::test_runtime::DevTokioIo as TokioIo;
 use crate::tls::{TlsConnect, crypto_provider};
-use aioduct_test_server::TokioIo;
-use hyper::rt::{self, Read, Write};
 
 struct LocalIo<S> {
     inner: S,
@@ -26,31 +25,23 @@ impl<S> LocalIo<S> {
     }
 }
 
-impl<S: Read + Unpin> Read for LocalIo<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+impl<S: PollRead> PollRead for LocalIo<S> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        self.inner.poll_read(cx, buf)
     }
 }
 
-impl<S: Write + Unpin> Write for LocalIo<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+impl<S: PollWrite> PollWrite for LocalIo<S> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.inner.poll_write(cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_shutdown(cx)
     }
 }
 
@@ -82,7 +73,7 @@ fn server_config(
     )
 }
 
-fn srv_read_tls<S: Read + Unpin>(
+fn srv_read_tls<S: PollRead>(
     tls: &mut rustls::ServerConnection,
     stream: &mut S,
     cx: &mut Context<'_>,
@@ -92,11 +83,11 @@ fn srv_read_tls<S: Read + Unpin>(
         cx: &'a mut Context<'b>,
     }
 
-    impl<S: Read + Unpin> StdRead for AsyncReader<'_, '_, S> {
+    impl<S: PollRead> StdRead for AsyncReader<'_, '_, S> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let mut read_buf = rt::ReadBuf::new(buf);
-            match Pin::new(&mut *self.stream).poll_read(self.cx, read_buf.unfilled()) {
-                Poll::Ready(Ok(())) => Ok(read_buf.filled().len()),
+            match self.stream.poll_read(self.cx, buf) {
+                Poll::Ready(Ok(ReadStatus::Bytes(n))) => Ok(n),
+                Poll::Ready(Ok(ReadStatus::Eof)) => Ok(0),
                 Poll::Ready(Err(e)) => Err(e),
                 Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
             }
@@ -110,7 +101,7 @@ fn srv_read_tls<S: Read + Unpin>(
     }
 }
 
-fn srv_write_tls<S: Write + Unpin>(
+fn srv_write_tls<S: PollWrite>(
     tls: &mut rustls::ServerConnection,
     stream: &mut S,
     cx: &mut Context<'_>,
@@ -120,16 +111,16 @@ fn srv_write_tls<S: Write + Unpin>(
         cx: &'a mut Context<'b>,
     }
 
-    impl<S: Write + Unpin> StdWrite for AsyncWriter<'_, '_, S> {
+    impl<S: PollWrite> StdWrite for AsyncWriter<'_, '_, S> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            match Pin::new(&mut *self.stream).poll_write(self.cx, buf) {
+            match self.stream.poll_write(self.cx, buf) {
                 Poll::Ready(r) => r,
                 Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
             }
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            match Pin::new(&mut *self.stream).poll_flush(self.cx) {
+            match self.stream.poll_flush(self.cx) {
                 Poll::Ready(r) => r,
                 Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
             }
@@ -164,7 +155,7 @@ async fn do_server_handshake(
                 .await
                 .unwrap();
         }
-        std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx))
+        std::future::poll_fn(|cx| stream.poll_flush(cx))
             .await
             .unwrap();
     }
@@ -175,7 +166,7 @@ async fn do_server_handshake(
             .await
             .unwrap();
     }
-    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx))
+    std::future::poll_fn(|cx| stream.poll_flush(cx))
         .await
         .unwrap();
     tls
@@ -212,13 +203,13 @@ async fn server_write(
     while tls.wants_write() {
         std::future::poll_fn(|cx| srv_write_tls(tls, stream, cx)).await?;
     }
-    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await?;
+    std::future::poll_fn(|cx| stream.poll_flush(cx)).await?;
     Ok(())
 }
 
 async fn client_connect<S>(connector: &RustlsConnector, stream: S) -> io::Result<TlsStream<S>>
 where
-    S: Read + Write + Send + Unpin + 'static,
+    S: PollRead + PollWrite + Send + Unpin + 'static,
 {
     connector.connect("localhost", stream).await
 }
@@ -324,14 +315,12 @@ async fn large_payload_roundtrip() {
         async {
             let mut offset = 0;
             while offset < payload.len() {
-                let n = std::future::poll_fn(|cx| {
-                    Pin::new(&mut client_tls).poll_write(cx, &payload[offset..])
-                })
-                .await
-                .unwrap();
+                let n = std::future::poll_fn(|cx| client_tls.poll_write(cx, &payload[offset..]))
+                    .await
+                    .unwrap();
                 offset += n;
             }
-            std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_flush(cx))
+            std::future::poll_fn(|cx| client_tls.poll_flush(cx))
                 .await
                 .unwrap();
         },
@@ -637,22 +626,20 @@ async fn read_returns_eof_when_server_closes() {
             .await
             .unwrap();
     }
-    std::future::poll_fn(|cx| Pin::new(&mut server_stream).poll_flush(cx))
+    std::future::poll_fn(|cx| server_stream.poll_flush(cx))
         .await
         .unwrap();
     drop(server_stream);
 
-    // Client should see EOF (0 bytes read)
+    // Client should see EOF
     let mut buf = [0u8; 64];
-    let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_read(cx, read_buf.unfilled()))
-            .await
+    let status = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        std::future::poll_fn(|cx| client_tls.poll_read(cx, &mut buf)).await
     })
     .await
     .expect("read should not hang")
     .expect("read should succeed with EOF");
-    assert_eq!(read_buf.filled().len(), 0, "should read 0 bytes on EOF");
+    assert_eq!(status, ReadStatus::Eof, "should observe ReadStatus::Eof");
 }
 
 // ---- build_configured with CRLs ----
@@ -818,14 +805,14 @@ async fn write_error_propagates_from_underlying_stream() {
     let mut write_failed = false;
     for _ in 0..100 {
         let payload = vec![0u8; 16384];
-        match std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_write(cx, &payload)).await {
+        match std::future::poll_fn(|cx| client_tls.poll_write(cx, &payload)).await {
             Err(_) => {
                 write_failed = true;
                 break;
             }
             Ok(_) => {
                 // Try flushing to force the ciphertext out
-                if std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_flush(cx))
+                if std::future::poll_fn(|cx| client_tls.poll_flush(cx))
                     .await
                     .is_err()
                 {
@@ -860,7 +847,7 @@ async fn flush_error_propagates() {
     let mut client_tls = client_result.unwrap();
 
     // Write data so there's something to flush
-    let _n = std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_write(cx, b"data"))
+    let _n = std::future::poll_fn(|cx| client_tls.poll_write(cx, b"data"))
         .await
         .unwrap();
 
@@ -872,9 +859,8 @@ async fn flush_error_propagates() {
     let mut flush_failed = false;
     for _ in 0..10 {
         // Write more to queue ciphertext
-        let _ =
-            std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_write(cx, &[0u8; 8192])).await;
-        if std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_flush(cx))
+        let _ = std::future::poll_fn(|cx| client_tls.poll_write(cx, &[0u8; 8192])).await;
+        if std::future::poll_fn(|cx| client_tls.poll_flush(cx))
             .await
             .is_err()
         {
@@ -916,36 +902,34 @@ async fn read_after_server_write_then_close() {
             .await
             .unwrap();
     }
-    std::future::poll_fn(|cx| Pin::new(&mut server_stream).poll_flush(cx))
+    std::future::poll_fn(|cx| server_stream.poll_flush(cx))
         .await
         .unwrap();
     drop(server_stream);
 
     // Client reads the data
     let mut buf = [0u8; 256];
-    let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_read(cx, read_buf.unfilled()))
-            .await
+    let status = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        std::future::poll_fn(|cx| client_tls.poll_read(cx, &mut buf)).await
     })
     .await
     .expect("should not timeout")
     .expect("read should succeed");
 
-    let n = read_buf.filled().len();
+    let ReadStatus::Bytes(n) = status else {
+        panic!("expected plaintext bytes, got {status:?}");
+    };
     assert_eq!(&buf[..n], b"final-message");
 
-    // Next read should return EOF (0 bytes)
+    // Next read should return EOF
     let mut buf2 = [0u8; 64];
-    let mut read_buf2 = hyper::rt::ReadBuf::new(&mut buf2);
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_read(cx, read_buf2.unfilled()))
-            .await
+    let status2 = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        std::future::poll_fn(|cx| client_tls.poll_read(cx, &mut buf2)).await
     })
     .await
     .expect("should not timeout")
     .expect("read should succeed with EOF");
-    assert_eq!(read_buf2.filled().len(), 0, "second read should be EOF");
+    assert_eq!(status2, ReadStatus::Eof, "second read should be EOF");
 }
 
 // ---- poll_shutdown error propagation from write_tls ----
@@ -972,7 +956,7 @@ async fn poll_shutdown_propagates_write_error() {
 
     // Attempt shutdown — send_close_notify queues data but write_tls should
     // fail because the underlying stream is broken
-    let result = std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_shutdown(cx)).await;
+    let result = std::future::poll_fn(|cx| client_tls.poll_shutdown(cx)).await;
     assert!(
         result.is_err(),
         "shutdown with broken transport should propagate write error"
@@ -1004,10 +988,8 @@ async fn poll_read_reports_tls_truncation_without_close_notify() {
     // Reading must report TLS truncation because the server did not send a
     // close_notify alert.
     let mut buf = [0u8; 64];
-    let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
     let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_read(cx, read_buf.unfilled()))
-            .await
+        std::future::poll_fn(|cx| client_tls.poll_read(cx, &mut buf)).await
     })
     .await
     .expect("read should not hang forever");
@@ -1016,7 +998,6 @@ async fn poll_read_reports_tls_truncation_without_close_notify() {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
         other => panic!("an abrupt TLS close must report UnexpectedEof, got {other:?}"),
     }
-    assert!(read_buf.filled().is_empty());
 }
 
 #[tokio::test]
@@ -1042,21 +1023,17 @@ async fn poll_read_reports_tls_truncation_after_buffered_plaintext() {
     drop(srv_conn);
 
     let mut data = [0u8; 64];
-    let mut data_buf = hyper::rt::ReadBuf::new(&mut data);
-    std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_read(cx, data_buf.unfilled()))
+    let status = std::future::poll_fn(|cx| client_tls.poll_read(cx, &mut data))
         .await
         .expect("buffered plaintext should be returned before the truncation error");
-    assert_eq!(data_buf.filled(), b"final-message");
+    assert_eq!(status, ReadStatus::Bytes(b"final-message".len()));
+    assert_eq!(&data[..b"final-message".len()], b"final-message");
 
     let mut eof = [0u8; 1];
-    let mut eof_buf = hyper::rt::ReadBuf::new(&mut eof);
-    match std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_read(cx, eof_buf.unfilled()))
-        .await
-    {
+    match std::future::poll_fn(|cx| client_tls.poll_read(cx, &mut eof)).await {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
         other => panic!("truncation after plaintext must report UnexpectedEof, got {other:?}"),
     }
-    assert!(eof_buf.filled().is_empty());
 }
 
 // ---- NoHostnameVerifier Ok path (cert IS valid for hostname) ----
@@ -1180,7 +1157,7 @@ async fn no_hostname_verifier_rejects_untrusted_cert() {
                     return; // write error — expected when client closes
                 }
             }
-            let _ = std::future::poll_fn(|cx| Pin::new(&mut server_stream).poll_flush(cx)).await;
+            let _ = std::future::poll_fn(|cx| server_stream.poll_flush(cx)).await;
         }
     };
 
@@ -1261,20 +1238,17 @@ async fn read_loop_handles_multiple_tls_records() {
     let mut total_read = Vec::new();
     while total_read.len() < 500 {
         let mut buf = [0u8; 1024];
-        let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_read(cx, read_buf.unfilled()))
-                .await
+        let status = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            std::future::poll_fn(|cx| client_tls.poll_read(cx, &mut buf)).await
         })
         .await
         .expect("read should not timeout")
         .expect("read should succeed");
 
-        let n = read_buf.filled().len();
-        if n == 0 {
-            break;
+        match status {
+            ReadStatus::Bytes(n) => total_read.extend_from_slice(&buf[..n]),
+            ReadStatus::Eof => break,
         }
-        total_read.extend_from_slice(&buf[..n]);
     }
 
     assert_eq!(total_read.len(), 500, "should read all 500 bytes");
@@ -1519,12 +1493,10 @@ async fn write_drain_loop_handles_pending_gracefully() {
         async {
             let mut offset = 0;
             while offset < payload.len() {
-                let n = std::future::poll_fn(|cx| {
-                    Pin::new(&mut client_tls).poll_write(cx, &payload[offset..])
-                })
-                .await?;
+                let n = std::future::poll_fn(|cx| client_tls.poll_write(cx, &payload[offset..]))
+                    .await?;
                 offset += n;
-                std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_flush(cx)).await?;
+                std::future::poll_fn(|cx| client_tls.poll_flush(cx)).await?;
             }
             Ok::<(), io::Error>(())
         },
@@ -1832,7 +1804,7 @@ async fn no_hostname_verifier_preserves_chain_validation() {
                     return;
                 }
             }
-            let _ = std::future::poll_fn(|cx| Pin::new(&mut server_stream).poll_flush(cx)).await;
+            let _ = std::future::poll_fn(|cx| server_stream.poll_flush(cx)).await;
         }
     };
 

@@ -5,7 +5,8 @@ edition.workspace = true
 publish = false
 
 [features]
-observability = ["dep:aioduct", "dep:http", "dep:hyper", "dep:nu-ansi-term"]
+hyper-io = ["dep:aioduct", "dep:hyper"]
+observability = ["dep:aioduct", "dep:http", "dep:nu-ansi-term"]
 wasmtime-tokio = ["wasmtime-deps", "aioduct/wasmtime", "aioduct/tokio"]
 wasmtime-smol = ["wasmtime-deps", "aioduct/wasmtime", "aioduct/smol"]
 wasmtime-compio = ["wasmtime-deps", "aioduct/wasmtime", "aioduct/compio"]

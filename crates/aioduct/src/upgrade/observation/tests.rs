@@ -77,17 +77,17 @@ fn recorder(interest: Interest) -> (Arc<Mutex<Vec<Fact>>>, Arc<dyn BodyObserver>
 
 #[test]
 fn directional_state_and_bytes_are_independent_and_low_frequency() {
+    use crate::io::ReadStatus;
     let (facts, recorder) = recorder(Interest::CHANNEL_LIFECYCLE | Interest::CHANNEL_BYTES);
     let mut channel = Channel::new(recorder);
-    channel.read(0, 0); // Zero capacity is not EOF.
-    channel.read(9, 3);
+    channel.read(ReadStatus::Bytes(3));
     channel.written(2); // A partial write only accepts two bytes.
     assert!(facts.lock().unwrap().is_empty());
     channel.shutdown();
     channel.shutdown();
-    channel.read(9, 1); // The other direction remains active.
-    channel.read(9, 0);
-    channel.read(9, 0);
+    channel.read(ReadStatus::Bytes(1)); // The other direction remains active.
+    channel.read(ReadStatus::Eof);
+    channel.read(ReadStatus::Eof);
     drop(channel);
     assert_eq!(
         *facts.lock().unwrap(),
@@ -117,7 +117,7 @@ fn original_io_error_is_borrowed_and_recoverable_without_direction_termination()
         pointer
     );
     let channel_ref = channel.as_mut().unwrap();
-    channel_ref.read(5, 2);
+    channel_ref.read(crate::io::ReadStatus::Bytes(2));
     channel_ref.written(3);
     channel_ref.detach(ChannelDetachReason::IntoInner);
     drop(channel);
@@ -182,11 +182,12 @@ fn wrapped_rustls_channel_io_error_observes_tls_and_preserves_original_allocatio
 
 #[test]
 fn lifecycle_only_is_uncollected_and_drop_is_not_resource_close() {
+    use crate::io::ReadStatus;
     let (facts, recorder) = recorder(Interest::CHANNEL_LIFECYCLE);
     let mut channel = Channel::new(recorder);
-    channel.read(3, 2);
+    channel.read(ReadStatus::Bytes(2));
     channel.written(1);
-    channel.read(3, 0);
+    channel.read(ReadStatus::Eof);
     drop(channel);
     assert_eq!(
         *facts.lock().unwrap(),
@@ -199,12 +200,13 @@ fn lifecycle_only_is_uncollected_and_drop_is_not_resource_close() {
 
 #[test]
 fn counters_saturate_without_affecting_direction_state() {
+    use crate::io::ReadStatus;
     let (facts, recorder) = recorder(Interest::CHANNEL_BYTES);
     let mut channel = Channel::new(recorder);
     channel.bytes = Some(Box::new((u64::MAX - 1, u64::MAX - 1)));
-    channel.read(4, 4);
+    channel.read(ReadStatus::Bytes(4));
     channel.written(4);
-    channel.read(4, 0);
+    channel.read(ReadStatus::Eof);
     channel.shutdown();
     assert_eq!(
         *facts.lock().unwrap(),

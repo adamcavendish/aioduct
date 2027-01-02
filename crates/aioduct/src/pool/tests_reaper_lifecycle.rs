@@ -9,36 +9,36 @@ use std::task::{Context, Poll, Wake, Waker};
 use super::*;
 use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::core::time::MonoTime;
+use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+use crate::runtime::hyper_io::HyperIo;
 use crate::runtime::time::MonoClock;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal};
 
 struct PendingIo;
 
-impl hyper::rt::Read for PendingIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        _buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for PendingIo {
+    fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
         Poll::Pending
     }
 }
 
-impl hyper::rt::Write for PendingIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        _buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for PendingIo {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         Poll::Pending
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Pending
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Pending
     }
 }
@@ -253,7 +253,9 @@ fn fake_runtime_reaper_prunes_idle_connections_and_expires_waiters_deterministic
         idle_pool.ensure_reaper::<FakeRuntime>();
 
         let (sender, _driver) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let conn = PooledConnection::new_h1(sender).with_created_at(idle_pool.now());
         idle_pool.checkin(idle_key.clone(), conn);
@@ -340,7 +342,9 @@ fn fake_runtime_reaper_prunes_idle_connections_and_expires_waiters_deterministic
         mixed_pool.ensure_reaper::<FakeRuntime>();
 
         let (sender_a, _driver_a) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let conn_a = PooledConnection::new_h1(sender_a).with_created_at(mixed_pool.now());
         mixed_pool.checkin(key_a, conn_a);
@@ -403,7 +407,9 @@ fn scheduler_limits_reaper_single_clock_and_inventory_expiry_semantics() {
             .with_max_lifetime(Duration::from_secs(25));
 
         let (sender, _driver) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let (dials, mut active) = pool.reserve_tcp(&key).unwrap();
         let mut conn = PooledConnection::new_h1(sender).with_created_at(pool.now());
@@ -449,7 +455,9 @@ fn scheduler_limits_reaper_single_clock_and_inventory_expiry_semantics() {
         // in so at t0 + 34s (age 24s < 25s, idle 4s < 10s) it is active, and at
         // t0 + 35s (age 25s == lifetime, idle 5s < 10s) it transitions inactive.
         let (sender2, _driver2) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let (dials2, mut active2) = pool.reserve_tcp(&key).unwrap();
         let mut conn2 = PooledConnection::new_h1(sender2).with_created_at(pool.now());
@@ -488,7 +496,9 @@ fn scheduler_limits_reaper_single_clock_and_inventory_expiry_semantics() {
         // diverges from `Instant::now()`.
         rt.advance(Duration::from_secs(100));
         let (sender2, _driver2) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let conn2 = PooledConnection::new_h1(sender2).with_created_at(single_clock_pool.now());
         ConnectionPool::checkin_at(
@@ -525,7 +535,9 @@ fn scheduler_limits_reaper_single_clock_and_inventory_expiry_semantics() {
             .unwrap();
         let (dials, mut active) = handoff_pool.reserve_tcp(&handoff_key).unwrap();
         let (sender_h1, _driver_h1) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let mut h1_conn = PooledConnection::new_h1(sender_h1).with_created_at(handoff_pool.now());
         attach_candidate(dials, &mut h1_conn);
@@ -621,7 +633,9 @@ fn scheduler_limits_reaper_single_clock_and_inventory_expiry_semantics() {
             .with_max_lifetime(Duration::from_secs(30));
         let (dials, mut future_active) = future_pool.reserve_tcp(&future_key).unwrap();
         let (sender_fut, _driver_fut) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let future_ts = future_pool.now().saturating_add(Duration::from_secs(120));
         let mut fut_conn = PooledConnection::new_h1(sender_fut).with_created_at(future_ts);
@@ -658,7 +672,9 @@ fn duration_max_idle_and_lifetime_keep_lossless_deadline_and_park_reaper() {
         pool.ensure_reaper::<FakeRuntime>();
 
         let (sender, _driver) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let (dials, mut active) = pool.reserve_tcp(&key).unwrap();
         let (candidate, _ticket, observe) = rt.block_on(dials.start::<FakeRuntime>()).unwrap();
@@ -832,7 +848,9 @@ fn near_mono_time_max_deadlines_return_none_without_premature_eviction_or_reaper
                 .with_max_lifetime(Duration::from_secs(10));
 
         let (sender, _driver) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let (dials, mut active) = pool.reserve_tcp(&key).unwrap();
         let (cand, _ticket, _obs) = dials.start_first_for_test().unwrap();
@@ -991,7 +1009,9 @@ fn near_mono_time_max_deadlines_return_none_without_premature_eviction_or_reaper
             .with_idle_timeout(Duration::ZERO)
             .with_max_lifetime(Duration::ZERO);
         let (sender_z, _driver_z) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let future_ts = zero_pool.now().plus(Duration::from_secs(5));
         let (dials_z, mut active_z) = zero_pool.reserve_tcp(&zero_key).unwrap();
@@ -1178,7 +1198,9 @@ fn fake_local_runtime_reaper_and_acquire_tcp_parity() {
 
         // 1. Local reaper prunes idle connection deterministically on FakeLocalRuntime.
         let (sender, _driver) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         let conn = PooledConnection::new_h1(sender).with_created_at(pool.now());
         pool.checkin(key.clone(), conn);
@@ -1402,7 +1424,9 @@ fn for_runtime_pool_constructs_outside_fake_runtime_and_anchors_lazily() {
             "cloned pool must share one lazily anchored Timeline"
         );
         let (sender, _driver) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         send_pool.checkin(
             key.clone(),
@@ -1431,7 +1455,9 @@ fn for_runtime_pool_constructs_outside_fake_runtime_and_anchors_lazily() {
             "cloned local pool must share one lazily anchored Timeline"
         );
         let (sender, _driver) = rt
-            .block_on(hyper::client::conn::http1::handshake(PendingIo))
+            .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                PendingIo,
+            )))
             .unwrap();
         local_pool.checkin(
             key.clone(),
@@ -1463,7 +1489,9 @@ fn reconcile_multiplex_cache_preserves_idle_reconcile_on_busy_wake_and_pre_check
             if with_unrelated_h1 {
                 let h1_key = PoolKey::new(Scheme::HTTP, "unrelated-h1.example:80".parse().unwrap());
                 let (h1_sender, _h1_driver) = rt
-                    .block_on(hyper::client::conn::http1::handshake(PendingIo))
+                    .block_on(hyper::client::conn::http1::handshake(HyperIo::new(
+                        PendingIo,
+                    )))
                     .unwrap();
                 pool.checkin(
                     h1_key,

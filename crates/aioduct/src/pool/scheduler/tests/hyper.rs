@@ -382,9 +382,10 @@ where
         crate::runtime::transport::connect_send::<R, C>(&C::default(), address, None, ticket)
             .await
             .unwrap();
-    let (sender, driver) = ::hyper::client::conn::http1::handshake(stream)
-        .await
-        .unwrap();
+    let (sender, driver) =
+        ::hyper::client::conn::http1::handshake(crate::runtime::hyper_io::HyperIo::new(stream))
+            .await
+            .unwrap();
     R::spawn_send(
         completion
             .group
@@ -456,9 +457,10 @@ fn compio_upgrade_keeps_io_charged_after_driver_disposal() {
         )
         .await
         .unwrap();
-        let (sender, driver) = ::hyper::client::conn::http1::handshake(stream)
-            .await
-            .unwrap();
+        let (sender, driver) =
+            ::hyper::client::conn::http1::handshake(crate::runtime::hyper_io::HyperIo::new(stream))
+                .await
+                .unwrap();
         let (handoff, receiver) = futures_channel::oneshot::channel();
         R::spawn_local(
             completion

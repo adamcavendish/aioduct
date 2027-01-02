@@ -1247,7 +1247,9 @@ async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
             };
             let retry_count = Arc::clone(&retry_count);
             tokio::spawn(async move {
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_example_support::hyper_io::HyperIo::new(
+                    aioduct::runtime::tokio_rt::TokioIo::new(stream),
+                );
                 let service =
                     service_fn(move |request| serve_request(request, Arc::clone(&retry_count)));
                 // `/body-error` intentionally ends the server response with

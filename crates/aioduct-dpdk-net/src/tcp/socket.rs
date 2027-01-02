@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use atomic_waker::AtomicWaker;
-use hyper::rt::{Read, ReadBufCursor, Write};
 use parking_lot::Mutex;
 
 use crate::tcp::reass::ReassemblyQueue;
@@ -578,7 +578,7 @@ impl TcpSocketShared {
     }
 }
 
-/// Safe user-space TCP stream implementing [`hyper::rt::Read`] and [`hyper::rt::Write`].
+/// Safe user-space TCP stream implementing [`PollRead`] and [`PollWrite`].
 ///
 /// Separates write half-close (`poll_shutdown` -> `SHUT_WR` FIN) from the read half so
 /// HTTP/1.1 graceful drain and WebSocket upgrades work per RFC 9293.
@@ -658,27 +658,26 @@ impl Drop for DpdkTcpStream {
     }
 }
 
-impl Read for DpdkTcpStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
+impl PollRead for DpdkTcpStream {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PollRead::poll_read requires a non-empty buffer",
+            )));
         }
         let mut wake_worker = false;
         let result = {
             let mut st = self.shared.state.lock();
             if !st.rx.is_empty() {
-                let want = buf.remaining();
+                let want = buf.len();
                 let (s1, s2) = st.rx.as_slices();
                 let n1 = s1.len().min(want);
-                buf.put_slice(&s1[..n1]);
+                buf[..n1].copy_from_slice(&s1[..n1]);
                 let rem = want - n1;
                 let n2 = s2.len().min(rem);
                 if n2 > 0 {
-                    buf.put_slice(&s2[..n2]);
+                    buf[n1..n1 + n2].copy_from_slice(&s2[..n2]);
                 }
                 let copied = n1 + n2;
                 st.rx.advance(copied);
@@ -701,9 +700,9 @@ impl Read for DpdkTcpStream {
                     st.window_update_needed = true;
                     wake_worker = true;
                 }
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(ReadStatus::Bytes(copied)))
             } else if st.rx_eof {
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(ReadStatus::Eof))
             } else if let Some(kind) = st.error {
                 Poll::Ready(Err(kind.into()))
             } else if st.worker_closed {
@@ -720,12 +719,8 @@ impl Read for DpdkTcpStream {
     }
 }
 
-impl Write for DpdkTcpStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for DpdkTcpStream {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -756,10 +751,13 @@ impl Write for DpdkTcpStream {
     }
 
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        &mut self,
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if bufs.iter().all(|s| s.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
         let mut wake_worker = false;
         let result = {
             let mut st = self.shared.state.lock();
@@ -781,8 +779,8 @@ impl Write for DpdkTcpStream {
                         break;
                     }
                 }
-                if total > 0 || bufs.iter().all(|s| s.is_empty()) {
-                    wake_worker = total > 0;
+                if total > 0 {
+                    wake_worker = true;
                     Poll::Ready(Ok(total))
                 } else {
                     st.tx_waker = Some(cx.waker().clone());
@@ -800,7 +798,7 @@ impl Write for DpdkTcpStream {
         true
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let st = self.shared.state.lock();
         if let Some(kind) = st.error {
             return Poll::Ready(Err(kind.into()));
@@ -811,7 +809,7 @@ impl Write for DpdkTcpStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut wake_worker = false;
         let result = {
             let mut st = self.shared.state.lock();

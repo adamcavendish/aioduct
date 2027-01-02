@@ -1,9 +1,9 @@
 //! Pure safe Rust L2/L3/ARP/ICMP/UDP/TCP user-space packet engine and deterministic simulator.
 //!
 //! This crate has zero C/DPDK dependencies and forbids `unsafe` code so protocol
-//! logic, [`aioduct::H3UdpSocket`] integration, and Hyper `Read`/`Write` TCP
-//! integration can be unit-tested, simulated under packet loss/reordering/TSO,
-//! and checked with Miri on any host platform.
+//! logic, [`aioduct::H3UdpSocket`] integration, and [`aioduct::io::PollRead`] /
+//! [`aioduct::io::PollWrite`] TCP integration can be unit-tested, simulated under
+//! packet loss/reordering/TSO, and checked with Miri on any host platform.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -22,7 +22,7 @@ pub mod error;
 pub mod sim;
 /// Per-worker L2/L3/ARP/ICMP/UDP/TCP packet engine.
 pub mod stack;
-/// Pure safe Rust RFC-compliant user-space TCP engine (`hyper::rt::{Read, Write}`).
+/// Pure safe Rust RFC-compliant user-space TCP engine (`aioduct::io::{PollRead, PollWrite}`).
 pub mod tcp;
 /// User-space UDP socket ([`aioduct::H3UdpSocket`]) and per-worker port table.
 pub mod udp;

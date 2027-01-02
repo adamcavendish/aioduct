@@ -1743,6 +1743,7 @@ name = "example-compio-forward-http"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "compio-runtime",
  "http",
@@ -1756,6 +1757,7 @@ name = "example-compio-forward-multipart"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "compio-io",
  "compio-net",
@@ -2368,6 +2370,7 @@ name = "example-tokio-forward-http"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http",
  "http-body-util",
@@ -2380,6 +2383,7 @@ name = "example-tokio-forward-multipart"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http",
  "http-body-util",
@@ -2392,6 +2396,7 @@ name = "example-tokio-forward-sse"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http",
  "http-body-util",
@@ -2404,6 +2409,7 @@ name = "example-tokio-forward-websocket-h1"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http",
  "http-body-util",
@@ -2416,6 +2422,7 @@ name = "example-tokio-forward-websocket-h2"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http",
  "http-body-util",
@@ -2494,6 +2501,7 @@ name = "example-tokio-observability"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "futures-util",
  "http",

@@ -24,7 +24,7 @@ async fn start_h1_version_server() -> std::net::SocketAddr {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             tokio::spawn(async move {
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let _ = http1::Builder::new()
                     .serve_connection(
                         io,
@@ -128,7 +128,7 @@ async fn forward_hook_uri_is_finalized_after_upstream_rewrite() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         let _ = http1::Builder::new()
             .serve_connection(
                 io,
@@ -219,7 +219,7 @@ async fn start_negotiated_tls_server() -> (
                     Err(_) => return,
                 };
                 let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(tls);
+                let io = aioduct_test_server::TokioIo::new(tls);
                 let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
                     Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
                         "{:?}",

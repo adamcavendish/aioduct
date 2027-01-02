@@ -27,14 +27,14 @@ async fn poll_write_waits_for_pending_ciphertext_before_more_plaintext() {
         let waker = waker_ref(&wake_counter);
         let mut cx = Context::from_waker(&waker);
 
-        let first_n = match Pin::new(&mut client_tls).poll_write(&mut cx, &first_payload) {
+        let first_n = match client_tls.poll_write(&mut cx, &first_payload) {
             Poll::Ready(Ok(n)) => n,
             result => panic!("first write should accept plaintext, got {result:?}"),
         };
         assert_eq!(first_n, first_payload.len());
         assert!(client_tls.tls.wants_write());
 
-        match Pin::new(&mut client_tls).poll_write(&mut cx, b"more") {
+        match client_tls.poll_write(&mut cx, b"more") {
             Poll::Pending => {}
             result => panic!("new plaintext must wait for pending ciphertext, got {result:?}"),
         }
@@ -48,7 +48,7 @@ async fn poll_write_waits_for_pending_ciphertext_before_more_plaintext() {
         control.set_write_budget(None);
         assert!(wake_counter.0.load(Ordering::SeqCst) > wakes_before);
 
-        match Pin::new(&mut client_tls).poll_write(&mut cx, b"more") {
+        match client_tls.poll_write(&mut cx, b"more") {
             Poll::Ready(Ok(4)) => {}
             result => {
                 panic!("write should resume after transport capacity returns, got {result:?}")
@@ -70,11 +70,11 @@ async fn poll_write_defers_post_drain_write_zero_after_accepted_plaintext() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_write(&mut cx, b"hello") {
+    match client_tls.poll_write(&mut cx, b"hello") {
         Poll::Ready(Ok(5)) => {}
         result => panic!("accepted plaintext must be reported before WriteZero, got {result:?}"),
     }
-    match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+    match client_tls.poll_flush(&mut cx) {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WriteZero => {}
         result => panic!("the deferred WriteZero must surface on flush, got {result:?}"),
     }
@@ -97,7 +97,7 @@ async fn poll_write_propagates_pre_drain_transport_error() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_write(&mut cx, b"more") {
+    match client_tls.poll_write(&mut cx, b"more") {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
         result => panic!("pending ciphertext errors must precede new plaintext, got {result:?}"),
     }
@@ -112,7 +112,7 @@ async fn poll_write_reports_write_zero_when_plaintext_capacity_is_zero() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_write(&mut cx, b"blocked") {
+    match client_tls.poll_write(&mut cx, b"blocked") {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WriteZero => {}
         result => panic!("zero plaintext capacity must report WriteZero, got {result:?}"),
     }
@@ -131,11 +131,11 @@ async fn poll_write_retries_ciphertext_after_post_drain_interrupted() {
     {
         let waker = futures_util::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
-        match Pin::new(&mut client_tls).poll_write(&mut cx, b"hello") {
+        match client_tls.poll_write(&mut cx, b"hello") {
             Poll::Ready(Ok(5)) => {}
             result => panic!("accepted plaintext must survive Interrupted, got {result:?}"),
         }
-        match Pin::new(&mut client_tls).poll_write(&mut cx, b"more") {
+        match client_tls.poll_write(&mut cx, b"more") {
             Poll::Ready(Ok(4)) => {}
             result => {
                 panic!("queued ciphertext should be retried before more data, got {result:?}")
@@ -158,11 +158,11 @@ async fn poll_write_defers_post_drain_transport_error() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_write(&mut cx, b"hello") {
+    match client_tls.poll_write(&mut cx, b"hello") {
         Poll::Ready(Ok(5)) => {}
         result => panic!("accepted plaintext must be reported before the error, got {result:?}"),
     }
-    match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+    match client_tls.poll_flush(&mut cx) {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
         result => panic!("the deferred transport error must surface on flush, got {result:?}"),
     }
@@ -180,11 +180,11 @@ async fn poll_write_surfaces_deferred_error_before_accepting_more_plaintext() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_write(&mut cx, b"accepted") {
+    match client_tls.poll_write(&mut cx, b"accepted") {
         Poll::Ready(Ok(8)) => {}
         result => panic!("accepted plaintext must precede the transport error, got {result:?}"),
     }
-    match Pin::new(&mut client_tls).poll_write(&mut cx, b"rejected") {
+    match client_tls.poll_write(&mut cx, b"rejected") {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
         result => panic!("the deferred error must precede more plaintext, got {result:?}"),
     }
@@ -204,15 +204,15 @@ async fn poll_write_retries_after_partial_ciphertext_progress_without_duplicatio
     {
         let waker = futures_util::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
-        match Pin::new(&mut client_tls).poll_write(&mut cx, b"hello") {
+        match client_tls.poll_write(&mut cx, b"hello") {
             Poll::Ready(Ok(5)) => {}
             result => panic!("partial ciphertext progress must preserve the write, got {result:?}"),
         }
-        match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+        match client_tls.poll_flush(&mut cx) {
             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
             result => panic!("the deferred transport error must surface once, got {result:?}"),
         }
-        match Pin::new(&mut client_tls).poll_flush(&mut cx) {
+        match client_tls.poll_flush(&mut cx) {
             Poll::Ready(Ok(())) => {}
             result => panic!("remaining ciphertext should be retryable, got {result:?}"),
         }
@@ -232,11 +232,11 @@ async fn poll_shutdown_surfaces_deferred_error_then_closes_without_duplication()
     {
         let waker = futures_util::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
-        match Pin::new(&mut client_tls).poll_write(&mut cx, b"hello") {
+        match client_tls.poll_write(&mut cx, b"hello") {
             Poll::Ready(Ok(5)) => {}
             result => panic!("accepted plaintext must survive the transport error, got {result:?}"),
         }
-        match Pin::new(&mut client_tls).poll_shutdown(&mut cx) {
+        match client_tls.poll_shutdown(&mut cx) {
             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
             result => panic!("shutdown must surface the deferred error first, got {result:?}"),
         }
@@ -258,7 +258,7 @@ async fn poll_write_drains_control_record_before_reporting_write_zero() {
             .await
             .unwrap();
     }
-    std::future::poll_fn(|cx| Pin::new(&mut server_stream).poll_flush(cx))
+    std::future::poll_fn(|cx| server_stream.poll_flush(cx))
         .await
         .unwrap();
 
@@ -266,8 +266,7 @@ async fn poll_write_drains_control_record_before_reporting_write_zero() {
         let waker = futures_util::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut read_storage = [0u8; 1];
-        let mut read_buf = rt::ReadBuf::new(&mut read_storage);
-        match Pin::new(&mut client_tls).poll_read(&mut cx, read_buf.unfilled()) {
+        match client_tls.poll_read(&mut cx, &mut read_storage) {
             Poll::Pending => {}
             result => {
                 panic!("processing a KeyUpdate should finish at transport Pending, got {result:?}")
@@ -276,7 +275,7 @@ async fn poll_write_drains_control_record_before_reporting_write_zero() {
         assert!(!client_tls.tls.wants_write());
 
         client_tls.tls.set_buffer_limit(Some(1));
-        match Pin::new(&mut client_tls).poll_write(&mut cx, b"x") {
+        match client_tls.poll_write(&mut cx, b"x") {
             Poll::Ready(Ok(1)) => {}
             result => panic!("poll_write should drain the KeyUpdate and retry, got {result:?}"),
         }
@@ -295,7 +294,7 @@ async fn empty_poll_write_does_not_wait_for_pending_ciphertext() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    match Pin::new(&mut client_tls).poll_write(&mut cx, &[]) {
+    match client_tls.poll_write(&mut cx, &[]) {
         Poll::Ready(Ok(0)) => {}
         result => panic!("empty poll_write must complete immediately, got {result:?}"),
     }

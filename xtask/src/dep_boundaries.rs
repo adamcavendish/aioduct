@@ -16,7 +16,6 @@ const TRACKED_HYPER_CRATES: &[&str] = &["hyper", "hyper-util"];
 /// deleted from this table so `hyper` can never regress back in.
 const MIGRATING_HYPER_ALLOWLIST: &[(&str, &str)] = &[
     ("crates/aioduct/Cargo.toml", "hyper"),
-    ("crates/aioduct-dpdk-net/Cargo.toml", "hyper"),
     ("crates/aioduct-dpdk/Cargo.toml", "hyper"),
 ];
 
@@ -1264,7 +1263,7 @@ compio-driver = { workspace = true, features = ["io-uring", "polling"], optional
 name = "aioduct-dpdk-net"
 
 [dependencies]
-hyper.workspace = true
+parking_lot.workspace = true
 "#,
         );
         write_manifest(
@@ -1715,10 +1714,10 @@ alias = { package = "\U00000068yper", version = "1" }
         write_valid_workspace(&root);
         write_manifest(
             &root,
-            "aioduct-dpdk-net",
+            "aioduct-dpdk",
             r#"
 [package]
-name = "aioduct-dpdk-net"
+name = "aioduct-dpdk"
 
 [dependencies]
 # hyper.workspace = true
@@ -1732,7 +1731,7 @@ hyper = { workspace = true, features = ["server"] }
         let err = check_repo_dep_boundaries(&root).unwrap_err();
         assert!(
             err.contains("stale migrating allowlist entry")
-                && err.contains("crates/aioduct-dpdk-net/Cargo.toml")
+                && err.contains("crates/aioduct-dpdk/Cargo.toml")
                 && err.contains("MIGRATING_HYPER_ALLOWLIST"),
             "{err}"
         );

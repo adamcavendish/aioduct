@@ -1,5 +1,5 @@
 use std::future::{poll_fn, ready};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
 
@@ -69,30 +69,29 @@ impl Drop for DummyStream {
     }
 }
 
-impl hyper::rt::Read for DummyStream {
+impl crate::io::PollRead for DummyStream {
     fn poll_read(
-        self: Pin<&mut Self>,
+        &mut self,
         _cx: &mut Context<'_>,
-        _buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+        buf: &mut [u8],
+    ) -> Poll<io::Result<crate::io::ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(crate::io::empty_read_buf_error()));
+        }
+        Poll::Ready(Ok(crate::io::ReadStatus::Eof))
     }
 }
 
-impl hyper::rt::Write for DummyStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl crate::io::PollWrite for DummyStream {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }

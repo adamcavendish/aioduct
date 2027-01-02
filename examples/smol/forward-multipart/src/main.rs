@@ -36,7 +36,10 @@ async fn start_upstream() -> SocketAddr {
             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(summary))))
         });
         http1::Builder::new()
-            .serve_connection(SmolIo::new(stream), service)
+            .serve_connection(
+                aioduct_example_support::hyper_io::HyperIo::new(SmolIo::new(stream)),
+                service,
+            )
             .await
             .unwrap();
     })
@@ -73,7 +76,10 @@ async fn start_broker(upstream: SocketAddr) -> SocketAddr {
             }
         });
         http1::Builder::new()
-            .serve_connection(SmolIo::new(stream), service)
+            .serve_connection(
+                aioduct_example_support::hyper_io::HyperIo::new(SmolIo::new(stream)),
+                service,
+            )
             .await
             .unwrap();
     })

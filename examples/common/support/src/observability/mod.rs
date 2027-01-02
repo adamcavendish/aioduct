@@ -10,10 +10,10 @@ pub mod fixture;
 use std::fmt::Display;
 use std::future::poll_fn;
 use std::io::IsTerminal;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::{
     AttemptEvent, BackoffState, ChannelDetachReason, ChannelHandoffInfo, ChannelHandoffMode,
     ChannelIoEvent, ChannelIoOperation, CleanupState, ConnectionAcquisitionEvent,
@@ -1076,13 +1076,9 @@ pub fn compact_display(value: impl Display) -> String {
     text
 }
 
-pub async fn channel_write_all<T: hyper::rt::Write + Unpin>(
-    io: &mut T,
-    mut bytes: &[u8],
-) -> std::io::Result<()> {
+pub async fn channel_write_all<T: PollWrite>(io: &mut T, mut bytes: &[u8]) -> std::io::Result<()> {
     while !bytes.is_empty() {
-        let written =
-            poll_fn(|cx| hyper::rt::Write::poll_write(Pin::new(&mut *io), cx, bytes)).await?;
+        let written = poll_fn(|cx| io.poll_write(cx, bytes)).await?;
         if written == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -1091,34 +1087,21 @@ pub async fn channel_write_all<T: hyper::rt::Write + Unpin>(
         }
         bytes = &bytes[written..];
     }
-    poll_fn(|cx| hyper::rt::Write::poll_flush(Pin::new(&mut *io), cx)).await
+    poll_fn(|cx| io.poll_flush(cx)).await
 }
 
-pub async fn channel_shutdown<T: hyper::rt::Write + Unpin>(io: &mut T) -> std::io::Result<()> {
-    poll_fn(|cx| hyper::rt::Write::poll_shutdown(Pin::new(&mut *io), cx)).await
+pub async fn channel_shutdown<T: PollWrite>(io: &mut T) -> std::io::Result<()> {
+    poll_fn(|cx| io.poll_shutdown(cx)).await
 }
 
-pub async fn channel_read_to_end<T: hyper::rt::Read + Unpin>(
-    io: &mut T,
-) -> std::io::Result<Vec<u8>> {
+pub async fn channel_read_to_end<T: PollRead>(io: &mut T) -> std::io::Result<Vec<u8>> {
     let mut output = Vec::new();
+    let mut buffer = [0_u8; 1024];
     loop {
-        let mut buffer = [0_u8; 1024];
-        let read = poll_fn(|cx| {
-            let mut read_buffer = hyper::rt::ReadBuf::new(&mut buffer);
-            match hyper::rt::Read::poll_read(Pin::new(&mut *io), cx, read_buffer.unfilled()) {
-                std::task::Poll::Ready(Ok(())) => {
-                    std::task::Poll::Ready(Ok(read_buffer.filled().len()))
-                }
-                std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(error)),
-                std::task::Poll::Pending => std::task::Poll::Pending,
-            }
-        })
-        .await?;
-        if read == 0 {
-            return Ok(output);
+        match poll_fn(|cx| io.poll_read(cx, &mut buffer)).await? {
+            ReadStatus::Bytes(read) => output.extend_from_slice(&buffer[..read]),
+            ReadStatus::Eof => return Ok(output),
         }
-        output.extend_from_slice(&buffer[..read]);
     }
 }
 

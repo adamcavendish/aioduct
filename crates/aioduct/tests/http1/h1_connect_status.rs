@@ -3,15 +3,15 @@
     any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
 
-use aioduct::runtime::RuntimeCompletion;
-use aioduct::{HttpClient, RequestBuilderExt};
-use hyper::rt::{Read, ReadBuf, Write};
-use smol::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use smol::net::{TcpListener, TcpStream};
 use std::future::poll_fn;
 use std::io;
-use std::pin::Pin;
 use std::time::Duration;
+
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
+use aioduct::runtime::RuntimeCompletion;
+use aioduct::{HttpClient, RequestBuilderExt};
+use smol::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use smol::net::{TcpListener, TcpStream};
 
 const CONNECT_LINE: &str = "CONNECT target.example:443 HTTP/1.1\r\n";
 
@@ -56,25 +56,23 @@ async fn serve(listener: TcpListener, status: u16, greeting: bool) -> io::Result
     socket.get_mut().write_all(b"y").await
 }
 
-async fn exchange<I: Read + Write + Unpin>(mut tunnel: I, greeting: bool) -> io::Result<()> {
-    let mut io = Pin::new(&mut tunnel);
-    assert_eq!(poll_fn(|cx| io.as_mut().poll_write(cx, b"q")).await?, 1);
-    poll_fn(|cx| io.as_mut().poll_flush(cx)).await?;
+async fn exchange<I: PollRead + PollWrite>(mut tunnel: I, greeting: bool) -> io::Result<()> {
+    assert_eq!(poll_fn(|cx| tunnel.poll_write(cx, b"q")).await?, 1);
+    poll_fn(|cx| tunnel.poll_flush(cx)).await?;
     let expected: &[u8] = if greeting { b"xy" } else { b"y" };
     let mut bytes = [0; 2];
-    let mut buf = ReadBuf::new(&mut bytes[..expected.len()]);
-    while buf.filled().len() < expected.len() {
-        let before = buf.filled().len();
-        poll_fn(|cx| io.as_mut().poll_read(cx, buf.unfilled())).await?;
-        if before == buf.filled().len() {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+    let mut filled = 0;
+    while filled < expected.len() {
+        match poll_fn(|cx| tunnel.poll_read(cx, &mut bytes[filled..expected.len()])).await? {
+            ReadStatus::Bytes(n) => filled += n,
+            ReadStatus::Eof => return Err(io::ErrorKind::UnexpectedEof.into()),
         }
     }
-    assert_eq!(buf.filled(), expected);
+    assert_eq!(&bytes[..expected.len()], expected);
     Ok(())
 }
 
-async fn check<I: Read + Write + Unpin>(
+async fn check<I: PollRead + PollWrite>(
     statuses: &[u16],
     open: impl AsyncFn(http::Uri, u16) -> Result<I, aioduct::AioductError>,
 ) {

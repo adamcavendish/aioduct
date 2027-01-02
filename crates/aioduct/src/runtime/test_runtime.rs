@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use aioduct_test_server::TokioIo;
-
 use crate::core::time::MonoTime;
 use crate::error::AioductError;
+use crate::io::{
+    PollRead, PollWrite, ReadStatus, empty_read_buf_error, poll_retry_interrupted,
+    read_status_from_len, total_io_slice_len, validate_write_len,
+};
 use crate::mode::SendMode;
 use crate::runtime::{
     BlockingRuntime, ConnectorSend, RuntimeCompletion, RuntimePoll, TransportLifetime,
@@ -142,41 +144,132 @@ impl BlockingRuntime for DevPollRuntime {
     }
 }
 
-/// Crate-local wrapper over `aioduct_test_server::TokioIo<tokio::net::TcpStream>`
-/// implementing [`SocketConfig`](crate::runtime::SocketConfig) for [`DevTcpConnector`].
-pub(crate) struct DevTcpStream(TokioIo<tokio::net::TcpStream>);
+/// Crate-internal `PollRead` / `PollWrite` wrapper over `dev-dependencies`'s
+/// `tokio::io::{AsyncRead, AsyncWrite}`, available in unit tests even when
+/// `aioduct`'s public `tokio` feature is disabled.
+pub(crate) struct DevTokioIo<T>(T);
+
+impl<T> DevTokioIo<T> {
+    pub(crate) fn new(inner: T) -> Self {
+        Self(inner)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn inner(&self) -> &T {
+        &self.0
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> PollRead for DevTokioIo<T> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
+        let cap = buf.len();
+        match poll_retry_interrupted(|| {
+            let mut tbuf = tokio::io::ReadBuf::new(buf);
+            match tokio::io::AsyncRead::poll_read(Pin::new(&mut self.0), cx, &mut tbuf) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(tbuf.filled().len())),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            }
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(read_status_from_len(n, cap)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> PollWrite for DevTokioIo<T> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match poll_retry_interrupted(|| {
+            tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, buf.len())),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx))
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.0), cx))
+    }
+
+    fn poll_write_vectored(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let offered = total_io_slice_len(bufs);
+        if offered == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        match poll_retry_interrupted(|| {
+            tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.0), cx, bufs)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, offered)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        tokio::io::AsyncWrite::is_write_vectored(&self.0)
+    }
+}
+
+/// Crate-local wrapper over `tokio::net::TcpStream` implementing
+/// [`SocketConfig`](crate::runtime::SocketConfig) for [`DevTcpConnector`].
+pub(crate) struct DevTcpStream(DevTokioIo<tokio::net::TcpStream>);
 
 impl DevTcpStream {
     pub(crate) fn new(stream: tokio::net::TcpStream) -> Self {
-        Self(TokioIo::new(stream))
+        Self(DevTokioIo::new(stream))
     }
 }
 
-impl hyper::rt::Read for DevTcpStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+impl PollRead for DevTcpStream {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        self.0.poll_read(cx, buf)
     }
 }
 
-impl hyper::rt::Write for DevTcpStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
+impl PollWrite for DevTcpStream {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_write(cx, buf)
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.poll_flush(cx)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        self.0.poll_write_vectored(cx, bufs)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
     }
 }
 
@@ -192,7 +285,7 @@ impl crate::runtime::SocketConfig for DevTcpStream {
 }
 
 /// Loopback TCP connector backed by `dev-dependencies`'s `tokio::net::TcpStream`
-/// and `aioduct_test_server::TokioIo`, independent of `aioduct`'s `tokio` feature.
+/// and [`DevTokioIo`], independent of `aioduct`'s `tokio` feature.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DevTcpConnector;
 
@@ -214,7 +307,7 @@ async fn connect_dev_tcp(
             tokio::net::TcpStream::connect(addr).await?
         };
         let _ = stream.set_nodelay(true);
-        Ok(DevTcpStream(TokioIo::new(stream)))
+        Ok(DevTcpStream::new(stream))
     };
     let result = crate::timeout::race_deadline(dial, lifetime.close_requested())
         .await

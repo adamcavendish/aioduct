@@ -20,7 +20,7 @@ aioduct uses hyper 1.x **the way it was intended** — as a protocol engine you 
 
 ## Features
 
-- **No hyper-util, no `h2` crate** — custom IO adapters directly against `hyper::rt` traits for HTTP/1.x, plus a built-in runtime-agnostic HTTP/2 engine
+- **No hyper-util, no `h2` crate** — runtime-agnostic `aioduct::io::{PollRead, PollWrite, ReadStatus}` byte-stream traits and custom IO adapters, plus a built-in runtime-agnostic HTTP/2 engine
 - **Multi-runtime** — tokio, smol, and compio (io_uring) via feature flags, plus a WASI Preview 2 guest client
 - **rustls TLS** — async handshake with ALPN-based HTTP/1.1 and HTTP/2 negotiation
 - **Connection pooling** — keyed by scheme, authority, protocol hint, proxy route, forced transport address, and effective HTTP/3 endpoint, with idle timeout and per-host limits plus `pool_stats()` diagnostics (hit/miss/eviction counters and per-host idle/active inventory)
@@ -476,8 +476,8 @@ pub trait RuntimeLocal: RuntimeCompletion {
 
 /// Send connector for a pre-resolved socket address.
 pub trait ConnectorSend: Clone + Send + Sync + 'static {
-    type Stream: hyper::rt::Read
-        + hyper::rt::Write
+    type Stream: aioduct::io::PollRead
+        + aioduct::io::PollWrite
         + SocketConfig
         + Send
         + Unpin
@@ -489,8 +489,8 @@ pub trait ConnectorSend: Clone + Send + Sync + 'static {
 
 /// Local connector for completion-based runtimes.
 pub trait ConnectorLocal: 'static {
-    type Stream: hyper::rt::Read
-        + hyper::rt::Write
+    type Stream: aioduct::io::PollRead
+        + aioduct::io::PollWrite
         + SocketConfig
         + Unpin
         + 'static;

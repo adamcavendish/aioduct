@@ -456,7 +456,7 @@ async fn connection_coalescing_reuses_h2_with_sans() {
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                    let io = aioduct_test_server::TokioIo::new(tls_stream);
                     let _ =
                         hyper::server::conn::http2::Builder::new(aioduct_test_server::TokioExec)
                             .serve_connection(

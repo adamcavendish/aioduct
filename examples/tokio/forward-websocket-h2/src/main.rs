@@ -31,7 +31,9 @@ async fn start_h2_ws_upstream() -> SocketAddr {
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = aioduct_example_support::hyper_io::HyperIo::new(
+                aioduct::runtime::tokio_rt::TokioIo::new(stream),
+            );
             tokio::spawn(async move {
                 let _ = server_http2::Builder::new(TokioExec)
                     .enable_connect_protocol()

@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 use std::thread;
 
 use aioduct::body::StreamingBody;
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::observer::Instant;
 use aioduct::{
     AioductError, ConnectionEstablishmentPhase, ConnectionObservation, ConnectionObservationEvent,
@@ -30,6 +31,44 @@ where
     T: hyper::rt::Write + Unpin,
 {
     std::future::poll_fn(|cx| hyper::rt::Write::poll_shutdown(Pin::new(&mut *io), cx))
+        .await
+        .map_err(|error| format!("tunnel shutdown failed: {error}"))
+}
+
+async fn poll_read_exact<T: PollRead>(io: &mut T, bytes: &mut [u8]) -> Result<(), String> {
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match std::future::poll_fn(|cx| io.poll_read(cx, &mut bytes[filled..]))
+            .await
+            .map_err(|error| format!("tunnel read failed: {error}"))?
+        {
+            ReadStatus::Bytes(read) => filled += read,
+            ReadStatus::Eof => {
+                return Err("tunnel closed before the expected bytes arrived".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn poll_write_all<T: PollWrite>(io: &mut T, bytes: &[u8]) -> Result<(), String> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let count = std::future::poll_fn(|cx| io.poll_write(cx, &bytes[written..]))
+            .await
+            .map_err(|error| format!("tunnel write failed: {error}"))?;
+        if count == 0 {
+            return Err("tunnel write returned zero".to_owned());
+        }
+        written += count;
+    }
+    std::future::poll_fn(|cx| io.poll_flush(cx))
+        .await
+        .map_err(|error| format!("tunnel flush failed: {error}"))
+}
+
+async fn poll_shutdown<T: PollWrite>(io: &mut T) -> Result<(), String> {
+    std::future::poll_fn(|cx| io.poll_shutdown(cx))
         .await
         .map_err(|error| format!("tunnel shutdown failed: {error}"))
 }
@@ -715,7 +754,6 @@ macro_rules! protocol_semantics_contract {
                     PrefaceGate, ProbeClose, closed_after_settings_peer, delayed_settings_peer,
                     invalid_settings_peer,
                 };
-                use aioduct_test_server::upgrade::{hyper_read_exact, hyper_write_all};
                 use bytes::Bytes;
                 use futures_channel::oneshot as futures_oneshot;
                 use futures_util::future::{Either, join, join3, select};
@@ -727,7 +765,8 @@ macro_rules! protocol_semantics_contract {
 
                 use super::super::super::{
                     H1UpgradeServer, H2BodyLenServer, H2CancelServer, H2ForwardServer, H2MuxServer,
-                    PrefaceObserver, RuntimeCompletion, hyper_shutdown, one_shot_body,
+                    PrefaceObserver, RuntimeCompletion, one_shot_body, poll_read_exact,
+                    poll_shutdown, poll_write_all,
                 };
 
                 //= references/rfc/rfc9110.txt#section-15.2.2
@@ -760,13 +799,13 @@ macro_rules! protocol_semantics_contract {
                         assert_eq!(response.version(), Version::HTTP_11);
 
                         let mut upgraded = response.upgrade().await.unwrap();
-                        hyper_write_all(&mut upgraded, payload).await.unwrap();
+                        poll_write_all(&mut upgraded, payload).await.unwrap();
 
                         let mut reply = vec![0u8; 5 + payload.len()];
-                        hyper_read_exact(&mut upgraded, &mut reply).await.unwrap();
+                        poll_read_exact(&mut upgraded, &mut reply).await.unwrap();
                         assert_eq!(&reply, b"echo:hello-upgrade-contract");
 
-                        hyper_shutdown(&mut upgraded).await.unwrap();
+                        poll_shutdown(&mut upgraded).await.unwrap();
                         drop(upgraded);
                     })
                     .unwrap();

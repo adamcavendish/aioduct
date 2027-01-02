@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hyper::client::conn::http1;
-use hyper::rt::{Read, Write};
 
 use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::error::AioductError;
@@ -16,12 +15,14 @@ use crate::h2_transport::{
     handshake_with_clock_instance,
 };
 use crate::http2::Http2Config;
+use crate::io::{PollRead, PollWrite};
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 #[cfg(feature = "rustls")]
 use crate::observer::ConnectionEstablishmentPhase;
 use crate::observer::transport::TransportObservation;
 use crate::observer::{AcquisitionPhases, ConnectionObservationOwner};
 use crate::pool::{H2Body, PooledConnection, ProtocolHint};
+use crate::runtime::hyper_io::HyperIo;
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::time::MonoClock;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
@@ -123,7 +124,7 @@ fn spawn_local_boxed<R: RuntimeLocal>(fut: LocalTaskFuture) {
 /// transport stream `S` so HTTP/1, HTTP/2, and TLS handshake drivers compile
 /// once per execution mode (`SendMode` / `LocalMode`).
 trait ProtocolMode: ExecutionMode {
-    type DynIo: Read + Write + Unpin + 'static;
+    type DynIo: PollRead + PollWrite + Unpin + 'static;
     type SpawnFuture: Future<Output = ()> + 'static;
     type H2Clock: H2Clock + Copy + 'static;
 
@@ -134,7 +135,7 @@ trait ProtocolMode: ExecutionMode {
 
     fn spawn_h1(
         pooled: &mut PooledConnection<Self::BoxBody>,
-        conn: http1::Connection<Self::DynIo, Self::BoxBody>,
+        conn: http1::Connection<HyperIo<Self::DynIo>, Self::BoxBody>,
         transport: Option<TransportObservation>,
         group: &TaskGroup,
         spawn: fn(Self::SpawnFuture),
@@ -165,7 +166,7 @@ impl ProtocolMode for SendMode {
 
     fn spawn_h1(
         pooled: &mut PooledConnection<BoxBodySend>,
-        conn: http1::Connection<DynIoSend, BoxBodySend>,
+        conn: http1::Connection<HyperIo<DynIoSend>, BoxBodySend>,
         transport: Option<TransportObservation>,
         group: &TaskGroup,
         spawn: fn(SendTaskFuture),
@@ -211,7 +212,7 @@ impl ProtocolMode for LocalMode {
 
     fn spawn_h1(
         pooled: &mut PooledConnection<BoxBodyLocal>,
-        conn: http1::Connection<DynIoLocal, BoxBodyLocal>,
+        conn: http1::Connection<HyperIo<DynIoLocal>, BoxBodyLocal>,
         transport: Option<TransportObservation>,
         group: &TaskGroup,
         spawn: fn(LocalTaskFuture),
@@ -280,7 +281,8 @@ async fn connect_h1_erased<M: ProtocolMode>(
         M::attach_observation(&mut stream, transport.clone());
     }
     let close_guard = group.close_on_drop();
-    let (sender, conn) = match http1::handshake(stream).await {
+    // TODO(#810): Remove HyperIo wrapper once native h1_transport replaces hyper::client::conn::http1.
+    let (sender, conn) = match http1::handshake(HyperIo::new(stream)).await {
         Ok(value) => value,
         Err(error) => {
             return Err(fail_group_establishment(&group, observation.as_ref(), error.into()).await);
@@ -496,10 +498,10 @@ where
 /// [`LocalMode`] (`R: RuntimeLocal`, `!Send` streams allowed).
 pub(crate) trait ConnectProtocolMode<R: RuntimeCompletion, S>: ExecutionMode
 where
-    S: Read + Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     #[cfg(all(test, feature = "rustls"))]
-    type TlsIo: Read + Write + Unpin + 'static;
+    type TlsIo: PollRead + PollWrite + Unpin + 'static;
 
     fn handshake_h1_with_observation(
         stream: S,
@@ -543,7 +545,7 @@ where
 impl<R, S> ConnectProtocolMode<R, S> for SendMode
 where
     R: RuntimePoll,
-    S: Read + Write + Send + Unpin + 'static,
+    S: PollRead + PollWrite + Send + Unpin + 'static,
 {
     #[cfg(all(test, feature = "rustls"))]
     type TlsIo = DynIoSend;
@@ -649,7 +651,7 @@ where
 impl<R, S> ConnectProtocolMode<R, S> for LocalMode
 where
     R: RuntimeLocal,
-    S: Read + Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     #[cfg(all(test, feature = "rustls"))]
     type TlsIo = DynIoLocal;
@@ -770,7 +772,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         force_h2c: bool,
     ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         self.connect_plaintext_with_hint_observed(
@@ -791,7 +793,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         group: TaskGroup,
     ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         if force_h2c {
@@ -809,7 +811,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         stream: S,
     ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         self.connect_h1_with_observation(
@@ -828,7 +830,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         group: TaskGroup,
     ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         M::handshake_h1_with_observation(stream, observation, group, &self.core.clock)
@@ -840,7 +842,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         stream: S,
     ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         self.connect_h2_prior_knowledge_with_observation(
@@ -864,7 +866,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         group: TaskGroup,
     ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         self.handshake_h2(
@@ -884,7 +886,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         group: TaskGroup,
     ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         M::handshake_h2_with_observation(
@@ -906,7 +908,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         group: TaskGroup,
     ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         self.handshake_h2(
@@ -924,7 +926,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         host: &str,
     ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         self.connect_tls_with_hint_observed_with_owner(
@@ -950,7 +952,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         acquisition: Option<&'a mut AcquisitionPhases<'b>>,
     ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         M::connect_tls_with_observation(
@@ -981,7 +983,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         on_tls_complete: F,
     ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
         F: FnOnce(&TlsStream<M::TlsIo>, Duration),
     {
@@ -1012,7 +1014,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         _acquisition: Option<&'a mut AcquisitionPhases<'b>>,
     ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
         Err(tls_feature_missing_observed(observation.as_ref()))
@@ -1408,7 +1410,7 @@ mod tests {
         use std::io;
         use std::marker::PhantomData;
         use std::net::SocketAddr;
-        use std::pin::{Pin, pin};
+        use std::pin::pin;
         use std::rc::Rc;
         use std::sync::{Arc, Mutex};
         use std::task::{Context, Poll, Waker};
@@ -1416,11 +1418,10 @@ mod tests {
 
         use crate::core::time::MonoTime;
 
-        use hyper::rt::{Read, ReadBufCursor, Write};
-
         use crate::client::HttpEngineBuilder;
         use crate::error::{AioductError, HttpProtocolError, HttpProtocolVersion};
         use crate::http2::Http2Config;
+        use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
         use crate::mode::{EngineMode, LocalMode, SendMode};
         use crate::observer::{
             ConnectionObservation, ConnectionObservationEvent, ConnectionObservationOwner,
@@ -1512,7 +1513,7 @@ mod tests {
 
             async fn write_all_bytes(&mut self, mut data: &[u8]) -> io::Result<()> {
                 while !data.is_empty() {
-                    let n = poll_fn(|cx| Pin::new(&mut *self).poll_write(cx, data)).await?;
+                    let n = poll_fn(|cx| self.poll_write(cx, data)).await?;
                     data = &data[n..];
                 }
                 Ok(())
@@ -1545,37 +1546,36 @@ mod tests {
             }
         }
 
-        impl Read for MemoryDuplex {
+        impl PollRead for MemoryDuplex {
             fn poll_read(
-                self: Pin<&mut Self>,
+                &mut self,
                 cx: &mut Context<'_>,
-                mut buf: ReadBufCursor<'_>,
-            ) -> Poll<io::Result<()>> {
+                buf: &mut [u8],
+            ) -> Poll<io::Result<ReadStatus>> {
+                if buf.is_empty() {
+                    return Poll::Ready(Err(empty_read_buf_error()));
+                }
                 let mut incoming = self.incoming.lock().unwrap();
                 if incoming.buf.is_empty() {
                     if incoming.write_closed {
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(ReadStatus::Eof));
                     }
                     incoming.read_waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
-                let n = buf.remaining().min(incoming.buf.len());
-                let mut tmp = [0u8; 4096];
-                let n = n.min(tmp.len());
-                for slot in &mut tmp[..n] {
+                let n = buf.len().min(incoming.buf.len());
+                for slot in &mut buf[..n] {
                     *slot = incoming.buf.pop_front().unwrap();
                 }
-                buf.put_slice(&tmp[..n]);
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(ReadStatus::Bytes(n)))
             }
         }
 
-        impl Write for MemoryDuplex {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
+        impl PollWrite for MemoryDuplex {
+            fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+                if buf.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
                 let waker = {
                     let mut outgoing = self.outgoing.lock().unwrap();
                     if outgoing.write_closed || outgoing.read_closed {
@@ -1593,11 +1593,11 @@ mod tests {
                 Poll::Ready(Ok(buf.len()))
             }
 
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
 
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 self.close_write();
                 Poll::Ready(Ok(()))
             }
@@ -1628,34 +1628,39 @@ mod tests {
             }
         }
 
-        impl<S: Read + Unpin> Read for LocalStream<S> {
+        impl<S: PollRead> PollRead for LocalStream<S> {
             fn poll_read(
-                mut self: Pin<&mut Self>,
+                &mut self,
                 cx: &mut Context<'_>,
-                buf: ReadBufCursor<'_>,
-            ) -> Poll<io::Result<()>> {
-                Pin::new(&mut self.inner).poll_read(cx, buf)
+                buf: &mut [u8],
+            ) -> Poll<io::Result<ReadStatus>> {
+                self.inner.poll_read(cx, buf)
             }
         }
 
-        impl<S: Write + Unpin> Write for LocalStream<S> {
-            fn poll_write(
-                mut self: Pin<&mut Self>,
+        impl<S: PollWrite> PollWrite for LocalStream<S> {
+            fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+                self.inner.poll_write(cx, buf)
+            }
+
+            fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.inner.poll_flush(cx)
+            }
+
+            fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.inner.poll_shutdown(cx)
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                self.inner.is_write_vectored()
+            }
+
+            fn poll_write_vectored(
+                &mut self,
                 cx: &mut Context<'_>,
-                buf: &[u8],
+                bufs: &[io::IoSlice<'_>],
             ) -> Poll<io::Result<usize>> {
-                Pin::new(&mut self.inner).poll_write(cx, buf)
-            }
-
-            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Pin::new(&mut self.inner).poll_flush(cx)
-            }
-
-            fn poll_shutdown(
-                mut self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                Pin::new(&mut self.inner).poll_shutdown(cx)
+                self.inner.poll_write_vectored(cx, bufs)
             }
         }
 
@@ -1724,7 +1729,7 @@ mod tests {
             ) where
                 R: RuntimePoll,
                 C: ConnectorSend,
-                S: Read + Write + Send + Unpin + 'static,
+                S: PollRead + PollWrite + Send + Unpin + 'static,
             {
                 let [s1, s2, s3, s4, s5, s6] = streams;
                 assert_send(engine.connect_h1_with_observation(s1, obs.clone(), group.clone()));
@@ -1771,7 +1776,7 @@ mod tests {
             ) where
                 R: RuntimeLocal,
                 C: ConnectorLocal + Clone,
-                S: Read + Write + Unpin + 'static,
+                S: PollRead + PollWrite + Unpin + 'static,
             {
                 let [s1, s2, s3, s4, s5, s6] = streams;
                 assert_future(engine.connect_h1_with_observation(s1, obs.clone(), group.clone()));
@@ -1811,7 +1816,7 @@ mod tests {
 
             #[cfg(feature = "rustls")]
             #[allow(dead_code)]
-            fn check_tls_connect_stream<S: Read + Write + Send + Unpin>(
+            fn check_tls_connect_stream<S: PollRead + PollWrite + Send + Unpin>(
                 connector: &crate::tls::RustlsConnector,
                 send_stream: S,
                 local_stream: LocalStream<S>,
@@ -1829,7 +1834,7 @@ mod tests {
                 expect_local_handoff: bool,
             ) where
                 R: RuntimeCompletion,
-                S: Read + Write + Unpin + 'static,
+                S: PollRead + PollWrite + Unpin + 'static,
                 M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
             {
                 let (engine, events) = build_engine::<R, M>(
@@ -2097,7 +2102,7 @@ mod tests {
                 spawn_preface_then_close_peer: impl Fn(MemoryDuplex),
             ) where
                 R: RuntimeCompletion,
-                S: Read + Write + Unpin + 'static,
+                S: PollRead + PollWrite + Unpin + 'static,
                 M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
             {
                 let (observer, events) = RecordingObserver::new(
@@ -2469,7 +2474,7 @@ mod tests {
             async fn run<R, M, S>(wrap: impl FnOnce(MemoryDuplex) -> S)
             where
                 R: RuntimeCompletion,
-                S: Read + Write + Unpin + 'static,
+                S: PollRead + PollWrite + Unpin + 'static,
                 M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
             {
                 let (engine, events) = build_engine::<R, M>(Interest::CONNECTION_ESTABLISHMENT);
@@ -2635,7 +2640,7 @@ mod tests {
                 expect_local_handoff_for_h1: bool,
             ) where
                 R: RuntimeCompletion,
-                S: Read + Write + Unpin + 'static,
+                S: PollRead + PollWrite + Unpin + 'static,
                 M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
             {
                 let connector =
@@ -3158,7 +3163,7 @@ mod tests {
             fn run<R, M, S>(rt: &FakeHandle, wrap: impl Fn(MemoryDuplex) -> S)
             where
                 R: RuntimeCompletion,
-                S: Read + Write + Unpin + 'static,
+                S: PollRead + PollWrite + Unpin + 'static,
                 M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
             {
                 let (engine, events) = build_engine::<R, M>(
@@ -3297,12 +3302,15 @@ mod tests {
                 trigger: FaultTrigger,
             }
 
-            impl Read for FaultClockStream {
+            impl PollRead for FaultClockStream {
                 fn poll_read(
-                    mut self: Pin<&mut Self>,
+                    &mut self,
                     cx: &mut Context<'_>,
-                    buf: ReadBufCursor<'_>,
-                ) -> Poll<io::Result<()>> {
+                    buf: &mut [u8],
+                ) -> Poll<io::Result<ReadStatus>> {
+                    if buf.is_empty() {
+                        return Poll::Ready(Err(empty_read_buf_error()));
+                    }
                     if let Some(kind) = self.trigger.take_read_or_register(cx.waker()) {
                         return Poll::Ready(Err(io::Error::new(
                             kind,
@@ -3312,16 +3320,19 @@ mod tests {
                             },
                         )));
                     }
-                    Pin::new(&mut self.inner).poll_read(cx, buf)
+                    self.inner.poll_read(cx, buf)
                 }
             }
 
-            impl Write for FaultClockStream {
+            impl PollWrite for FaultClockStream {
                 fn poll_write(
-                    mut self: Pin<&mut Self>,
+                    &mut self,
                     cx: &mut Context<'_>,
                     buf: &[u8],
                 ) -> Poll<io::Result<usize>> {
+                    if buf.is_empty() {
+                        return Poll::Ready(Ok(0));
+                    }
                     if let Some(kind) = self.trigger.take_write() {
                         return Poll::Ready(Err(io::Error::new(
                             kind,
@@ -3331,21 +3342,15 @@ mod tests {
                             },
                         )));
                     }
-                    Pin::new(&mut self.inner).poll_write(cx, buf)
+                    self.inner.poll_write(cx, buf)
                 }
 
-                fn poll_flush(
-                    mut self: Pin<&mut Self>,
-                    cx: &mut Context<'_>,
-                ) -> Poll<io::Result<()>> {
-                    Pin::new(&mut self.inner).poll_flush(cx)
+                fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    self.inner.poll_flush(cx)
                 }
 
-                fn poll_shutdown(
-                    mut self: Pin<&mut Self>,
-                    cx: &mut Context<'_>,
-                ) -> Poll<io::Result<()>> {
-                    Pin::new(&mut self.inner).poll_shutdown(cx)
+                fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    self.inner.poll_shutdown(cx)
                 }
             }
 
@@ -3354,7 +3359,7 @@ mod tests {
             fn run<R, M, S>(rt: &FakeHandle, wrap: impl Fn(FaultClockStream) -> S)
             where
                 R: RuntimeCompletion,
-                S: Read + Write + Unpin + 'static,
+                S: PollRead + PollWrite + Unpin + 'static,
                 M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
             {
                 let (engine, _events) = build_engine::<R, M>(Interest::CONNECTION_ESTABLISHMENT);
@@ -3543,7 +3548,7 @@ mod tests {
             fn run<R, M, S>(rt: &FakeHandle, wrap: impl Fn(MemoryDuplex) -> S)
             where
                 R: RuntimeCompletion,
-                S: Read + Write + Unpin + 'static,
+                S: PollRead + PollWrite + Unpin + 'static,
                 M: EngineMode<R, NoopConnector, HookedObserver> + ConnectProtocolMode<R, S>,
             {
                 let observer = HookedObserver::default();

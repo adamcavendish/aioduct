@@ -17,6 +17,7 @@ use aioduct::__fuzz::upgrade::{
     make_observed_response, protocol_from_static,
 };
 use aioduct::error::AioductError;
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::mode::{LocalMode, SendMode};
 use aioduct::observer::{
     ChannelDetachReason, ChannelHandoffMode, ChannelIoEvent, ChannelIoOperation, Interest,
@@ -96,19 +97,19 @@ pub(crate) struct FuzzMockIoConfig {
 /// Stream I/O operation executed against an upgraded or managed handle.
 #[derive(Clone, Debug)]
 pub(crate) enum FuzzStreamOp {
-    /// Poll `hyper::rt::Read` into a buffer of the requested size.
+    /// Poll [`PollRead::poll_read`] into a buffer of the requested size.
     Read {
         /// Requested buffer capacity in bytes.
         cap: u16,
     },
-    /// Poll `hyper::rt::Write` with the given bytes.
+    /// Poll [`PollWrite::poll_write`] with the given bytes.
     Write {
         /// Bytes to write.
         data: Vec<u8>,
     },
-    /// Poll `hyper::rt::Write::poll_flush`.
+    /// Poll [`PollWrite::poll_flush`].
     Flush,
-    /// Poll `hyper::rt::Write::poll_shutdown`.
+    /// Poll [`PollWrite::poll_shutdown`].
     Shutdown,
     /// Advance the mock driver / owner future one step.
     StepDriver,
@@ -284,11 +285,11 @@ pub(crate) enum FuzzHandoffOp {
 /// Operation on a `Channel` state machine in Track 3.
 #[derive(Clone, Debug)]
 pub(crate) enum FuzzChannelOp {
-    /// Call `Channel::read(available, delivered)`.
+    /// Call `Channel::read(ReadStatus::Bytes(delivered) | ReadStatus::Eof)`.
     Read {
-        /// Caller buffer capacity in bytes.
+        /// Caller buffer capacity in bytes (`0` is a no-op).
         available: u16,
-        /// Bytes delivered (clamped to `available`).
+        /// Bytes delivered (clamped to `available`; `0` with `available > 0` signals EOF).
         delivered: u16,
     },
     /// Call `Channel::written(accepted)`.
@@ -546,18 +547,17 @@ impl Drop for MockIoHandle {
     }
 }
 
-impl hyper::rt::Read for MockIoHandle {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for MockIoHandle {
+    fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PollRead::poll_read requires a non-empty buffer",
+            )));
+        }
         let Ok(mut s) = self.0.lock() else {
             return Poll::Ready(Err(io::Error::other("poisoned")));
         };
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
         let call = s.read_calls;
         s.read_calls = s.read_calls.wrapping_add(1);
         if call < 16 && (s.read_pending_mask & (1u16 << call)) != 0 {
@@ -572,26 +572,28 @@ impl hyper::rt::Read for MockIoHandle {
         }
         if s.read_data.is_empty() {
             s.eof_delivered = true;
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(ReadStatus::Eof));
         }
         let cap = if s.read_chunk_cap == 0 {
-            buf.remaining()
+            buf.len()
         } else {
-            buf.remaining().min(s.read_chunk_cap)
+            buf.len().min(s.read_chunk_cap)
         };
         let to_copy = s.read_data.len().min(cap);
-        let chunk: Vec<u8> = s.read_data.drain(..to_copy).collect();
-        buf.put_slice(&chunk);
-        Poll::Ready(Ok(()))
+        for slot in &mut buf[..to_copy] {
+            if let Some(b) = s.read_data.pop_front() {
+                *slot = b;
+            }
+        }
+        Poll::Ready(Ok(ReadStatus::Bytes(to_copy)))
     }
 }
 
-impl hyper::rt::Write for MockIoHandle {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for MockIoHandle {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let Ok(mut s) = self.0.lock() else {
             return Poll::Ready(Err(io::Error::other("poisoned")));
         };
@@ -616,7 +618,7 @@ impl hyper::rt::Write for MockIoHandle {
         Poll::Ready(Ok(accepted))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Ok(mut s) = self.0.lock() else {
             return Poll::Ready(Err(io::Error::other("poisoned")));
         };
@@ -631,7 +633,7 @@ impl hyper::rt::Write for MockIoHandle {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Ok(mut s) = self.0.lock() else {
             return Poll::Ready(Err(io::Error::other("poisoned")));
         };
@@ -1147,7 +1149,7 @@ pub(crate) fn drive_stream_ops<T>(
     ops: &[FuzzStreamOp],
     mut on_into_inner: impl FnMut(T) -> Option<T>,
 ) where
-    T: hyper::rt::Read + hyper::rt::Write + Unpin,
+    T: PollRead + PollWrite,
 {
     let mut read_out = Vec::new();
     let mut write_accepted = Vec::new();
@@ -1166,27 +1168,47 @@ pub(crate) fn drive_stream_ops<T>(
                 if let Some(io) = handle.as_mut() {
                     let size = (*cap as usize).min(MAX_BUFFER_CAP);
                     let mut buf = vec![0u8; size];
-                    let mut hbuf = hyper::rt::ReadBuf::new(&mut buf);
-                    match Pin::new(io).poll_read(&mut cx, hbuf.unfilled()) {
-                        Poll::Ready(Ok(())) => {
+                    match io.poll_read(&mut cx, &mut buf) {
+                        Poll::Ready(Ok(ReadStatus::Bytes(n))) => {
+                            assert!(
+                                size > 0 && (1..=size).contains(&n),
+                                "PollRead::poll_read returned invalid byte count {n} for buf len {size}"
+                            );
                             read_pending = false;
-                            let n = hbuf.filled().len();
-                            read_out.extend_from_slice(hbuf.filled());
-                            let _ = n;
+                            read_out.extend_from_slice(&buf[..n]);
+                        }
+                        Poll::Ready(Ok(ReadStatus::Eof)) => {
+                            assert!(
+                                size > 0,
+                                "PollRead::poll_read must not return Eof for empty buffer"
+                            );
+                            read_pending = false;
                         }
                         Poll::Ready(Err(err)) => {
-                            read_pending = false;
-                            if driver_dropped {
+                            if size == 0 {
                                 assert_eq!(
                                     err.kind(),
-                                    io::ErrorKind::NotConnected,
-                                    "revoked handle must report NotConnected"
+                                    io::ErrorKind::InvalidInput,
+                                    "empty buffer poll_read must return InvalidInput"
                                 );
                             } else {
-                                saw_read_error = true;
+                                read_pending = false;
+                                if driver_dropped {
+                                    assert_eq!(
+                                        err.kind(),
+                                        io::ErrorKind::NotConnected,
+                                        "revoked handle must report NotConnected"
+                                    );
+                                } else {
+                                    saw_read_error = true;
+                                }
                             }
                         }
                         Poll::Pending => {
+                            assert!(
+                                size > 0,
+                                "PollRead::poll_read must not return Pending for empty buffer"
+                            );
                             read_pending = true;
                         }
                     }
@@ -1195,13 +1217,25 @@ pub(crate) fn drive_stream_ops<T>(
             FuzzStreamOp::Write { data } => {
                 if let Some(io) = handle.as_mut() {
                     let slice = &data[..data.len().min(MAX_PAYLOAD)];
-                    match Pin::new(io).poll_write(&mut cx, slice) {
+                    match io.poll_write(&mut cx, slice) {
                         Poll::Ready(Ok(n)) => {
-                            write_pending = false;
-                            assert!(n <= slice.len(), "write accepted more than buffer len");
-                            write_accepted.extend_from_slice(&slice[..n]);
+                            if slice.is_empty() {
+                                assert_eq!(n, 0, "empty write must return Ok(0)");
+                            } else {
+                                write_pending = false;
+                                assert!(
+                                    (1..=slice.len()).contains(&n),
+                                    "non-empty write must accept 1..={} bytes, got {n}",
+                                    slice.len()
+                                );
+                                write_accepted.extend_from_slice(&slice[..n]);
+                            }
                         }
                         Poll::Ready(Err(err)) => {
+                            assert!(
+                                !slice.is_empty(),
+                                "empty poll_write must return Ok(0), not Err({err})"
+                            );
                             write_pending = false;
                             if driver_dropped {
                                 assert_eq!(err.kind(), io::ErrorKind::NotConnected);
@@ -1210,6 +1244,10 @@ pub(crate) fn drive_stream_ops<T>(
                             }
                         }
                         Poll::Pending => {
+                            assert!(
+                                !slice.is_empty(),
+                                "empty poll_write must return Ok(0), not Pending"
+                            );
                             write_pending = true;
                         }
                     }
@@ -1217,7 +1255,7 @@ pub(crate) fn drive_stream_ops<T>(
             }
             FuzzStreamOp::Flush => {
                 if let Some(io) = handle.as_mut() {
-                    match Pin::new(io).poll_flush(&mut cx) {
+                    match io.poll_flush(&mut cx) {
                         Poll::Ready(Ok(())) => {
                             write_pending = false;
                         }
@@ -1237,7 +1275,7 @@ pub(crate) fn drive_stream_ops<T>(
             }
             FuzzStreamOp::Shutdown => {
                 if let Some(io) = handle.as_mut() {
-                    match Pin::new(io).poll_shutdown(&mut cx) {
+                    match io.poll_shutdown(&mut cx) {
                         Poll::Ready(Ok(())) => {
                             write_pending = false;
                         }

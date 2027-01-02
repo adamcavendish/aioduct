@@ -621,8 +621,8 @@ pre-resolved `SocketAddr`.
 
 ```rust
 pub trait ConnectorSend: Clone + Send + Sync + 'static {
-    type Stream: hyper::rt::Read
-        + hyper::rt::Write
+    type Stream: aioduct::io::PollRead
+        + aioduct::io::PollWrite
         + SocketConfig
         + Unpin
         + Send
@@ -636,8 +636,8 @@ pub trait ConnectorSend: Clone + Send + Sync + 'static {
 }
 
 pub trait ConnectorLocal: 'static {
-    type Stream: hyper::rt::Read
-        + hyper::rt::Write
+    type Stream: aioduct::io::PollRead
+        + aioduct::io::PollWrite
         + SocketConfig
         + Unpin
         + 'static;
@@ -715,7 +715,7 @@ let client = TokioClient::new();
   attached via `.system_*` or `DnsResolver<SystemClock>` attached via
   `.resolver(...)` for cross-runtime sharing).
 - `tokio_rt::TcpConnector` implements `ConnectorSend` using `tokio::net::TcpStream`. Sets `TCP_NODELAY` by default.
-- The `TokioIo` adapter bridges tokio's `AsyncRead`/`AsyncWrite` to hyper's `rt::Read`/`rt::Write`.
+- The `TokioIo` adapter bridges tokio's `AsyncRead`/`AsyncWrite` to `aioduct::io::{PollRead, PollWrite}` without `unsafe`.
 
 ### SmolRuntime + TcpConnector
 
@@ -733,7 +733,7 @@ let client = SmolClient::new();
   sleeps (capped at 24 days per OS wait so multi-decade delays stay below Linux
   `epoll`/`poll`, Windows IOCP `INFINITE`, and BSD/macOS `kevent` ceilings).
 - `smol_rt::TcpConnector` implements `ConnectorSend` using `smol::net::TcpStream`.
-- The `SmolIo` adapter bridges `futures_io::AsyncRead`/`AsyncWrite` to hyper's traits.
+- The `SmolIo` adapter bridges `futures_io::AsyncRead`/`AsyncWrite` to `aioduct::io::{PollRead, PollWrite}`.
 
 ### CompioRuntime + TcpConnector (Experimental)
 
@@ -761,10 +761,12 @@ Compio is a completion-based I/O runtime (io_uring on Linux, IOCP on Windows) wi
 
 **Important**: compio futures are `!Send` (they cannot be sent between threads). The `CompioClient` type alias uses `HttpEngine<..., LocalMode>`, which does not require `Send` bounds on futures or streams. This is safe because compio's thread-per-core model guarantees futures never cross thread boundaries.
 
-The smol and compio adapters use Hyper’s `ReadBufCursor::initialize_unfilled`
-before handing a `&mut [u8]` to a reader. Only a successful read advances
-the cursor. A reader that reports more bytes than the available space gets
-an `InvalidData` error.
+`aioduct::io::{PollRead, PollWrite}` operate directly on initialized `&mut [u8]`
+and `&[u8]` slices with an explicit `ReadStatus::{Bytes(usize), Eof}` return
+type — eliminating uninitialized-memory `unsafe` across all runtime adapters,
+distinguishing empty-buffer `InvalidInput` from clean peer EOF, and validating
+byte counts (`InvalidData` if an underlying reader or writer reports more bytes
+than buffer capacity, or `WriteZero` on a zero-byte non-empty write).
 
 ## HTTP/2 Connection Drivers
 
@@ -781,7 +783,7 @@ To add a new poll-based runtime:
 
 1. Implement `RuntimeCompletion` (with `type Mode = SendMode`) and `RuntimePoll` for your runtime marker type. Map your runtime's monotonic clock onto `aioduct::MonoTime` (for example `MonoTime::ZERO.saturating_add(elapsed)` from one fixed monotonic origin or virtual clock) so `now()`, `sleep()`, and `sleep_until()` share the exact same monotonic timeline, complete promptly on `Duration::ZERO` or past deadlines (`deadline <= Self::now()`), clamp or park without panicking on overflowing durations such as `Duration::MAX`, and supply UTC wall-clock readings via `system_time()`.
 2. Implement `ConnectorSend` for a connector struct that establishes TCP connections using your runtime's networking primitives.
-3. Provide an IO adapter that implements `hyper::rt::Read` and `hyper::rt::Write` by delegating to your runtime's native async IO traits.
+3. Provide an IO adapter that implements `aioduct::io::PollRead` and `aioduct::io::PollWrite` by delegating to your runtime's native async IO traits.
 
 For a thread-local runtime, implement `RuntimeCompletion` (with `type Mode = LocalMode`) and `RuntimeLocal` instead, with a `ConnectorLocal` implementation.
 
