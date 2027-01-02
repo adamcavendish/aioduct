@@ -71,9 +71,11 @@ let netrc = Netrc::parse(
 - Both `password` and `passwd` keywords are accepted.
 - The `account` and `macdef` keywords are recognized and skipped.
 
-- Credentials are sent only over HTTPS or loopback HTTP.
-- Cross-origin redirects clear the old Authorization field before matching the new destination.
-- Same-target retries reuse prepared authentication; Digest authentication is not overwritten.
+- Credentials are sent only over HTTPS or loopback HTTP. Plaintext loopback HTTP injection also requires the redirect chain not to have traversed a non-loopback host, preventing remote cleartext origins from pivoting into local services with loopback `.netrc` credentials.
+- Cross-origin redirects clear the old `Authorization` field before matching the new destination.
+- After a cross-origin redirect, `.netrc` `default` fallback credentials are suppressed so untrusted redirect targets cannot harvest default logins; an explicit `machine <host>` entry still applies on non-downgraded HTTPS (or loopback-only HTTP) destinations.
+- After an HTTPS-to-HTTP redirect downgrade, `.netrc` credential injection (both explicit `machine` and `default`) is disabled for the remainder of the redirect chain, even if the downgraded target is loopback or a later hop returns to HTTPS.
+- Same-target retries reuse prepared authentication (and preserve cross-origin / downgrade restrictions); Digest authentication is not overwritten.
 - Native Tokio, smol, compio and their blocking wrappers share this configuration.
   WASI guests can use the portable parser and lookup functions to supply
   credentials explicitly.

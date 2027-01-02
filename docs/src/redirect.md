@@ -19,7 +19,7 @@ Regardless of policy, aioduct follows RFC 9110 §15.4 semantics for method chang
 - **303** → `GET` and `HEAD` are preserved (with no body); all other methods change to `GET`, drop their body, and strip the seven content-specific headers (RFC 9110 §15.4.4).
 - **307, 308** → method, body, and content headers are always preserved for every method (RFC 9110 §§15.4.8, 15.4.9); a one-shot streaming body cannot be replayed and returns `AioductError::Redirect` without contacting the redirect target.
 
-Sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`) are automatically stripped when redirecting to a different origin. Headers whose `HeaderValue` is marked sensitive with `set_sensitive(true)` are stripped as well.
+Sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`) are automatically stripped when redirecting to a different origin. Headers whose `HeaderValue` is marked sensitive with `set_sensitive(true)` are stripped as well. Once a redirect crosses an origin boundary, client-level `digest_auth` refuses automatic `401` Digest challenges and `.netrc` suppresses `default` fallback credentials for the remainder of the redirect chain (including retries of the redirected hop); an HTTPS→HTTP downgrade disables all `.netrc` injection (even to loopback or later HTTPS hops), and traversing any non-loopback host blocks plaintext loopback `.netrc` injection as well.
 
 ## No Redirects
 

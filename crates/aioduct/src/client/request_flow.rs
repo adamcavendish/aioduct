@@ -13,7 +13,7 @@ use crate::digest_fields::{self, ContentDigestBody};
 use crate::error::AioductError;
 use crate::mode::{BoxRuntimeBody, ExecutionMode, SendMode};
 use crate::pool::PoolOrigin;
-use crate::redirect::RedirectAction;
+use crate::redirect::{RedirectAction, RedirectAuthContext};
 use crate::response::{Response, ResponseBody};
 use crate::runtime::RuntimeCompletion;
 
@@ -344,10 +344,11 @@ impl<B> HttpEngineCore<B> {
         &self,
         uri: &Uri,
         site_for_cookies: Option<&str>,
+        redirect_auth: RedirectAuthContext,
         headers: &mut HeaderMap,
     ) -> Option<HeaderValue> {
         if let Some(netrc) = &self.netrc {
-            netrc.apply(headers, uri);
+            netrc.apply_with_redirect_auth(headers, uri, redirect_auth);
         }
 
         let applied_cookie_header = if let Some(jar) = &self.cookie_jar
@@ -386,13 +387,14 @@ impl<B> HttpEngineCore<B> {
         &self,
         uri: &Uri,
         site_for_cookies: Option<&str>,
+        redirect_auth: RedirectAuthContext,
         previous_cookie_header: Option<&HeaderValue>,
         headers: &mut HeaderMap,
     ) -> Option<HeaderValue> {
         if let Some(previous_cookie_header) = previous_cookie_header {
             remove_cookie_contribution(headers, previous_cookie_header);
         }
-        self.prepare_request_headers_tracking(uri, site_for_cookies, headers)
+        self.prepare_request_headers_tracking(uri, site_for_cookies, redirect_auth, headers)
     }
 
     #[inline]

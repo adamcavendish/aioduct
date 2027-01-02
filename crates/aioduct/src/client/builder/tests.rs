@@ -41,7 +41,7 @@ use crate::observer::{
 use crate::pool::PoolOrigin;
 use crate::pool::{PoolKey, ProtocolHint, ProxyRoute};
 use crate::proxy::{ProxyChain, ProxyConfig, ProxySettings};
-use crate::redirect::RedirectPolicy;
+use crate::redirect::{RedirectAuthContext, RedirectPolicy};
 use crate::retry::RetryConfig;
 use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
 use crate::runtime::{
@@ -1838,11 +1838,12 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
 
             // Before wall clock reaches +60s, Cookie header is attached.
             let mut out_headers = HeaderMap::new();
-            let applied =
-                engine
-                    .inner
-                    .core
-                    .prepare_request_headers_tracking(&uri, None, &mut out_headers);
+            let applied = engine.inner.core.prepare_request_headers_tracking(
+                &uri,
+                None,
+                RedirectAuthContext::default(),
+                &mut out_headers,
+            );
             assert!(applied.is_some());
             assert_eq!(out_headers[COOKIE], "sid=abc");
 
@@ -1854,7 +1855,12 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
                 engine
                     .inner
                     .core
-                    .prepare_request_headers_tracking(&uri, None, &mut after_headers)
+                    .prepare_request_headers_tracking(
+                        &uri,
+                        None,
+                        RedirectAuthContext::default(),
+                        &mut after_headers,
+                    )
                     .is_none()
             );
             assert!(!after_headers.contains_key(COOKIE));

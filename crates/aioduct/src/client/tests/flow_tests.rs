@@ -7,6 +7,7 @@ use super::super::request_flow::RedirectReplayBody;
 use super::super::*;
 #[cfg(feature = "rustls")]
 use super::builder_tests::install_crypto;
+use crate::redirect::RedirectAuthContext;
 use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
@@ -927,7 +928,7 @@ fn prepare_request_headers_applies_cookies() {
 
     let uri: Uri = "http://example.com/page".parse().unwrap();
     let mut headers = HeaderMap::new();
-    core.prepare_request_headers_tracking(&uri, None, &mut headers);
+    core.prepare_request_headers_tracking(&uri, None, RedirectAuthContext::default(), &mut headers);
 
     let cookie_header = headers.get(http::header::COOKIE).unwrap().to_str().unwrap();
     assert!(
@@ -956,7 +957,7 @@ fn refresh_replay_headers_replaces_only_the_previous_jar_cookie() {
     let mut headers = HeaderMap::new();
     headers.insert(http::header::COOKIE, "caller=preserved".parse().unwrap());
     let previous = core
-        .prepare_request_headers_tracking(&uri, None, &mut headers)
+        .prepare_request_headers_tracking(&uri, None, RedirectAuthContext::default(), &mut headers)
         .unwrap();
 
     let mut redirected_response = http::HeaderMap::new();
@@ -967,7 +968,13 @@ fn refresh_replay_headers_replaces_only_the_previous_jar_cookie() {
     jar.store_from_response("example.com", "/", &redirected_response);
 
     let current = core
-        .refresh_replay_headers(&uri, None, Some(&previous), &mut headers)
+        .refresh_replay_headers(
+            &uri,
+            None,
+            RedirectAuthContext::default(),
+            Some(&previous),
+            &mut headers,
+        )
         .unwrap();
     assert_eq!(current, "session=new");
     assert_eq!(
@@ -982,7 +989,7 @@ fn prepare_request_headers_defers_host_until_protocol_is_known() {
     let uri: Uri = "http://example.com:8080/path".parse().unwrap();
     let mut headers = HeaderMap::new();
 
-    core.prepare_request_headers_tracking(&uri, None, &mut headers);
+    core.prepare_request_headers_tracking(&uri, None, RedirectAuthContext::default(), &mut headers);
 
     assert!(!headers.contains_key(http::header::HOST));
 }
@@ -994,7 +1001,7 @@ fn prepare_request_headers_does_not_overwrite_existing_host() {
     let mut headers = HeaderMap::new();
     headers.insert(http::header::HOST, "custom-host.com".parse().unwrap());
 
-    core.prepare_request_headers_tracking(&uri, None, &mut headers);
+    core.prepare_request_headers_tracking(&uri, None, RedirectAuthContext::default(), &mut headers);
 
     assert_eq!(headers.get(http::header::HOST).unwrap(), "custom-host.com");
 }
@@ -1006,7 +1013,7 @@ fn prepare_request_headers_no_cookie_jar_is_noop() {
     let mut headers = HeaderMap::new();
     headers.insert(http::header::HOST, "already-set".parse().unwrap());
 
-    core.prepare_request_headers_tracking(&uri, None, &mut headers);
+    core.prepare_request_headers_tracking(&uri, None, RedirectAuthContext::default(), &mut headers);
 
     assert!(headers.get(http::header::COOKIE).is_none());
     assert_eq!(headers.get(http::header::HOST).unwrap(), "already-set");

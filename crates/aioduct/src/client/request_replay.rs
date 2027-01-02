@@ -142,6 +142,7 @@ impl ReplayableRequestHead {
         &self.method
     }
 
+    #[cfg(feature = "__fuzz")]
     pub(super) fn uri(&self) -> &Uri {
         &self.uri
     }

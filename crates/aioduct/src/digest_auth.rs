@@ -5,6 +5,8 @@ use std::sync::Mutex;
 use http::header::{HeaderValue, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, StatusCode, Uri};
 
+use crate::redirect::Origin;
+
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness;
@@ -12,10 +14,19 @@ pub(crate) mod fuzz_harness;
 #[cfg(test)]
 mod tests;
 
+const MAX_TRACKED_NONCES: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NonceCountKey {
+    origin: Origin,
+    realm: String,
+    nonce: String,
+}
+
 pub(crate) struct DigestAuth {
     username: String,
     password: String,
-    nonce_counts: Mutex<HashMap<String, u32>>,
+    nonce_counts: Mutex<HashMap<NonceCountKey, u32>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,15 +268,19 @@ impl DigestAuth {
         challenge: &PreparedDigestChallenge,
         fill_random: fn(&mut [u8]) -> Result<(), crate::error::AioductError>,
     ) -> Result<Option<HeaderValue>, crate::error::AioductError> {
+        let Some(origin) = Origin::from_uri(uri) else {
+            return Ok(None);
+        };
         if challenge.qop == DigestQop::None {
             return Ok(self.authorization_value(method, uri, challenge, "00000001", ""));
         }
         let cnonce_bytes = crate::entropy::fill_array_with::<8>(fill_random)?;
-        Ok(self.authorize_prepared_with_cnonce(method, uri, challenge, cnonce_bytes))
+        Ok(self.authorize_prepared_for_origin(method, uri, origin, challenge, cnonce_bytes))
     }
 
     /// Pure deterministic Digest authorization using explicit 64-bit `cnonce`
     /// bytes.
+    #[cfg(any(test, feature = "__fuzz"))]
     fn authorize_prepared_with_cnonce(
         &self,
         method: &Method,
@@ -273,41 +288,58 @@ impl DigestAuth {
         challenge: &PreparedDigestChallenge,
         cnonce_bytes: [u8; 8],
     ) -> Option<HeaderValue> {
+        let origin = Origin::from_uri(uri)?;
+        self.authorize_prepared_for_origin(method, uri, origin, challenge, cnonce_bytes)
+    }
+
+    fn authorize_prepared_for_origin(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        origin: Origin,
+        challenge: &PreparedDigestChallenge,
+        cnonce_bytes: [u8; 8],
+    ) -> Option<HeaderValue> {
         if challenge.qop == DigestQop::None {
             return self.authorization_value(method, uri, challenge, "00000001", "");
         }
+
+        let key = NonceCountKey {
+            origin,
+            realm: challenge.realm.clone(),
+            nonce: challenge.nonce.clone(),
+        };
 
         let mut counts = self
             .nonce_counts
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        while counts.len() > 64 {
-            if let Some(evict) = counts
-                .iter()
-                .min_by_key(|(_, value)| **value)
-                .map(|(key, _)| key.clone())
-            {
-                counts.remove(&evict);
-            } else {
-                break;
-            }
-        }
+        let existing_nc = counts.get(&key).copied();
         //= references/rfc/rfc7616.txt#section-3.4
         //# The nc value is the
         //# hexadecimal count of the number of requests (including the current
         //# request) that the client has sent with the nonce value in this
         //# request.  For example, in the first request sent in response to a
         //# given nonce value, the client sends "nc=00000001".
-        let nc = counts
-            .get(&challenge.nonce)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)?;
+        let nc = existing_nc.unwrap_or(0).checked_add(1)?;
         let nc_str = format!("{nc:08x}");
         let cnonce = format!("{:016x}", u64::from_le_bytes(cnonce_bytes));
 
         let value = self.authorization_value(method, uri, challenge, &nc_str, &cnonce)?;
-        counts.insert(challenge.nonce.clone(), nc);
+        if existing_nc.is_none() {
+            while counts.len() >= MAX_TRACKED_NONCES {
+                if let Some(evict) = counts
+                    .iter()
+                    .min_by_key(|(_, value)| **value)
+                    .map(|(k, _)| k.clone())
+                {
+                    counts.remove(&evict);
+                } else {
+                    break;
+                }
+            }
+        }
+        counts.insert(key, nc);
         Some(value)
     }
 
@@ -317,8 +349,10 @@ impl DigestAuth {
         uri: &Uri,
         challenge: &PreparedDigestChallenge,
     ) -> bool {
-        self.authorization_value(method, uri, challenge, "00000001", "0000000000000000")
-            .is_some()
+        Origin::from_uri(uri).is_some()
+            && self
+                .authorization_value(method, uri, challenge, "00000001", "0000000000000000")
+                .is_some()
     }
 
     fn authorization_value(
