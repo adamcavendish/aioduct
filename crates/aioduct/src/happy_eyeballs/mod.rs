@@ -38,6 +38,6 @@ pub(crate) use driver::{
 };
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use driver::{race_while_classified, race_while_classified_send};
-#[cfg(any(test, feature = "__fuzz"))]
+#[cfg(test)]
 pub(crate) use machine::interleave_addrs;
 pub(crate) use machine::{HAPPY_EYEBALLS_DELAY, MIN_ATTEMPT_DELAY};

@@ -72,12 +72,16 @@ pub mod client_execute_machine {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod client_flow_and_auto_tune {
-    pub use crate::client::flow_fuzz_harness::{
-        FuzzAddrKind, FuzzAddrSpec, FuzzAddressFamily, FuzzAutoTuneInput, FuzzBodyHintSpec,
-        FuzzFlowConfig, FuzzFlowMethod, FuzzFlowOp, FuzzProtocolHint, FuzzRedirectBody,
-        FuzzReplayInput, FuzzResolveErrorKind, FuzzResolveInput, FuzzVersionSpec,
-        check_address_family_invariants, check_auto_tune_invariants,
-        check_request_replay_invariants, check_resolve_invariants, run_request_flow_sequence,
+    pub use crate::client::flow_core_fuzz_shim::{
+        FuzzFlowCore, FuzzFlowCoreConfig, apply_address_family, auto_tune_threshold,
+        select_protocol,
+    };
+    pub use crate::client::flow_ops_fuzz_shim::{
+        FuzzFinalizeArgs, FuzzPostExecuteArgs, FuzzRedirectOutcome, same_pool_origin,
+    };
+    pub use crate::client::replay_fuzz_shim::{
+        FuzzOwnedExtGuard, FuzzReplayHead, has_all_owned_replay_extensions,
+        insert_owned_replay_extensions,
     };
 }
 
