@@ -2,6 +2,9 @@
 //! drives its lookup. The last engine closes all drivers, including idle timers.
 
 mod driver;
+#[cfg(feature = "__fuzz")]
+pub(crate) mod machine;
+#[cfg(not(feature = "__fuzz"))]
 mod machine;
 
 use std::collections::HashMap;

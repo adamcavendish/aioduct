@@ -4,6 +4,7 @@
 //! and applies the returned outcomes outside the admission lock.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -21,21 +22,21 @@ use crate::pool::scheduler::{AcquireRejection, PhysicalId, WaiterId};
 
 /// DNS source families can change while the same transport stays eligible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(in crate::pool) struct PoolMember {
-    pub(in crate::pool::scheduler) address: SocketAddr,
-    pub(in crate::pool::scheduler) generation: u64,
+pub struct PoolMember {
+    pub address: SocketAddr,
+    pub generation: u64,
 }
 
 impl PoolMember {
-    #[cfg(test)]
-    pub(in crate::pool) fn for_test(address: SocketAddr, generation: u64) -> Self {
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub const fn for_test(address: SocketAddr, generation: u64) -> Self {
         Self {
             address,
             generation,
         }
     }
 
-    pub(super) fn compatible(self, family: AddressFamily) -> bool {
+    pub fn compatible(self, family: AddressFamily) -> bool {
         match family {
             AddressFamily::Ipv4Only => self.address.is_ipv4(),
             AddressFamily::Ipv6Only => self.address.is_ipv6(),
@@ -43,7 +44,7 @@ impl PoolMember {
         }
     }
 
-    pub(super) fn is_fallback(self, family: AddressFamily) -> bool {
+    pub fn is_fallback(self, family: AddressFamily) -> bool {
         match family {
             AddressFamily::PreferIpv4 => self.address.is_ipv6(),
             AddressFamily::PreferIpv6 => self.address.is_ipv4(),
@@ -77,35 +78,35 @@ impl From<&Member> for PoolMember {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::pool::scheduler) enum DialOutcome {
+pub enum DialOutcome {
     Cancelled,
     Failed,
 }
 
 /// Per-acquisition attempt history across member generations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct DialHistory {
+pub struct DialHistory {
     outcomes: BTreeMap<PoolMember, DialOutcome>,
     last_handoff: Option<MonoTime>,
 }
 
 impl DialHistory {
-    pub(super) fn allows(&self, member: PoolMember) -> bool {
+    pub fn allows(&self, member: PoolMember) -> bool {
         self.outcomes.get(&member) != Some(&DialOutcome::Failed)
     }
 
-    pub(super) fn last_handoff(&self) -> Option<MonoTime> {
+    pub fn last_handoff(&self) -> Option<MonoTime> {
         self.last_handoff
     }
 
-    pub(super) fn setup_failed(&mut self, member: PoolMember, handoff: MonoTime) {
+    pub fn setup_failed(&mut self, member: PoolMember, handoff: MonoTime) {
         self.outcomes.insert(member, DialOutcome::Failed);
         self.last_handoff = Some(handoff);
     }
 
     // If the second dial is interrupted by a stale cutoff, renewing the
     // same generation must not grant a third invocation.
-    pub(super) fn consume_redial(&mut self, member: PoolMember) {
+    pub fn consume_redial(&mut self, member: PoolMember) {
         if self.outcomes.get(&member) == Some(&DialOutcome::Cancelled) {
             self.record(member, DialOutcome::Failed);
         }
@@ -113,7 +114,7 @@ impl DialHistory {
 
     // Only a cancelled loser gets a second dial. Any second outcome
     // exhausts that generation for this acquisition.
-    pub(super) fn record(&mut self, member: PoolMember, outcome: DialOutcome) {
+    pub fn record(&mut self, member: PoolMember, outcome: DialOutcome) {
         self.outcomes
             .entry(member)
             .and_modify(|attempt| *attempt = DialOutcome::Failed)
@@ -124,44 +125,39 @@ impl DialHistory {
 /// Scratch availability populated by the scheduler from idle and multiplexed
 /// buckets immediately before endpoint selection or backup ordering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct MemberAvailability {
-    pub(super) warm: bool,
-    pub(super) full: usize,
+pub struct MemberAvailability {
+    pub warm: bool,
+    pub full: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PublishedMember {
-    pub(super) member: PoolMember,
-    pub(super) until: Option<MonoTime>,
-    pub(super) fresh_until: Option<MonoTime>,
+pub struct PublishedMember {
+    pub member: PoolMember,
+    pub until: Option<MonoTime>,
+    pub fresh_until: Option<MonoTime>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct PublishOutcome {
-    pub(super) changed: bool,
-    pub(super) empty: bool,
-    pub(super) withdrawn: bool,
-    pub(super) shortened: bool,
-    pub(super) added: bool,
-    pub(super) events: Vec<EndpointEventKind>,
+pub struct PublishOutcome {
+    pub changed: bool,
+    pub empty: bool,
+    pub withdrawn: bool,
+    pub shortened: bool,
+    pub added: bool,
+    pub events: Vec<EndpointEventKind>,
     preserved_valid: BTreeSet<PoolMember>,
 }
 
 impl PublishOutcome {
     /// Whether a parked waiter targeting `member` must be woken to re-evaluate
     /// its admission window or discover newly usable members.
-    pub(super) fn should_wake_waiter(
-        &self,
-        member: PoolMember,
-        balanced: bool,
-        assigned: bool,
-    ) -> bool {
+    pub fn should_wake_waiter(&self, member: PoolMember, balanced: bool, assigned: bool) -> bool {
         (self.added && balanced && !assigned) || !self.preserved_valid.contains(&member)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WaiterRecheck {
+pub enum WaiterRecheck {
     Keep,
     Retarget(PoolMember),
     Drop,
@@ -169,24 +165,24 @@ pub(super) enum WaiterRecheck {
 
 /// Borrowed filter and soft recovery preferences for one acquisition.
 #[derive(Clone, Copy)]
-pub(super) struct SelectionFilter<'a> {
-    pub(super) family: AddressFamily,
-    pub(super) tried: Option<&'a DialHistory>,
-    pub(super) recovery_peers: &'a [(PoolMember, TransportKind)],
+pub struct SelectionFilter<'a> {
+    pub family: AddressFamily,
+    pub tried: Option<&'a DialHistory>,
+    pub recovery_peers: &'a [(PoolMember, TransportKind)],
 }
 
 impl SelectionFilter<'_> {
-    pub(super) fn allows(self, member: PoolMember) -> bool {
+    pub fn allows(self, member: PoolMember) -> bool {
         member.compatible(self.family) && self.tried.is_none_or(|history| history.allows(member))
     }
 
-    pub(super) fn is_recovery_peer(self, transport: TransportKind, member: PoolMember) -> bool {
+    pub fn is_recovery_peer(self, transport: TransportKind, member: PoolMember) -> bool {
         self.recovery_peers.contains(&(member, transport))
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SelectionMode {
+pub enum SelectionMode {
     Fresh,
     Reuse,
     Warm { exclude: Option<PoolMember> },
@@ -199,24 +195,24 @@ impl SelectionMode {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct SelectionContext {
-    pub(super) transport: TransportKind,
-    pub(super) mode: SelectionMode,
-    pub(super) has_physical_capacity: bool,
-    pub(super) allow_tcp_h2: bool,
-    pub(super) h2_limit: usize,
-    pub(super) idle_limit: usize,
-    pub(super) queued: bool,
-    pub(super) now: MonoTime,
+pub struct SelectionContext {
+    pub transport: TransportKind,
+    pub mode: SelectionMode,
+    pub has_physical_capacity: bool,
+    pub allow_tcp_h2: bool,
+    pub h2_limit: usize,
+    pub idle_limit: usize,
+    pub queued: bool,
+    pub now: MonoTime,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DialOrderContext {
-    pub(super) transport: TransportKind,
-    pub(super) first: PoolMember,
-    pub(super) allow_tcp_h2: bool,
-    pub(super) h2_limit: usize,
-    pub(super) now: MonoTime,
+pub struct DialOrderContext {
+    pub transport: TransportKind,
+    pub first: PoolMember,
+    pub allow_tcp_h2: bool,
+    pub h2_limit: usize,
+    pub now: MonoTime,
 }
 
 /// A blocked member cannot use a newly freed physical slot.
@@ -304,7 +300,7 @@ fn member_rank(seed: u64, member: PoolMember) -> u64 {
 }
 
 /// Pure membership, admission, and endpoint selection machine for one origin.
-pub(super) struct MembershipMachine<Load = ()> {
+pub struct MembershipMachine<Load = ()> {
     members: Vec<MemberEntry<Load>>,
     index: BTreeMap<PoolMember, usize>,
     after: Option<u64>,
@@ -312,13 +308,28 @@ pub(super) struct MembershipMachine<Load = ()> {
 }
 
 impl<Load> MembershipMachine<Load> {
-    pub(super) fn new(rank_seed: u64) -> Self {
+    pub fn new(rank_seed: u64) -> Self {
         Self {
             members: Vec::new(),
             index: BTreeMap::new(),
             after: None,
             rank_seed,
         }
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub fn members(&self) -> impl Iterator<Item = PoolMember> + '_ {
+        self.members.iter().map(|entry| entry.member)
     }
 
     fn entry(&self, member: PoolMember) -> Option<&MemberEntry<Load>> {
@@ -331,45 +342,37 @@ impl<Load> MembershipMachine<Load> {
         self.members.get_mut(pos)
     }
 
-    pub(super) fn contains(&self, member: PoolMember) -> bool {
+    pub fn contains(&self, member: PoolMember) -> bool {
         self.index.contains_key(&member)
     }
 
-    pub(super) fn load_mut(&mut self, member: PoolMember) -> Option<&mut Option<Load>> {
+    pub fn load_mut(&mut self, member: PoolMember) -> Option<&mut Option<Load>> {
         Some(&mut self.entry_mut(member)?.load)
     }
 
-    pub(super) fn reset_availability(&mut self) {
+    pub fn reset_availability(&mut self) {
         for entry in &mut self.members {
             entry.available = MemberAvailability::default();
         }
     }
 
-    pub(super) fn availability_mut(
-        &mut self,
-        member: PoolMember,
-    ) -> Option<&mut MemberAvailability> {
+    pub fn availability_mut(&mut self, member: PoolMember) -> Option<&mut MemberAvailability> {
         Some(&mut self.entry_mut(member)?.available)
     }
 
-    pub(super) fn advance(&mut self, member: PoolMember) {
+    pub fn advance(&mut self, member: PoolMember) {
         if let Some(entry) = self.entry(member) {
             self.after = Some(entry.rank);
         }
     }
 
-    pub(super) fn record_h1(
-        &mut self,
-        member: PoolMember,
-        protocol: ProtocolHint,
-        next_id: WaiterId,
-    ) {
+    pub fn record_h1(&mut self, member: PoolMember, protocol: ProtocolHint, next_id: WaiterId) {
         if let Some(entry) = self.entry_mut(member) {
             entry.h1_followers = Some((protocol, next_id));
         }
     }
 
-    pub(super) fn h1_peer(
+    pub fn h1_peer(
         &self,
         transport: TransportKind,
         member: PoolMember,
@@ -383,7 +386,7 @@ impl<Load> MembershipMachine<Load> {
         (stored == protocol && ticket < end).then_some(member.address)
     }
 
-    pub(super) fn claimed(
+    pub fn claimed(
         &mut self,
         member: PoolMember,
         claimed_at: MonoTime,
@@ -391,7 +394,7 @@ impl<Load> MembershipMachine<Load> {
         self.entry_mut(member)?.observed.as_mut()?.claim(claimed_at)
     }
 
-    pub(super) fn eligibility(
+    pub fn eligibility(
         &self,
         transport: TransportKind,
         member: PoolMember,
@@ -414,7 +417,7 @@ impl<Load> MembershipMachine<Load> {
         Ok(entry)
     }
 
-    pub(super) fn setup_window(
+    pub fn setup_window(
         &self,
         transport: TransportKind,
         member: PoolMember,
@@ -429,7 +432,7 @@ impl<Load> MembershipMachine<Load> {
         }
     }
 
-    pub(super) fn claim_window(
+    pub fn claim_window(
         &self,
         transport: TransportKind,
         member: PoolMember,
@@ -440,7 +443,7 @@ impl<Load> MembershipMachine<Load> {
 
     // Recovering members admit a waiting ticket but no competing setup or
     // stream claim. Due members require a fresh physical reservation.
-    pub(super) fn admission_window(
+    pub fn admission_window(
         &self,
         transport: TransportKind,
         member: PoolMember,
@@ -453,7 +456,7 @@ impl<Load> MembershipMachine<Load> {
         Ok(entry.until)
     }
 
-    pub(super) fn start_recovery(
+    pub fn start_recovery(
         &mut self,
         transport: TransportKind,
         member: PoolMember,
@@ -464,7 +467,7 @@ impl<Load> MembershipMachine<Load> {
             .is_some_and(|entry| entry.health.start_recovery(transport, id, now))
     }
 
-    pub(super) fn finish_recovery(
+    pub fn finish_recovery(
         &mut self,
         transport: TransportKind,
         member: PoolMember,
@@ -479,13 +482,13 @@ impl<Load> MembershipMachine<Load> {
             .finish_recovery(transport, id, winner == Some(member))
     }
 
-    pub(super) fn connected(&mut self, transport: TransportKind, member: PoolMember) {
+    pub fn connected(&mut self, transport: TransportKind, member: PoolMember) {
         if let Some(entry) = self.entry_mut(member) {
             entry.health.connected(transport);
         }
     }
 
-    pub(super) fn failed(
+    pub fn failed(
         &mut self,
         transport: TransportKind,
         member: PoolMember,
@@ -504,7 +507,7 @@ impl<Load> MembershipMachine<Load> {
 
     // A withdrawn QUIC dial must free its own slot for a due recovery,
     // even though a due member cannot join a race as a backup.
-    pub(super) fn can_redial(&self, transport: TransportKind, now: MonoTime) -> bool {
+    pub fn can_redial(&self, transport: TransportKind, now: MonoTime) -> bool {
         self.members.iter().any(|entry| {
             entry.valid(now)
                 && matches!(
@@ -514,11 +517,7 @@ impl<Load> MembershipMachine<Load> {
         })
     }
 
-    pub(super) fn first_eligible(
-        &self,
-        transport: TransportKind,
-        now: MonoTime,
-    ) -> Option<PoolMember> {
+    pub fn first_eligible(&self, transport: TransportKind, now: MonoTime) -> Option<PoolMember> {
         self.members
             .iter()
             .find(|entry| {
@@ -527,7 +526,7 @@ impl<Load> MembershipMachine<Load> {
             .map(|entry| entry.member)
     }
 
-    pub(super) fn is_fallback_dial(
+    pub fn is_fallback_dial(
         &self,
         transport: TransportKind,
         member: PoolMember,
@@ -544,7 +543,7 @@ impl<Load> MembershipMachine<Load> {
             })
     }
 
-    pub(super) fn unavailable(
+    pub fn unavailable(
         &self,
         transport: TransportKind,
         family: AddressFamily,
@@ -578,7 +577,7 @@ impl<Load> MembershipMachine<Load> {
         unavailable
     }
 
-    pub(super) fn recheck_waiter(
+    pub fn recheck_waiter(
         &self,
         transport: TransportKind,
         member: PoolMember,
@@ -609,7 +608,7 @@ impl<Load> MembershipMachine<Load> {
     ///
     /// Preserves passive isolation, H1 follower scope, tie-break rank, rotation
     /// cursor, and driver load attachments for surviving generations.
-    pub(super) fn publish(
+    pub fn publish(
         &mut self,
         incoming: impl IntoIterator<Item = PublishedMember>,
         observed: bool,
@@ -776,7 +775,7 @@ impl<Load> MembershipMachine<Load> {
     }
 
     /// Order the claimed member first, followed by eligible backup generations.
-    pub(super) fn dial_order(
+    pub fn dial_order(
         &self,
         ctx: DialOrderContext,
         filter: Option<SelectionFilter<'_>>,
@@ -825,7 +824,7 @@ impl<Load> MembershipMachine<Load> {
     /// Score each eligible member once using the availability snapshot already
     /// written onto this view, returning the winning member or the reason none
     /// is available.
-    pub(super) fn select_member(
+    pub fn select_member(
         &self,
         ctx: SelectionContext,
         filter: SelectionFilter<'_>,

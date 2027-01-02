@@ -2,12 +2,14 @@
 //! Polling a resolver or waiting for a refresh never requires a borrow of the table.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 mod refresh;
 mod schedule;
 
 pub(crate) use refresh::{RefreshFailures, RefreshStep};
-pub(crate) use schedule::{NextRefresh, Schedule};
+pub use schedule::NextRefresh;
+pub(crate) use schedule::Schedule;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -23,9 +25,9 @@ use crate::{
 
 /// Stable until the address disappears, even when the resolver reorders it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Member {
-    pub(crate) address: SocketAddr,
-    pub(crate) generation: u64,
+pub struct Member {
+    pub address: SocketAddr,
+    pub generation: u64,
     // An A record and a mapped AAAA record can confirm the same transport.
     pub(crate) sources: FamilyCoverage,
 }
@@ -190,7 +192,18 @@ impl Evidence {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RoundId(u64);
+pub struct RoundId(u64);
+
+#[cfg(feature = "__fuzz")]
+impl RoundId {
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 enum Role {
     Initial(EndpointFamilies),
@@ -221,7 +234,7 @@ pub(crate) struct RoundResult {
     pub(crate) failure: Option<AioductError>,
 }
 
-pub(crate) struct Membership {
+pub struct Membership {
     policy: EndpointFamilies,
     view: View,
     id: RoundId,
@@ -229,7 +242,7 @@ pub(crate) struct Membership {
 }
 
 impl Membership {
-    pub(crate) fn new(family: AddressFamily, local: Option<IpAddr>) -> Result<Self, AioductError> {
+    pub fn new(family: AddressFamily, local: Option<IpAddr>) -> Result<Self, AioductError> {
         Ok(Self {
             policy: EndpointFamilies::for_client(family, local)?,
             view: View::default(),
@@ -238,11 +251,11 @@ impl Membership {
         })
     }
 
-    pub(crate) fn members(&self) -> &[Member] {
+    pub fn members(&self) -> &[Member] {
         &self.view.members
     }
 
-    pub(crate) fn active_round(&self) -> Option<RoundId> {
+    pub fn active_round(&self) -> Option<RoundId> {
         self.round.as_ref().map(|_| self.id)
     }
 
@@ -255,7 +268,7 @@ impl Membership {
     // A caller that arrives after an early answer expired needs a lookup
     // that can still refresh a retained address. Finishing the other family
     // of the old round is insufficient evidence of a refresh failure.
-    pub(crate) fn refreshing_members(&self) -> Option<RoundId> {
+    pub fn refreshing_members(&self) -> Option<RoundId> {
         let round = self.round.as_ref()?;
         let pending = round.confirmed.missing(round.requested)?;
         if self.confirmed_empty() && !round.pinned {
@@ -270,7 +283,7 @@ impl Membership {
         .then_some(self.id)
     }
 
-    pub(crate) fn selection(&self) -> EndpointSelection {
+    pub fn selection(&self) -> EndpointSelection {
         match &self.view.scope {
             None => EndpointSelection::Initial,
             Some(scope) if self.view.pinned(self.policy) => {

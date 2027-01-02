@@ -2,6 +2,7 @@
 //! logical recovery owner and monotonic time, and acts on the returned outcomes.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ const INITIAL: Duration = Duration::from_millis(250);
 const LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Default)]
-pub(in crate::pool::scheduler::membership) struct IsolationMachine {
+pub struct IsolationMachine {
     tcp: Passive,
     quic: Passive,
 }
@@ -31,7 +32,7 @@ enum Passive {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::pool::scheduler) enum Eligibility {
+pub enum Eligibility {
     Ready,
     Cooling,
     Due(MonoTime),
@@ -39,10 +40,7 @@ pub(in crate::pool::scheduler) enum Eligibility {
 }
 
 impl Eligibility {
-    pub(in crate::pool::scheduler::membership) fn allows_setup(
-        self,
-        owner: Option<PhysicalId>,
-    ) -> bool {
+    pub fn allows_setup(self, owner: Option<PhysicalId>) -> bool {
         match self {
             Self::Ready => true,
             Self::Recovering(id) => Some(id) == owner,
@@ -52,21 +50,21 @@ impl Eligibility {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::pool::scheduler) enum Failure {
+pub enum Failure {
     Transport,
     #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
     Identity,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::pool::scheduler::membership) enum FailureOutcome {
+pub enum FailureOutcome {
     NoAction,
     Isolated(Failure),
     Extended,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::pool::scheduler) enum RecoveryOutcome {
+pub enum RecoveryOutcome {
     Ignored,
     Released,
     Recovered,
@@ -80,11 +78,7 @@ impl IsolationMachine {
         }
     }
 
-    pub(in crate::pool::scheduler::membership) fn eligibility(
-        &self,
-        transport: TransportKind,
-        now: MonoTime,
-    ) -> Eligibility {
+    pub fn eligibility(&self, transport: TransportKind, now: MonoTime) -> Eligibility {
         let state = match transport {
             TransportKind::Tcp => self.tcp,
             TransportKind::Quic => self.quic,
@@ -101,7 +95,7 @@ impl IsolationMachine {
 
     // The caller has reserved physical capacity. Never replace a live owner
     // or start a probe before its cooldown expires.
-    pub(in crate::pool::scheduler::membership) fn start_recovery(
+    pub fn start_recovery(
         &mut self,
         transport: TransportKind,
         id: PhysicalId,
@@ -119,14 +113,14 @@ impl IsolationMachine {
 
     // The first claim resets ordinary failures. A recovery still owns the
     // dial until the winning sender is published to waiting callers.
-    pub(in crate::pool::scheduler::membership) fn connected(&mut self, transport: TransportKind) {
+    pub fn connected(&mut self, transport: TransportKind) {
         let state = self.state_mut(transport);
         if matches!(state, Passive::Suspect) {
             *state = Passive::Healthy;
         }
     }
 
-    pub(in crate::pool::scheduler::membership) fn finish_recovery(
+    pub fn finish_recovery(
         &mut self,
         transport: TransportKind,
         id: PhysicalId,
@@ -151,7 +145,7 @@ impl IsolationMachine {
 
     // Only the owner can extend a cooldown. Concurrent failures from the
     // previous cohort must not advance backoff or steal a recovery.
-    pub(in crate::pool::scheduler::membership) fn failed(
+    pub fn failed(
         &mut self,
         transport: TransportKind,
         cause: Failure,

@@ -2,6 +2,7 @@
 //! and pool activity, and binds the returned decisions to its own resources.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use std::mem;
 use std::net::IpAddr;
@@ -21,9 +22,9 @@ use crate::{
 };
 
 // Request deadlines bound individual waits, never the shared lookup.
-pub(super) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) struct DiscoveryOriginMachine<SessionId> {
+pub struct DiscoveryOriginMachine<SessionId> {
     table: Membership,
     config: ClientSideLoadBalancingConfig,
     family: AddressFamily,
@@ -50,14 +51,14 @@ struct PendingBatch {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Admission {
+pub enum Admission {
     Ready(Outcome),
     Lead,
     Follow,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum DriverStep {
+pub enum DriverStep {
     Start(LookupPlan),
     Join,
     Sleep(Option<MonoTime>),
@@ -65,20 +66,20 @@ pub(super) enum DriverStep {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct LookupPlan {
-    pub(super) id: RoundId,
-    pub(super) end: Option<MonoTime>,
-    pub(super) family: AddressFamily,
-    pub(super) selection: EndpointSelection,
+pub struct LookupPlan {
+    pub id: RoundId,
+    pub end: Option<MonoTime>,
+    pub family: AddressFamily,
+    pub selection: EndpointSelection,
 }
 
-pub(super) struct Update {
-    pub(super) changes: [Option<EndpointEventKind>; 2],
-    pub(super) completion: Option<Outcome>,
+pub struct Update {
+    pub changes: [Option<EndpointEventKind>; 2],
+    pub completion: Option<Outcome>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Outcome {
+pub enum Outcome {
     Updated,
     Unavailable(NoEndpointsReason),
     Failed(Option<AioductError>),
@@ -86,7 +87,7 @@ pub(super) enum Outcome {
 
 impl Outcome {
     // Format a shared failure only once, after releasing the origin lock.
-    pub(super) fn into_result(self) -> Result<(), AioductError> {
+    pub fn into_result(self) -> Result<(), AioductError> {
         match self {
             Self::Updated => Ok(()),
             Self::Unavailable(reason) => Err(AioductError::NoAvailableEndpoints { reason }),
@@ -107,7 +108,7 @@ impl Outcome {
 }
 
 impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
-    pub(super) fn new(
+    pub fn new(
         config: ClientSideLoadBalancingConfig,
         family: AddressFamily,
         local: Option<IpAddr>,
@@ -128,25 +129,25 @@ impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
         })
     }
 
-    pub(super) fn table(&self) -> &Membership {
+    pub fn table(&self) -> &Membership {
         &self.table
     }
 
-    pub(super) fn config(&self) -> &ClientSideLoadBalancingConfig {
+    pub fn config(&self) -> &ClientSideLoadBalancingConfig {
         &self.config
     }
 
-    pub(super) fn active(&self) -> usize {
+    pub fn active(&self) -> usize {
         self.active
     }
 
-    pub(super) fn next_refresh(&self, now: MonoTime) -> NextRefresh {
+    pub fn next_refresh(&self, now: MonoTime) -> NextRefresh {
         self.schedule.next(&self.table, &self.config, now)
     }
 
     // Count each activity exactly once, even when it must rejoin discovery
     // after a delayed wake. Each executor session needs at most one driver.
-    pub(super) fn enter(&mut self, session: SessionId) -> bool {
+    pub fn enter(&mut self, session: SessionId) -> bool {
         self.active += 1;
         if self.drivers.iter().any(|driver| driver.id == session) {
             return false;
@@ -158,7 +159,7 @@ impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
         true
     }
 
-    pub(super) fn admit(&mut self, uri: &Uri, now: MonoTime) -> Admission {
+    pub fn admit(&mut self, uri: &Uri, now: MonoTime) -> Admission {
         self.uri = Some(uri.clone());
         if let Some(current) = self.current(now) {
             // A blocking executor stops on return. Join a due pinned recheck
@@ -193,7 +194,7 @@ impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
         }
     }
 
-    pub(super) fn leave(&mut self) -> bool {
+    pub fn leave(&mut self) -> bool {
         self.active -= 1;
         if self.active != 0 {
             return false;
@@ -204,7 +205,7 @@ impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
         true
     }
 
-    pub(super) fn next(&mut self, session: SessionId, now: MonoTime, cached: bool) -> DriverStep {
+    pub fn next(&mut self, session: SessionId, now: MonoTime, cached: bool) -> DriverStep {
         let Some(driver) = self.drivers.iter_mut().find(|driver| driver.id == session) else {
             return DriverStep::Stop;
         };
@@ -239,7 +240,7 @@ impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
         })
     }
 
-    pub(super) fn lookup_uri(&self, id: RoundId) -> Option<&Uri> {
+    pub fn lookup_uri(&self, id: RoundId) -> Option<&Uri> {
         if self.table.active_round() != Some(id) {
             return None;
         }
@@ -249,7 +250,7 @@ impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
             .or(self.uri.as_ref())
     }
 
-    pub(super) fn observe(
+    pub fn observe(
         &mut self,
         id: RoundId,
         now: MonoTime,
@@ -268,7 +269,7 @@ impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
         })
     }
 
-    pub(super) fn finish(
+    pub fn finish(
         &mut self,
         id: RoundId,
         now: MonoTime,
@@ -324,7 +325,7 @@ impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
 
     // A parked blocking session may resume on another driver. Only losing
     // the last driver abandons unconfirmed evidence and pending callers.
-    pub(super) fn unregister(&mut self, session: SessionId) -> bool {
+    pub fn unregister(&mut self, session: SessionId) -> bool {
         self.drivers.retain(|driver| driver.id != session);
         if !self.drivers.is_empty() {
             return false;
@@ -335,9 +336,19 @@ impl<SessionId: Eq> DiscoveryOriginMachine<SessionId> {
 
     // Only the last engine owner can close the origin. No caller can enter
     // afterwards, but parked drivers and activity guards can still outlive it.
-    pub(super) fn close(&mut self) {
+    pub fn close(&mut self) {
         self.drivers.clear();
         self.reset();
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub fn driver_count(&self) -> usize {
+        self.drivers.len()
     }
 
     fn reset(&mut self) {

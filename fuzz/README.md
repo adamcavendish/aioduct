@@ -362,6 +362,15 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   policies verifying canonical address deduplication, stable member generations,
   stale-round rejection, `confirmed_empty` pinning, and policy-bounded refresh
   scheduling.
+- `fuzz_endpoint_machines`: fuzzes internal Sans-IO
+  `aioduct::client::discovery::machine::DiscoveryOriginMachine`,
+  `aioduct::pool::scheduler::membership::isolation::machine::IsolationMachine`,
+  `aioduct::pool::scheduler::membership::machine::{MembershipMachine, DialHistory}`,
+  and the coupled discovery-to-pool publication bridge under deterministic
+  virtual time, verifying concurrent lookup coalescing, stale-round rejection,
+  differential TCP/QUIC passive isolation and owner-gated recovery backoff,
+  least-outstanding-requests selection monotonicity, `dial_order`,
+  `recheck_waiter`, `DialHistory` retry limits, and live view drain invariants.
 - `fuzz_dns_driver_pool`: fuzzes internal Sans-IO `aioduct::dns::proto::framed`
   (`FramedDnsMachine`), `aioduct::dns::proto::pool` (`MuxPoolBucket`,
   `DohPoolBucket`, `IdlePoolBucket`, `FramedAttemptPolicy`,

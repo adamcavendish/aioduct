@@ -4,6 +4,9 @@ mod connect_protocol;
 mod connection_deadline;
 mod connection_lifecycle;
 mod direct;
+#[cfg(feature = "__fuzz")]
+pub(crate) mod discovery;
+#[cfg(not(feature = "__fuzz"))]
 mod discovery;
 mod dispatch;
 mod dispatch_common;
