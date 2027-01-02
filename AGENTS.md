@@ -50,8 +50,19 @@ docs/                         mdBook user guide and subsystem contracts (`docs/s
 references/rfc/               Vendored canonical RFC texts
 .duvet/                       Offline RFC traceability configuration and snapshot
 fuzz/                         Standalone nightly cargo-fuzz workspace (fuzz/README.md)
-.agents/                      Agent-only checklists and workflow notes
+.agents/                      Agent-only checklists, testing handbook, and skills
 ```
+
+## Testing handbook
+
+Load the matching guide before designing, debugging, or running tests in that area:
+
+| Scenario                                                                | Read first                                                                   |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Adding or migrating unit, contract, or multi-runtime tests              | [.agents/handbook/multi-runtime-tests.md](.agents/handbook/multi-runtime-tests.md) |
+| Multi-backend LB, rolling discovery, fault injection, or soak runs      | [.agents/handbook/concurrency-and-soak.md](.agents/handbook/concurrency-and-soak.md) |
+| Linux kernel paths (`io_uring`, `SO_BINDTODEVICE`, TFO, GSO/ECN, DPDK)  | [.agents/handbook/linux-kernel-validation.md](.agents/handbook/linux-kernel-validation.md) |
+| `unsafe` / Sans-IO Miri shards, fuzz harnesses, or WASI-P2 verification | [.agents/handbook/miri-and-fuzz.md](.agents/handbook/miri-and-fuzz.md)       |
 
 ## Verification gates
 
