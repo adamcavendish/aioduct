@@ -1046,26 +1046,43 @@ mod blocking_dnssec {
         };
     }
 
-    #[cfg(feature = "tokio")]
-    blocking_dnssec_test!(
-        tokio_blocking_client_enforces_dnssec_validation,
-        TokioClient,
-        BlockingTokioClient
-    );
+    mod contract {
+        #[cfg(feature = "tokio")]
+        mod tokio {
+            mod blocking {
+                use super::super::super::*;
+                blocking_dnssec_test!(
+                    client_enforces_dnssec_validation,
+                    TokioClient,
+                    BlockingTokioClient
+                );
+            }
+        }
 
-    #[cfg(feature = "smol")]
-    blocking_dnssec_test!(
-        smol_blocking_client_enforces_dnssec_validation,
-        SmolClient,
-        BlockingSmolClient
-    );
+        #[cfg(feature = "smol")]
+        mod smol {
+            mod blocking {
+                use super::super::super::*;
+                blocking_dnssec_test!(
+                    client_enforces_dnssec_validation,
+                    SmolClient,
+                    BlockingSmolClient
+                );
+            }
+        }
 
-    #[cfg(feature = "compio")]
-    blocking_dnssec_test!(
-        compio_blocking_client_enforces_dnssec_validation,
-        CompioClient,
-        BlockingCompioClient
-    );
+        #[cfg(feature = "compio")]
+        mod compio {
+            mod blocking {
+                use super::super::super::*;
+                blocking_dnssec_test!(
+                    client_enforces_dnssec_validation,
+                    CompioClient,
+                    BlockingCompioClient
+                );
+            }
+        }
+    }
 }
 
 #[cfg(feature = "doq")]
@@ -1174,14 +1191,31 @@ mod doq_dnssec {
         };
     }
 
-    #[cfg(feature = "tokio")]
-    doq_dnssec_test!(tokio_doq_dnssec_validation, TokioRuntime);
+    mod contract {
+        #[cfg(feature = "tokio")]
+        mod tokio {
+            mod doq {
+                use super::super::super::*;
+                doq_dnssec_test!(validation, TokioRuntime);
+            }
+        }
 
-    #[cfg(feature = "smol")]
-    doq_dnssec_test!(smol_doq_dnssec_validation, SmolRuntime);
+        #[cfg(feature = "smol")]
+        mod smol {
+            mod doq {
+                use super::super::super::*;
+                doq_dnssec_test!(validation, SmolRuntime);
+            }
+        }
 
-    #[cfg(feature = "compio")]
-    doq_dnssec_test!(compio_doq_dnssec_validation, CompioRuntime);
+        #[cfg(feature = "compio")]
+        mod compio {
+            mod doq {
+                use super::super::super::*;
+                doq_dnssec_test!(validation, CompioRuntime);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "doh3")]
@@ -1338,12 +1372,29 @@ mod doh3_dnssec {
         };
     }
 
-    #[cfg(feature = "tokio")]
-    doh3_dnssec_test!(tokio_doh3_dnssec_validation, TokioRuntime);
+    mod contract {
+        #[cfg(feature = "tokio")]
+        mod tokio {
+            mod doh3 {
+                use super::super::super::*;
+                doh3_dnssec_test!(validation, TokioRuntime);
+            }
+        }
 
-    #[cfg(feature = "smol")]
-    doh3_dnssec_test!(smol_doh3_dnssec_validation, SmolRuntime);
+        #[cfg(feature = "smol")]
+        mod smol {
+            mod doh3 {
+                use super::super::super::*;
+                doh3_dnssec_test!(validation, SmolRuntime);
+            }
+        }
 
-    #[cfg(feature = "compio")]
-    doh3_dnssec_test!(compio_doh3_dnssec_validation, CompioRuntime);
+        #[cfg(feature = "compio")]
+        mod compio {
+            mod doh3 {
+                use super::super::super::*;
+                doh3_dnssec_test!(validation, CompioRuntime);
+            }
+        }
+    }
 }

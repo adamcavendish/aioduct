@@ -3371,94 +3371,101 @@ mod contract {
 }
 
 #[cfg(feature = "blocking")]
-macro_rules! blocking_https_service_binding_test {
-    ($fn_name:ident, $client:ident, $blocking:ident) => {
-        #[test]
-        fn $fn_name() {
-            let edge = HttpsInspectServer::spawn(&["blocking.example"], "blocking-edge");
-            let origin = HttpsInspectServer::spawn(&["blocking.example"], "blocking-origin");
-            let edge_port = edge.port();
-            let origin_port = origin.port();
+mod blocking_https_service_binding {
+    use super::*;
 
-            let mut params = Vec::new();
-            encode_port_param(edge_port, &mut params);
-            let qname = format!("_{origin_port}._https.blocking.example.");
+    macro_rules! blocking_https_service_binding_suite {
+        ($rt_mod:ident, $client:ident, $blocking:ident) => {
+            mod $rt_mod {
+                mod blocking {
+                    use super::super::super::*;
 
-            let dns = MockDnsServer::spawn(move |q| match (q.qname_lower.as_str(), q.qtype) {
-                (n, TYPE_HTTPS) if n == qname => {
-                    MockReply::noerror(vec![MockRecord::https_service(
-                        &qname,
-                        60,
-                        1,
-                        "edge.blocking.example.",
-                        params.clone(),
-                    )])
+                    #[test]
+                    fn https_service_binding() {
+                        let edge =
+                            HttpsInspectServer::spawn(&["blocking.example"], "blocking-edge");
+                        let origin =
+                            HttpsInspectServer::spawn(&["blocking.example"], "blocking-origin");
+                        let edge_port = edge.port();
+                        let origin_port = origin.port();
+
+                        let mut params = Vec::new();
+                        encode_port_param(edge_port, &mut params);
+                        let qname = format!("_{origin_port}._https.blocking.example.");
+
+                        let dns = MockDnsServer::spawn(move |q| {
+                            match (q.qname_lower.as_str(), q.qtype) {
+                                (n, TYPE_HTTPS) if n == qname => {
+                                    MockReply::noerror(vec![MockRecord::https_service(
+                                        &qname,
+                                        60,
+                                        1,
+                                        "edge.blocking.example.",
+                                        params.clone(),
+                                    )])
+                                }
+                                ("edge.blocking.example.", TYPE_A)
+                                | ("blocking.example.", TYPE_A) => {
+                                    MockReply::noerror(vec![MockRecord::A {
+                                        name: q.qname_lower.clone(),
+                                        ttl: 60,
+                                        ip: Ipv4Addr::LOCALHOST,
+                                    }])
+                                }
+                                (_, TYPE_AAAA) => {
+                                    MockReply::nodata_with_soa("blocking.example.", 60)
+                                }
+                                _ => MockReply::nxdomain_with_soa("blocking.example.", 60),
+                            }
+                        });
+
+                        let inner = aioduct::$client::builder()
+                            .add_root_certificates(&[edge.cert(), origin.cert()])
+                            .dns(dns_cfg(dns.addr()))
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        let client = aioduct::$blocking::new(inner).unwrap();
+                        let body = client
+                            .get(&format!("https://blocking.example:{origin_port}/"))
+                            .unwrap()
+                            .send()
+                            .unwrap()
+                            .text()
+                            .unwrap();
+                        assert_eq!(body, "blocking-edge");
+                        assert_eq!(edge.snis(), vec![Some("blocking.example".to_owned())]);
+
+                        let optout_inner = aioduct::$client::builder()
+                            .add_root_certificates(&[edge.cert(), origin.cert()])
+                            .dns(dns_cfg(dns.addr()))
+                            .https_service_binding(false)
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        let optout = aioduct::$blocking::new(optout_inner).unwrap();
+                        let body = optout
+                            .get(&format!("https://blocking.example:{origin_port}/"))
+                            .unwrap()
+                            .send()
+                            .unwrap()
+                            .text()
+                            .unwrap();
+                        assert_eq!(body, "blocking-origin");
+                    }
                 }
-                ("edge.blocking.example.", TYPE_A) | ("blocking.example.", TYPE_A) => {
-                    MockReply::noerror(vec![MockRecord::A {
-                        name: q.qname_lower.clone(),
-                        ttl: 60,
-                        ip: Ipv4Addr::LOCALHOST,
-                    }])
-                }
-                (_, TYPE_AAAA) => MockReply::nodata_with_soa("blocking.example.", 60),
-                _ => MockReply::nxdomain_with_soa("blocking.example.", 60),
-            });
+            }
+        };
+    }
 
-            let inner = aioduct::$client::builder()
-                .add_root_certificates(&[edge.cert(), origin.cert()])
-                .dns(dns_cfg(dns.addr()))
-                .timeout(Duration::from_secs(5))
-                .build()
-                .unwrap();
-            let client = aioduct::$blocking::new(inner).unwrap();
-            let body = client
-                .get(&format!("https://blocking.example:{origin_port}/"))
-                .unwrap()
-                .send()
-                .unwrap()
-                .text()
-                .unwrap();
-            assert_eq!(body, "blocking-edge");
-            assert_eq!(edge.snis(), vec![Some("blocking.example".to_owned())]);
+    mod contract {
+        #[cfg(feature = "tokio")]
+        blocking_https_service_binding_suite!(tokio, TokioClient, BlockingTokioClient);
 
-            let optout_inner = aioduct::$client::builder()
-                .add_root_certificates(&[edge.cert(), origin.cert()])
-                .dns(dns_cfg(dns.addr()))
-                .https_service_binding(false)
-                .timeout(Duration::from_secs(5))
-                .build()
-                .unwrap();
-            let optout = aioduct::$blocking::new(optout_inner).unwrap();
-            let body = optout
-                .get(&format!("https://blocking.example:{origin_port}/"))
-                .unwrap()
-                .send()
-                .unwrap()
-                .text()
-                .unwrap();
-            assert_eq!(body, "blocking-origin");
-        }
-    };
+        #[cfg(feature = "smol")]
+        blocking_https_service_binding_suite!(smol, SmolClient, BlockingSmolClient);
+
+        #[cfg(feature = "compio")]
+        blocking_https_service_binding_suite!(compio, CompioClient, BlockingCompioClient);
+    }
 }
-
-#[cfg(all(feature = "blocking", feature = "tokio"))]
-blocking_https_service_binding_test!(
-    tokio_blocking_https_service_binding,
-    TokioClient,
-    BlockingTokioClient
-);
-
-#[cfg(all(feature = "blocking", feature = "smol"))]
-blocking_https_service_binding_test!(
-    smol_blocking_https_service_binding,
-    SmolClient,
-    BlockingSmolClient
-);
-
-#[cfg(all(feature = "blocking", feature = "compio"))]
-blocking_https_service_binding_test!(
-    compio_blocking_https_service_binding,
-    CompioClient,
-    BlockingCompioClient
-);

@@ -1,13 +1,13 @@
 mod h1_connect_status;
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod h1_pool_reuse;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod multi_runtime;
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod outbound_smuggling;
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod pool_contamination;
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod pool_smuggling;
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod te_cl_ambiguity;

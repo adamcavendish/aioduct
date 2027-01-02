@@ -15,13 +15,15 @@ use tokio::sync::oneshot;
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-struct LoopbackThread {
+pub(super) struct LoopbackThread {
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LoopbackThread {
-    fn spawn<T: Send + 'static>(server: impl Future<Output = T> + Send + 'static) -> (Self, T) {
+    pub(super) fn spawn<T: Send + 'static>(
+        server: impl Future<Output = T> + Send + 'static,
+    ) -> (Self, T) {
         let (ready, started) = mpsc::channel();
         let (stop, stopped) = oneshot::channel();
         let thread = thread::spawn(move || {
