@@ -14,6 +14,8 @@
 pub mod client;
 /// Configuration types for EAL, dual port ownership modes, CIDRs, and read-only neighbor loading.
 pub mod config;
+/// Dynamic service discovery directory and DPDK-vs-kernel transport routing bridge.
+pub mod discovery;
 /// Structured error types for `aioduct-dpdk`.
 pub mod error;
 /// Dual-path DPDK + OS kernel UDP socket and `aioduct::H3UdpSocketFactory`.
@@ -45,6 +47,7 @@ pub use config::{
     balanced_port_spread, balanced_port_spread_for_dst, lacp_xor_fold_port, parse_proc_arp,
     split_port_range,
 };
+pub use discovery::{DpdkEndpoint, DpdkEndpointDirectory, EndpointTransport, ServiceSnapshot};
 pub use error::AioductDpdkError;
 pub use hybrid::{HybridH3SocketFactory, HybridUdpSocket};
 pub use pmd::{ActivePortCaps, PortInfo, PortStats, is_native_dpdk_available, pin_current_thread};

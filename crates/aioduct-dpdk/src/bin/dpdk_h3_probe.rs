@@ -34,7 +34,6 @@ use aioduct_test_server::h3::{
 };
 use bytes::{Buf, Bytes};
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::BodyExt as _;
 use tokio::sync::oneshot;
 
 struct PatternBody {

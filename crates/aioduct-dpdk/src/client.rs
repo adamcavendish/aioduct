@@ -15,9 +15,10 @@ use aioduct::observer::{NoopObserver, Observer};
 use aioduct::response::{Response, ResponseBody};
 use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime};
 use aioduct::{
-    AioductError, ChunkDownload, ChunkEngineProvider, ConnectorSend, EngineMode, HttpClient,
-    HttpEngine, HttpEngineBuilder, OwnedRequestBuilder, RequestBuilderExt, RuntimeCompletion,
-    RuntimePoll,
+    AioductError, ChunkDownload, ChunkEngineProvider, ClientSideLoadBalancingConfig, ConnectorSend,
+    EndpointPlan, EndpointQuery, EngineMode, HttpClient, HttpEngine, HttpEngineBuilder,
+    OwnedRequestBuilder, RequestBuilderExt, Resolve, ResolvePlan, ResolveRequest,
+    RuntimeCompletion, RuntimePoll, ServiceBindingPlan, ServiceBindingQuery,
 };
 use aioduct_dpdk_net::TcpWorkerStats;
 use bytes::Bytes;
@@ -26,8 +27,9 @@ use http::{Method, Version};
 use parking_lot::{Mutex, RwLock};
 
 use crate::config::Ipv4Cidr;
+use crate::discovery::DpdkEndpointDirectory;
 use crate::error::AioductDpdkError;
-use crate::hybrid::HybridH3SocketFactory;
+use crate::hybrid::{HybridH3SocketFactory, RouteMatcher};
 use crate::tcp::HybridTcpConnector;
 use crate::work_stealing::DpdkWorkStealing;
 use crate::worker::{DpdkWorker, WorkerHandle};
@@ -37,7 +39,21 @@ const RETRANSMIT_RATIO_BPS_SCALE: u64 = 10_000;
 const MAX_SRTT_DEGRADATION_RATIO: f64 = 100.0;
 const MIN_RTO_QUIET_WINDOW: Duration = Duration::from_secs(10);
 
-type RoutePredicate = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
+struct SharedResolver(Arc<dyn Resolve>);
+
+impl Resolve for SharedResolver {
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        self.0.resolve(request)
+    }
+
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+        self.0.resolve_endpoints(query)
+    }
+
+    fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
+        self.0.resolve_service_binding(query)
+    }
+}
 
 /// Concrete per-shard [`HttpEngine`] type managed by [`DpdkClient`].
 pub type DpdkShardEngine<R, K, O = NoopObserver> =
@@ -51,6 +67,28 @@ type EngineFactoryFn<R, K, O> = Box<
         + Send
         + Sync,
 >;
+
+type EngineCustomizerFn<R, K, O> = Box<
+    dyn Fn(
+            HttpEngineBuilder<R, HybridTcpConnector<K>, O, SendMode>,
+        ) -> HttpEngineBuilder<R, HybridTcpConnector<K>, O, SendMode>
+        + Send
+        + Sync,
+>;
+
+enum EngineAssembly<R, K, O>
+where
+    R: 'static,
+    K: 'static,
+    O: Observer,
+{
+    Managed {
+        make_observer: Box<dyn Fn() -> O + Send + Sync>,
+        has_custom_observer: bool,
+        customizer: Option<EngineCustomizerFn<R, K, O>>,
+    },
+    CustomFactory(EngineFactoryFn<R, K, O>),
+}
 
 /// Convenience alias for [`DpdkClient`] running on Tokio with OS kernel TCP fallback.
 pub type TokioDpdkClient<O = NoopObserver> = DpdkClient<TokioRuntime, TokioTcpConnector, O>;
@@ -437,6 +475,31 @@ where
     }
 }
 
+const ERR_DIRECTORY_ROUTE_CONFLICT: &str = "cannot combine DpdkClientBuilder::endpoint_directory with dpdk_cidrs or route_predicate; configure fallback CIDRs on DpdkEndpointDirectory itself";
+const ERR_DIRECTORY_RESOLVER_CONFLICT: &str = "cannot combine DpdkClientBuilder::endpoint_directory with resolver; configure fallback resolution via DpdkEndpointDirectory::with_fallback";
+const ERR_CUSTOM_FACTORY_DISCOVERY_CONFLICT: &str = "cannot combine DpdkClientBuilder::with_engine_factory with builder-level resolver, client_side_load_balancing, or endpoint_directory; use .observer(...).configure_engine(...) instead";
+
+#[derive(Clone)]
+enum ResolverSource {
+    Directory(DpdkEndpointDirectory),
+    Custom(Arc<dyn Resolve>),
+}
+
+struct BuilderConfig<K> {
+    owned_workers: Vec<DpdkWorker>,
+    handles: Vec<WorkerHandle>,
+    kernel: K,
+    route: RouteMatcher,
+    has_explicit_route: bool,
+    has_explicit_resolver: bool,
+    has_endpoint_directory: bool,
+    resolver: Option<ResolverSource>,
+    client_side_load_balancing: Option<ClientSideLoadBalancingConfig>,
+    enable_http3: bool,
+    kernel_h3_local_v4: Option<Ipv4Addr>,
+    ecmp_rehash: EcmpRehashConfig,
+}
+
 /// Builder for configuring and constructing a [`DpdkClient`].
 #[must_use = "a DpdkClientBuilder does nothing unless you call `.build()`"]
 pub struct DpdkClientBuilder<R, K, O = NoopObserver>
@@ -445,15 +508,9 @@ where
     K: 'static,
     O: Observer,
 {
-    owned_workers: Vec<DpdkWorker>,
-    handles: Vec<WorkerHandle>,
-    kernel: K,
-    dpdk_cidrs: Vec<Ipv4Cidr>,
-    route_predicate: Option<RoutePredicate>,
-    enable_http3: bool,
-    kernel_h3_local_v4: Option<Ipv4Addr>,
-    ecmp_rehash: EcmpRehashConfig,
-    engine_factory: EngineFactoryFn<R, K, O>,
+    config: BuilderConfig<K>,
+    assembly: EngineAssembly<R, K, O>,
+    config_error: Option<&'static str>,
 }
 
 impl<R, K, O> fmt::Debug for DpdkClientBuilder<R, K, O>
@@ -464,12 +521,16 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DpdkClientBuilder")
-            .field("workers", &self.handles.len())
-            .field("owns_workers", &!self.owned_workers.is_empty())
-            .field("dpdk_cidrs", &self.dpdk_cidrs)
-            .field("has_predicate", &self.route_predicate.is_some())
-            .field("enable_http3", &self.enable_http3)
-            .field("ecmp_rehash", &self.ecmp_rehash)
+            .field("workers", &self.config.handles.len())
+            .field("owns_workers", &!self.config.owned_workers.is_empty())
+            .field("route", &self.config.route)
+            .field("has_resolver", &self.config.resolver.is_some())
+            .field(
+                "client_side_load_balancing",
+                &self.config.client_side_load_balancing,
+            )
+            .field("enable_http3", &self.config.enable_http3)
+            .field("ecmp_rehash", &self.config.ecmp_rehash)
             .finish()
     }
 }
@@ -530,56 +591,29 @@ where
         Ok(Self::from_workers(workers, kernel))
     }
 
-    fn base_engine_builder(
-        connector: HybridTcpConnector<K>,
-        h3_factory: Option<Arc<HybridH3SocketFactory>>,
-    ) -> HttpEngineBuilder<R, HybridTcpConnector<K>, NoopObserver, SendMode> {
-        let mut builder =
-            HttpEngine::<R, _, NoopObserver, SendMode>::builder_with_connector(connector);
-        if let Some(factory) = h3_factory {
-            builder = builder.h3_udp_socket_factory(factory);
-        }
-        builder
-    }
-
     fn new_inner(owned_workers: Vec<DpdkWorker>, handles: Vec<WorkerHandle>, kernel: K) -> Self {
-        let engine_factory: EngineFactoryFn<R, K, NoopObserver> =
-            Box::new(|connector, h3_factory| {
-                Self::base_engine_builder(connector, h3_factory).build()
-            });
         Self {
-            owned_workers,
-            handles,
-            kernel,
-            dpdk_cidrs: Vec::new(),
-            route_predicate: None,
-            enable_http3: false,
-            kernel_h3_local_v4: None,
-            ecmp_rehash: EcmpRehashConfig::default(),
-            engine_factory,
+            config: BuilderConfig {
+                owned_workers,
+                handles,
+                kernel,
+                route: RouteMatcher::Cidrs(Arc::from([])),
+                has_explicit_route: false,
+                has_explicit_resolver: false,
+                has_endpoint_directory: false,
+                resolver: None,
+                client_side_load_balancing: None,
+                enable_http3: false,
+                kernel_h3_local_v4: None,
+                ecmp_rehash: EcmpRehashConfig::default(),
+            },
+            assembly: EngineAssembly::Managed {
+                make_observer: Box::new(|| NoopObserver),
+                has_custom_observer: false,
+                customizer: None,
+            },
+            config_error: None,
         }
-    }
-
-    /// Customize every per-shard [`HttpEngineBuilder`] (TLS roots/identities, HTTP/2, HTTP/3,
-    /// timeouts, retries, [`aioduct::ClientSideLoadBalancingConfig`], custom DNS resolvers, etc.).
-    ///
-    /// Note that the closure is also invoked when ECMP re-hashing rotates a degraded shard onto a
-    /// fresh [`HttpEngine`], so any shared `Arc`-backed resources (such as a `CookieJar`,
-    /// `HttpCache`, or `Resolve`) captured by the closure remain shared seamlessly across rotations.
-    pub fn configure_engine<F>(mut self, customizer: F) -> Self
-    where
-        F: Fn(
-                HttpEngineBuilder<R, HybridTcpConnector<K>, NoopObserver, SendMode>,
-            ) -> HttpEngineBuilder<R, HybridTcpConnector<K>, NoopObserver, SendMode>
-            + Send
-            + Sync
-            + 'static,
-    {
-        self.engine_factory = Box::new(move |connector, h3_factory| {
-            let builder = Self::base_engine_builder(connector, h3_factory);
-            customizer(builder).build()
-        });
-        self
     }
 }
 
@@ -591,49 +625,214 @@ where
     SendMode: EngineMode<R, HybridTcpConnector<K>, O>,
 {
     /// Route IPv4 destinations matching `cidrs` over DPDK and all other destinations over `kernel`.
+    ///
+    /// Replaces any previously configured [`Self::route_predicate`]. Cannot be combined with
+    /// [`Self::endpoint_directory`]; configure fallback DPDK CIDRs on [`DpdkEndpointDirectory`]
+    /// itself instead.
     pub fn dpdk_cidrs(mut self, cidrs: Vec<Ipv4Cidr>) -> Self {
-        self.dpdk_cidrs = cidrs;
+        if self.config.has_endpoint_directory {
+            self.config_error
+                .get_or_insert(ERR_DIRECTORY_ROUTE_CONFLICT);
+        } else {
+            self.config.route = RouteMatcher::Cidrs(Arc::from(cidrs));
+            self.config.has_explicit_route = true;
+        }
         self
     }
 
     /// Route destinations selected by `predicate` (for IPv4 / IPv4-mapped targets) over DPDK and
-    /// all others over `kernel`.
+    /// all others over `kernel`, consistently across both TCP and UDP/HTTP/3 transports.
     ///
-    /// Overrides CIDR matching on the TCP connector while [`Self::dpdk_cidrs`] continues to govern
-    /// UDP/HTTP/3 routing when [`Self::enable_http3`] is set.
+    /// Replaces any previously configured [`Self::dpdk_cidrs`]. Cannot be combined with
+    /// [`Self::endpoint_directory`].
     pub fn route_predicate<F>(mut self, predicate: F) -> Self
     where
         F: Fn(SocketAddr) -> bool + Send + Sync + 'static,
     {
-        self.route_predicate = Some(Arc::new(predicate));
+        if self.config.has_endpoint_directory {
+            self.config_error
+                .get_or_insert(ERR_DIRECTORY_ROUTE_CONFLICT);
+        } else {
+            self.config.route = RouteMatcher::Predicate(Arc::new(predicate));
+            self.config.has_explicit_route = true;
+        }
+        self
+    }
+
+    /// Configure a shared [`Resolve`] implementation for every shard [`HttpEngine`] (preserved
+    /// automatically across ECMP re-hash and graceful drain rotations).
+    ///
+    /// Combine with [`Self::client_side_load_balancing`] when using dynamic DNS or custom
+    /// endpoint discovery, or use [`Self::endpoint_directory`] for unified discovery and
+    /// per-endpoint DPDK-vs-kernel routing. Cannot be combined with [`Self::endpoint_directory`]
+    /// or [`Self::with_engine_factory`].
+    ///
+    /// Note: when attaching an encrypted `aioduct::DnsResolver` that relies on internal
+    /// crate-sealed hooks (`__origin_resolves_directly` for search-list retries or nested
+    /// `FallbackResolver` pre-query protection), configure it directly inside
+    /// [`Self::configure_engine`] via `HttpEngineBuilder::dns` / `dns_resolver`.
+    pub fn resolver(mut self, resolver: impl Resolve) -> Self {
+        if self.config.has_endpoint_directory {
+            self.config_error
+                .get_or_insert(ERR_DIRECTORY_RESOLVER_CONFLICT);
+        } else if matches!(self.assembly, EngineAssembly::CustomFactory(_)) {
+            self.config_error
+                .get_or_insert(ERR_CUSTOM_FACTORY_DISCOVERY_CONFLICT);
+        } else {
+            self.config.resolver = Some(ResolverSource::Custom(Arc::new(resolver)));
+            self.config.has_explicit_resolver = true;
+        }
+        self
+    }
+
+    /// Enable [`ClientSideLoadBalancingConfig`] on every shard [`HttpEngine`] (preserved
+    /// automatically across ECMP re-hash and graceful drain rotations).
+    ///
+    /// Cannot be combined with [`Self::with_engine_factory`].
+    pub fn client_side_load_balancing(mut self, config: ClientSideLoadBalancingConfig) -> Self {
+        if matches!(self.assembly, EngineAssembly::CustomFactory(_)) {
+            self.config_error
+                .get_or_insert(ERR_CUSTOM_FACTORY_DISCOVERY_CONFLICT);
+        } else {
+            self.config.client_side_load_balancing = Some(config);
+        }
+        self
+    }
+
+    /// Wire a shared [`DpdkEndpointDirectory`] across all shards in one step:
+    ///
+    /// 1. Installs `directory` as the shared [`Resolve`] implementation (including
+    ///    [`Resolve::resolve_endpoints`] for rolling updates and graceful draining);
+    /// 2. Routes both TCP ([`HybridTcpConnector`]) and UDP/HTTP/3 ([`HybridH3SocketFactory`],
+    ///    when [`Self::enable_http3`] is enabled) against `directory`'s live per-endpoint
+    ///    DPDK-vs-kernel policy; and
+    /// 3. Defaults [`ClientSideLoadBalancingConfig`] to [`ClientSideLoadBalancingConfig::default`]
+    ///    unless explicitly configured via [`Self::client_side_load_balancing`].
+    ///
+    /// Cannot be combined with [`Self::dpdk_cidrs`], [`Self::route_predicate`],
+    /// [`Self::resolver`], or [`Self::with_engine_factory`] (in either call order). Configure
+    /// fallback DPDK CIDRs or fallback DNS resolution directly on [`DpdkEndpointDirectory`].
+    pub fn endpoint_directory(mut self, directory: DpdkEndpointDirectory) -> Self {
+        if self.config.has_explicit_route {
+            self.config_error
+                .get_or_insert(ERR_DIRECTORY_ROUTE_CONFLICT);
+        } else if self.config.has_explicit_resolver {
+            self.config_error
+                .get_or_insert(ERR_DIRECTORY_RESOLVER_CONFLICT);
+        } else if matches!(self.assembly, EngineAssembly::CustomFactory(_)) {
+            self.config_error
+                .get_or_insert(ERR_CUSTOM_FACTORY_DISCOVERY_CONFLICT);
+        } else {
+            self.config.route = RouteMatcher::Directory(directory.clone());
+            self.config.resolver = Some(ResolverSource::Directory(directory));
+            self.config.has_endpoint_directory = true;
+            if self.config.client_side_load_balancing.is_none() {
+                self.config.client_side_load_balancing =
+                    Some(ClientSideLoadBalancingConfig::default());
+            }
+        }
+        self
+    }
+
+    /// Attach an [`Observer`] (cloned once per shard and across engine rotations) to receive
+    /// request, connection, and [`aioduct::EndpointEvent`] notifications from every shard.
+    ///
+    /// Call `.observer(...)` before `.configure_engine(...)`. Combining `.observer(...)` after
+    /// `.configure_engine(...)` or combining it with `.with_engine_factory(...)` in either order
+    /// fails [`Self::build`] with [`AioductDpdkError::InvalidConfig`].
+    pub fn observer<O2>(self, observer: O2) -> DpdkClientBuilder<R, K, O2>
+    where
+        O2: Observer + Clone + 'static,
+        SendMode: EngineMode<R, HybridTcpConnector<K>, O2>,
+    {
+        let prior_custom_assembly = matches!(
+            self.assembly,
+            EngineAssembly::CustomFactory(_)
+                | EngineAssembly::Managed {
+                    customizer: Some(_),
+                    ..
+                }
+        );
+        let config_error = self.config_error.or(prior_custom_assembly.then_some(
+            "call DpdkClientBuilder::observer before configure_engine (and do not combine it with with_engine_factory)",
+        ));
+        DpdkClientBuilder {
+            config: self.config,
+            assembly: EngineAssembly::Managed {
+                make_observer: Box::new(move || observer.clone()),
+                has_custom_observer: true,
+                customizer: None,
+            },
+            config_error,
+        }
+    }
+
+    /// Customize every per-shard [`HttpEngineBuilder`] (TLS roots/identities, HTTP/2, HTTP/3,
+    /// timeouts, retries, etc.).
+    ///
+    /// Builder-level [`Self::resolver`], [`Self::client_side_load_balancing`],
+    /// [`Self::endpoint_directory`], and [`Self::enable_http3`] settings are applied
+    /// automatically before invoking `customizer`, regardless of setter call order. If using a
+    /// custom observer via [`Self::observer`], call `.observer(...)` before `.configure_engine(...)`.
+    ///
+    /// Note that the closure is also invoked when ECMP re-hashing or
+    /// [`DpdkClient::rotate_all_shards`] rotates a shard onto a fresh [`HttpEngine`], so any
+    /// shared resources captured by the closure remain shared seamlessly across rotations.
+    pub fn configure_engine<F>(mut self, customizer: F) -> Self
+    where
+        F: Fn(
+                HttpEngineBuilder<R, HybridTcpConnector<K>, O, SendMode>,
+            ) -> HttpEngineBuilder<R, HybridTcpConnector<K>, O, SendMode>
+            + Send
+            + Sync
+            + 'static,
+    {
+        match &mut self.assembly {
+            EngineAssembly::Managed {
+                customizer: slot, ..
+            } => {
+                *slot = Some(Box::new(customizer));
+            }
+            EngineAssembly::CustomFactory(_) => {
+                self.config_error.get_or_insert(
+                    "cannot combine DpdkClientBuilder::configure_engine with with_engine_factory",
+                );
+            }
+        }
         self
     }
 
     /// Attach a per-shard [`HybridH3SocketFactory`] to each shard's [`HttpEngineBuilder`] so
-    /// HTTP/3 sockets route matching [`Self::dpdk_cidrs`] over DPDK UDP with kernel UDP fallback.
+    /// HTTP/3 sockets route matching DPDK destinations over DPDK UDP with OS kernel UDP fallback
+    /// bound natively for runtime `R`.
     ///
     /// This wires the underlying hybrid UDP socket factory; callers using HTTP/3 should also
     /// enable TLS/HTTP/3 on the [`HttpEngineBuilder`] inside [`Self::configure_engine`] (or
     /// [`Self::with_engine_factory`]).
     pub fn enable_http3(mut self, enable: bool) -> Self {
-        self.enable_http3 = enable;
+        self.config.enable_http3 = enable;
         self
     }
 
     /// Optional local IPv4 bind address for the kernel fallback UDP socket used by HTTP/3.
     pub fn kernel_h3_local_v4(mut self, ip: Ipv4Addr) -> Self {
-        self.kernel_h3_local_v4 = Some(ip);
+        self.config.kernel_h3_local_v4 = Some(ip);
         self
     }
 
     /// Configure slow-path detection and graceful ECMP re-hashing behavior.
     pub fn ecmp_rehash(mut self, config: EcmpRehashConfig) -> Self {
-        self.ecmp_rehash = config;
+        self.config.ecmp_rehash = config;
         self
     }
 
-    /// Supply a custom per-shard [`HttpEngine`] factory (for example when using a custom
-    /// [`Observer`] type `O2` or custom build-time validation).
+    /// Supply a custom per-shard [`HttpEngine`] factory (escape hatch for custom build-time
+    /// validation or non-`Clone` observers).
+    ///
+    /// Cannot be combined with builder-level [`Self::resolver`],
+    /// [`Self::client_side_load_balancing`], [`Self::endpoint_directory`], [`Self::observer`],
+    /// or [`Self::configure_engine`]; use [`Self::observer`] + [`Self::configure_engine`] instead
+    /// when combining custom observers with builder-level discovery settings.
     pub fn with_engine_factory<O2, F>(self, factory: F) -> DpdkClientBuilder<R, K, O2>
     where
         O2: Observer + 'static,
@@ -647,54 +846,102 @@ where
             + Sync
             + 'static,
     {
+        let prior_managed_conflict = match &self.assembly {
+            EngineAssembly::Managed {
+                has_custom_observer: true,
+                ..
+            } => Some("cannot combine DpdkClientBuilder::with_engine_factory with observer"),
+            EngineAssembly::Managed {
+                customizer: Some(_),
+                ..
+            } => {
+                Some("cannot combine DpdkClientBuilder::with_engine_factory with configure_engine")
+            }
+            _ if self.config.resolver.is_some()
+                || self.config.client_side_load_balancing.is_some()
+                || self.config.has_endpoint_directory =>
+            {
+                Some(ERR_CUSTOM_FACTORY_DISCOVERY_CONFLICT)
+            }
+            _ => None,
+        };
+        let config_error = self.config_error.or(prior_managed_conflict);
         DpdkClientBuilder {
-            owned_workers: self.owned_workers,
-            handles: self.handles,
-            kernel: self.kernel,
-            dpdk_cidrs: self.dpdk_cidrs,
-            route_predicate: self.route_predicate,
-            enable_http3: self.enable_http3,
-            kernel_h3_local_v4: self.kernel_h3_local_v4,
-            ecmp_rehash: self.ecmp_rehash,
-            engine_factory: Box::new(factory),
+            config: self.config,
+            assembly: EngineAssembly::CustomFactory(Box::new(factory)),
+            config_error,
         }
     }
 
     /// Build the [`DpdkClient`], instantiating one [`HttpEngine`] per worker shard.
     pub fn build(self) -> Result<DpdkClient<R, K, O>, AioductDpdkError> {
-        if self.handles.is_empty() {
+        if let Some(msg) = self.config_error {
+            return Err(AioductDpdkError::InvalidConfig(msg.to_owned()));
+        }
+        let cfg = self.config;
+        if cfg.handles.is_empty() {
             return Err(AioductDpdkError::InvalidConfig(
                 "DpdkClient requires at least one DPDK worker".to_owned(),
             ));
         }
 
-        self.ecmp_rehash.validate()?;
-        let ecmp_rehash = self.ecmp_rehash;
-        let mut shards = Vec::with_capacity(self.handles.len());
-        for (index, worker) in self.handles.into_iter().enumerate() {
-            let connector = match &self.route_predicate {
-                Some(predicate) => HybridTcpConnector::with_shared_predicate(
+        cfg.ecmp_rehash.validate()?;
+        let resolver = cfg.resolver;
+        let client_side_load_balancing = cfg.client_side_load_balancing;
+        let engine_factory: EngineFactoryFn<R, K, O> = match self.assembly {
+            EngineAssembly::Managed {
+                make_observer,
+                customizer,
+                ..
+            } => Box::new(move |connector, h3_factory| {
+                let mut builder =
+                    HttpEngine::<R, _, NoopObserver, SendMode>::builder_with_connector(connector)
+                        .observer(make_observer());
+                if let Some(factory) = h3_factory {
+                    builder = builder.h3_udp_socket_factory(factory);
+                }
+                match &resolver {
+                    Some(ResolverSource::Directory(dir)) => {
+                        builder = builder.resolver(dir.clone());
+                    }
+                    Some(ResolverSource::Custom(custom)) => {
+                        builder = builder.resolver(SharedResolver(Arc::clone(custom)));
+                    }
+                    None => {}
+                }
+                if let Some(cslb) = &client_side_load_balancing {
+                    builder = builder.client_side_load_balancing(cslb.clone());
+                }
+                if let Some(customizer) = &customizer {
+                    builder = customizer(builder);
+                }
+                builder.build()
+            }),
+            EngineAssembly::CustomFactory(factory) => factory,
+        };
+
+        let route = cfg.route;
+        let ecmp_rehash = cfg.ecmp_rehash;
+        let mut shards = Vec::with_capacity(cfg.handles.len());
+        for (index, worker) in cfg.handles.into_iter().enumerate() {
+            let connector = HybridTcpConnector::with_route_matcher(
+                worker.clone(),
+                cfg.kernel.clone(),
+                route.clone(),
+            );
+            let h3_factory = if cfg.enable_http3 {
+                let mut factory = HybridH3SocketFactory::with_route_matcher_for_runtime::<R>(
                     worker.clone(),
-                    self.kernel.clone(),
-                    Arc::clone(predicate),
-                ),
-                None => HybridTcpConnector::new(
-                    worker.clone(),
-                    self.kernel.clone(),
-                    self.dpdk_cidrs.clone(),
-                ),
-            };
-            let h3_factory = if self.enable_http3 {
-                let mut factory =
-                    HybridH3SocketFactory::new(worker.clone(), self.dpdk_cidrs.clone());
-                if let Some(ip) = self.kernel_h3_local_v4 {
+                    route.clone(),
+                );
+                if let Some(ip) = cfg.kernel_h3_local_v4 {
                     factory = factory.with_kernel_local_v4(ip);
                 }
                 Some(Arc::new(factory))
             } else {
                 None
             };
-            let engine = (self.engine_factory)(connector.clone(), h3_factory.clone())?;
+            let engine = (engine_factory)(connector.clone(), h3_factory.clone())?;
             let init_stats = worker.tcp_worker_stats();
             shards.push(DpdkShard {
                 index,
@@ -724,9 +971,9 @@ where
                 rr_cursor: AtomicUsize::new(0),
                 ecmp_rehash,
                 eval_state: Mutex::new(None),
-                engine_factory: self.engine_factory,
+                engine_factory,
                 shut_down: AtomicBool::new(false),
-                owned_workers: Mutex::new(self.owned_workers),
+                owned_workers: Mutex::new(cfg.owned_workers),
             }),
         })
     }
@@ -884,6 +1131,75 @@ where
         Ok(())
     }
 
+    /// Gracefully rotate every live shard onto a fresh [`HttpEngine`], draining existing
+    /// pooled connections without aborting in-flight requests.
+    ///
+    /// Useful after toggling [`DpdkEndpointDirectory::set_dpdk_enabled`] or flipping an
+    /// existing backend IP in-place between [`crate::EndpointTransport::Dpdk`] and
+    /// [`crate::EndpointTransport::Kernel`] so new requests immediately dial over the updated
+    /// transport while in-flight streams on prior connections complete and release their
+    /// `rte_flow` rules cleanly.
+    ///
+    /// # Blocking
+    ///
+    /// This method acquires per-shard rotation locks synchronously and builds a replacement
+    /// [`HttpEngine`] per shard (which blocks on a channel round-trip to each PMD worker when
+    /// HTTP/3 binds a fresh DPDK UDP socket). Callers inside an async executor should invoke it
+    /// from a blocking pool (for example `tokio::task::spawn_blocking`, which preserves the
+    /// active Tokio runtime handle required by `TokioRuntime` HTTP/3 socket wrapping) rather than
+    /// directly on an async worker thread. When HTTP/3 is enabled, keep `http3_local_port`
+    /// ephemeral (`0`) so replacement engines bind cleanly alongside draining ones.
+    ///
+    /// Returns the number of live shards rotated.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`AioductDpdkError::WorkerStopped`] if the client has been shut down (including
+    ///   if [`Self::shutdown`] races concurrently with rotation) or all underlying workers have
+    ///   stopped.
+    /// - Attempts to rotate every remaining shard even if an earlier shard returns an
+    ///   [`AioductDpdkError::HttpEngine`] build error (so emergency kill-switch cutovers still
+    ///   rotate healthy shards), and returns the first error encountered after visiting all
+    ///   shards.
+    pub fn rotate_all_shards(&self) -> Result<usize, AioductDpdkError> {
+        if self.inner.shut_down.load(Ordering::Acquire) {
+            return Err(AioductDpdkError::WorkerStopped);
+        }
+        let now = Instant::now();
+        let mut rotated = 0usize;
+        let mut first_err: Option<AioductDpdkError> = None;
+        for shard in &self.inner.shards {
+            if self.inner.shut_down.load(Ordering::Acquire) {
+                return Err(AioductDpdkError::WorkerStopped);
+            }
+            match self.rotate_shard_engine(shard, now, CooldownPolicy::Bypass) {
+                Ok(true) => rotated = rotated.saturating_add(1),
+                Ok(false) => {}
+                Err(AioductDpdkError::WorkerStopped) => {
+                    if self.inner.shut_down.load(Ordering::Acquire) {
+                        return Err(AioductDpdkError::WorkerStopped);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if self.inner.shut_down.load(Ordering::Acquire) {
+            return Err(AioductDpdkError::WorkerStopped);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if rotated == 0 {
+            Err(AioductDpdkError::WorkerStopped)
+        } else {
+            Ok(rotated)
+        }
+    }
+
     /// Tear down all shard [`HttpEngine`]s first so pooled transports flush teardown while workers
     /// are still running, then stop and join all [`DpdkWorker`] threads owned by this client
     /// (idempotent).
@@ -895,8 +1211,8 @@ where
     /// a dedicated blocking thread (e.g., `spawn_blocking`) rather than directly on an executor
     /// worker thread.
     ///
-    /// Subsequent [`Self::checkout`], [`Self::checkout_shard`], [`Self::trigger_rehash`], and
-    /// [`Self::request`] calls fail once shutdown begins. Externally managed workers supplied via
+    /// Subsequent [`Self::checkout`], [`Self::checkout_shard`], [`Self::trigger_rehash`],
+    /// [`Self::rotate_all_shards`], and [`Self::request`] calls fail once shutdown begins. Externally managed workers supplied via
     /// [`DpdkClientBuilder::from_handles`] are not stopped, though their client-owned shard
     /// engines are released.
     pub fn shutdown(&self) {
