@@ -21,6 +21,7 @@ use aioduct::__fuzz::observer::ConnectAttemptObserver;
 use aioduct::__fuzz::runtime::{DialTicket, DisposalReceipt, connect_send};
 use aioduct::__fuzz::timeout::race_deadline;
 use aioduct::error::{AioductError, IoError};
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::observer::{ConnectAttempt, TransportKind};
 use aioduct::runtime::{ConnectorSend, RuntimeCompletion, SocketConfig, TransportLifetime};
 
@@ -943,30 +944,28 @@ impl Drop for SupervisedStream {
     }
 }
 
-impl hyper::rt::Read for SupervisedStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        _buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+impl PollRead for SupervisedStream {
+    fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PollRead::poll_read requires a non-empty buffer",
+            )));
+        }
+        Poll::Ready(Ok(ReadStatus::Eof))
     }
 }
 
-impl hyper::rt::Write for SupervisedStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for SupervisedStream {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }

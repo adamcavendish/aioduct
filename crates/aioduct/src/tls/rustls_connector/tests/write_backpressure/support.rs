@@ -126,12 +126,8 @@ impl<S> WriteBudgetIo<S> {
     }
 }
 
-impl<S: Read + Unpin> Read for WriteBudgetIo<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl<S: PollRead> PollRead for WriteBudgetIo<S> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
         let scripted = {
             let mut state = self.control.state.lock().unwrap();
             state.read_calls += 1;
@@ -140,16 +136,12 @@ impl<S: Read + Unpin> Read for WriteBudgetIo<S> {
         if let Some(ScriptedRead::Error(kind)) = scripted {
             return Poll::Ready(Err(io::Error::from(kind)));
         }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        self.inner.poll_read(cx, buf)
     }
 }
 
-impl<S: Write + Unpin> Write for WriteBudgetIo<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl<S: PollWrite> PollWrite for WriteBudgetIo<S> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let (scripted, budget, generation) = {
             let mut state = self.control.state.lock().unwrap();
             state.write_calls += 1;
@@ -164,7 +156,7 @@ impl<S: Write + Unpin> Write for WriteBudgetIo<S> {
             Some(ScriptedWrite::Partial(limit)) => {
                 assert!(limit > 0, "partial transport writes must make progress");
                 let len = limit.min(buf.len());
-                return Pin::new(&mut self.inner).poll_write(cx, &buf[..len]);
+                return self.inner.poll_write(cx, &buf[..len]);
             }
             Some(ScriptedWrite::Zero) => return Poll::Ready(Ok(0)),
             Some(ScriptedWrite::Error(kind)) => {
@@ -184,7 +176,7 @@ impl<S: Write + Unpin> Write for WriteBudgetIo<S> {
         }
 
         let max_len = budget.unwrap_or(buf.len()).min(buf.len());
-        let result = Pin::new(&mut self.inner).poll_write(cx, &buf[..max_len]);
+        let result = self.inner.poll_write(cx, &buf[..max_len]);
         if let (Some(remaining), Poll::Ready(Ok(n))) = (budget, &result) {
             let mut state = self.control.state.lock().unwrap();
             if state.budget_generation == generation {
@@ -194,7 +186,7 @@ impl<S: Write + Unpin> Write for WriteBudgetIo<S> {
         result
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         {
             let mut state = self.control.state.lock().unwrap();
             if state.interrupted_flushes_remaining > 0 {
@@ -202,10 +194,10 @@ impl<S: Write + Unpin> Write for WriteBudgetIo<S> {
                 return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
             }
         }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        self.inner.poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         {
             let mut state = self.control.state.lock().unwrap();
             if state.interrupted_shutdowns_remaining > 0 {
@@ -213,13 +205,13 @@ impl<S: Write + Unpin> Write for WriteBudgetIo<S> {
                 return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
             }
         }
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        self.inner.poll_shutdown(cx)
     }
 }
 
 pub(super) type BudgetTlsStream = TlsStream<WriteBudgetIo<TokioIo<tokio::io::DuplexStream>>>;
 pub(super) type TokioServerTlsStream =
-    TokioIo<tokio_rustls::server::TlsStream<tokio::io::DuplexStream>>;
+    aioduct_test_server::TokioIo<tokio_rustls::server::TlsStream<tokio::io::DuplexStream>>;
 
 pub(super) async fn connected_budget_client() -> (
     BudgetTlsStream,
@@ -267,7 +259,11 @@ pub(super) async fn connected_budget_client_with_h2_server()
 
     let client_tls = client_result.unwrap();
     assert_eq!(client_tls.tls.alpn_protocol(), Some(b"h2".as_slice()));
-    (client_tls, TokioIo::new(server_result.unwrap()), control)
+    (
+        client_tls,
+        aioduct_test_server::TokioIo::new(server_result.unwrap()),
+        control,
+    )
 }
 
 pub(super) async fn shutdown_and_read_plaintext(
@@ -276,7 +272,7 @@ pub(super) async fn shutdown_and_read_plaintext(
     stream: &mut TokioIo<tokio::io::DuplexStream>,
 ) -> Vec<u8> {
     tokio::time::timeout(Duration::from_secs(2), async {
-        std::future::poll_fn(|cx| Pin::new(&mut *client).poll_shutdown(cx)).await?;
+        std::future::poll_fn(|cx| client.poll_shutdown(cx)).await?;
 
         let mut received = Vec::new();
         loop {

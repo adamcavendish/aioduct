@@ -8,6 +8,7 @@ use rustls::pki_types::CertificateDer;
 
 use super::stream::{TlsStream, poll_flush_retry, read_tls, write_tls};
 use super::verifier::{NoHostnameVerifier, NoVerifier};
+use crate::io::{PollRead, PollWrite};
 use crate::tls::{Certificate, Identity, TlsConnect, crypto_provider};
 
 const MAX_ALPN_PROTOCOL_LEN: usize = u8::MAX as usize;
@@ -491,7 +492,7 @@ async fn connect_stream_with_server_name<S>(
     reject_ech: bool,
 ) -> io::Result<TlsStream<S>>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin,
+    S: PollRead + PollWrite + Unpin,
 {
     let tls_conn = new_client_connection_with_server_name(config, server_name, reject_ech)?;
     let mut tls_stream = TlsStream::new(stream, tls_conn);
@@ -544,7 +545,7 @@ where
 
 impl<S> TlsConnect<S> for RustlsConnector
 where
-    S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
+    S: PollRead + PollWrite + Send + Unpin + 'static,
 {
     type Stream = TlsStream<S>;
 
@@ -571,7 +572,7 @@ impl RustlsConnector {
         stream: S,
     ) -> io::Result<TlsStream<S>>
     where
-        S: hyper::rt::Read + hyper::rt::Write + Unpin,
+        S: PollRead + PollWrite + Unpin,
     {
         let dns_name = super::super::parse_server_name(server_name)?;
         connect_stream_with_server_name(Arc::clone(&self.config), dns_name, stream, false).await
@@ -587,7 +588,7 @@ impl RustlsConnector {
         stream: S,
     ) -> io::Result<TlsStream<S>>
     where
-        S: hyper::rt::Read + hyper::rt::Write + Unpin,
+        S: PollRead + PollWrite + Unpin,
     {
         connect_stream_with_server_name(config, server_name, stream, false).await
     }
@@ -607,7 +608,7 @@ impl RustlsConnector {
         stream: S,
     ) -> io::Result<TlsStream<S>>
     where
-        S: hyper::rt::Read + hyper::rt::Write + Unpin,
+        S: PollRead + PollWrite + Unpin,
     {
         let dns_name = super::super::parse_server_name(server_name)?;
         connect_stream_with_server_name(Arc::clone(&self.config), dns_name, stream, true).await

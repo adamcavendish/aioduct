@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct_dpdk_net::checksum::ipv4_header_checksum;
 use aioduct_dpdk_net::wire::{
     ETHERTYPE_IPV4, EcnCodepoint, EtherFrame, ICMP_CODE_FRAG_NEEDED, ICMP_TYPE_DEST_UNREACH,
@@ -19,7 +20,6 @@ use aioduct_dpdk_net::{
 };
 use arbitrary::Unstructured;
 use atomic_waker::AtomicWaker;
-use hyper::rt::{Read, ReadBuf, Write};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_INPUT_LEN: usize = 8192;
@@ -69,15 +69,14 @@ fn noop_cx() -> Context<'static> {
 fn poll_read_some(stream: &mut DpdkTcpStream, out: &mut Vec<u8>) {
     let mut cx = noop_cx();
     let mut tmp = [0u8; 2048];
-    let mut buf = ReadBuf::new(&mut tmp);
-    if let Poll::Ready(Ok(())) = Pin::new(stream).poll_read(&mut cx, buf.unfilled()) {
-        out.extend_from_slice(buf.filled());
+    if let Poll::Ready(Ok(ReadStatus::Bytes(n))) = stream.poll_read(&mut cx, &mut tmp) {
+        out.extend_from_slice(&tmp[..n]);
     }
 }
 
 fn poll_write_some(stream: &mut DpdkTcpStream, data: &[u8]) -> usize {
     let mut cx = noop_cx();
-    match Pin::new(stream).poll_write(&mut cx, data) {
+    match stream.poll_write(&mut cx, data) {
         Poll::Ready(Ok(n)) => n,
         _ => 0,
     }
@@ -85,7 +84,7 @@ fn poll_write_some(stream: &mut DpdkTcpStream, data: &[u8]) -> usize {
 
 fn poll_shutdown_once(stream: &mut DpdkTcpStream) {
     let mut cx = noop_cx();
-    let _ = Pin::new(stream).poll_shutdown(&mut cx);
+    let _ = stream.poll_shutdown(&mut cx);
 }
 
 fn poll_connect_once(fut: &mut DpdkTcpConnect) -> Option<DpdkTcpStream> {

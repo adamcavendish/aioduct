@@ -14,14 +14,14 @@ use aioduct::__fuzz::upgrade::{
     channel_new_for_test, error_from_io_ref, h2_handshake_with_fn_now, handoff_start, io_error,
     protocol_from_static,
 };
-use aioduct::mode::{LocalMode, SendMode};
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
+use aioduct::mode::ExecutionMode;
 use aioduct::observer::{
     ChannelDetachReason, ChannelHandoffMode, ChannelIoOperation, Interest, RequestInfo,
 };
 use aioduct::runtime::RuntimeCompletion;
 use aioduct::upgrade::{RawUpgraded, Upgraded};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version};
-use hyper::rt::{Read, Write};
 
 use crate::types_and_mocks::*;
 
@@ -56,6 +56,129 @@ fn encode_h2_status_headers(status: u16) -> Vec<u8> {
             out
         }
     }
+}
+
+fn drive_h2_upgrade_ops<M: ExecutionMode>(
+    u: Upgraded<M>,
+    ops: &[FuzzStreamOp],
+    active: &AtomicUsize,
+    conn_done: &mut bool,
+    conn_fut: &mut Pin<Box<dyn Future<Output = ()>>>,
+    cx: &mut Context<'_>,
+) {
+    let mut raw_opt: Option<RawUpgraded<M>> = None;
+    let mut u_opt: Option<Upgraded<M>> = Some(u);
+    for op in ops.iter().take(16) {
+        match op {
+            FuzzStreamOp::Read { cap } => {
+                let size = (*cap as usize).min(MAX_BUFFER_CAP);
+                let mut buf = vec![0u8; size];
+                let res = if let Some(u) = u_opt.as_mut() {
+                    Some(u.poll_read(cx, &mut buf))
+                } else {
+                    raw_opt.as_mut().map(|r| r.poll_read(cx, &mut buf))
+                };
+                if let Some(res) = res {
+                    match res {
+                        Poll::Ready(Ok(ReadStatus::Bytes(n))) => {
+                            assert!(
+                                size > 0 && (1..=size).contains(&n),
+                                "PollRead::poll_read returned invalid byte count {n} for buf len {size}"
+                            );
+                        }
+                        Poll::Ready(Ok(ReadStatus::Eof)) => {
+                            assert!(
+                                size > 0,
+                                "PollRead::poll_read must not return Eof for empty buffer"
+                            );
+                        }
+                        Poll::Ready(Err(err)) if size == 0 => {
+                            assert_eq!(
+                                err.kind(),
+                                io::ErrorKind::InvalidInput,
+                                "empty buffer poll_read must return InvalidInput"
+                            );
+                        }
+                        Poll::Pending => {
+                            assert!(
+                                size > 0,
+                                "PollRead::poll_read must not return Pending for empty buffer"
+                            );
+                        }
+                        Poll::Ready(Err(_)) => {}
+                    }
+                }
+            }
+            FuzzStreamOp::Write { data } => {
+                let slice = &data[..data.len().min(64)];
+                let res = if let Some(u) = u_opt.as_mut() {
+                    Some(u.poll_write(cx, slice))
+                } else {
+                    raw_opt.as_mut().map(|r| r.poll_write(cx, slice))
+                };
+                if let Some(res) = res {
+                    match res {
+                        Poll::Ready(Ok(n)) if slice.is_empty() => {
+                            assert_eq!(n, 0, "empty poll_write must return Ok(0)");
+                        }
+                        Poll::Ready(Ok(n)) => {
+                            assert!(
+                                (1..=slice.len()).contains(&n),
+                                "non-empty poll_write returned invalid len {n} for {}",
+                                slice.len()
+                            );
+                        }
+                        Poll::Ready(Err(err)) => {
+                            assert!(
+                                !slice.is_empty(),
+                                "empty poll_write must return Ok(0), not Err({err})"
+                            );
+                        }
+                        Poll::Pending => {
+                            assert!(
+                                !slice.is_empty(),
+                                "empty poll_write must return Ok(0), not Pending"
+                            );
+                        }
+                    }
+                }
+            }
+            FuzzStreamOp::Flush => {
+                if let Some(u) = u_opt.as_mut() {
+                    let _ = u.poll_flush(cx);
+                } else if let Some(r) = raw_opt.as_mut() {
+                    let _ = r.poll_flush(cx);
+                }
+            }
+            FuzzStreamOp::Shutdown => {
+                if let Some(u) = u_opt.as_mut() {
+                    let _ = u.poll_shutdown(cx);
+                } else if let Some(r) = raw_opt.as_mut() {
+                    let _ = r.poll_shutdown(cx);
+                }
+            }
+            FuzzStreamOp::StepDriver => {
+                if !*conn_done && conn_fut.as_mut().poll(cx).is_ready() {
+                    *conn_done = true;
+                }
+                drain_send_tasks();
+            }
+            FuzzStreamOp::IntoInner => {
+                if let Some(u) = u_opt.take() {
+                    raw_opt = Some(u.into_inner());
+                    assert_eq!(active.load(Ordering::Acquire), 1);
+                }
+            }
+            FuzzStreamOp::DropHandle => {
+                u_opt.take();
+                raw_opt.take();
+                assert_eq!(active.load(Ordering::Acquire), 0);
+            }
+            FuzzStreamOp::CloseGroup | FuzzStreamOp::DropDriver => {}
+        }
+    }
+    drop(u_opt);
+    drop(raw_opt);
 }
 
 /// Execute Track 2: in-memory Hyper HTTP/2 Extended CONNECT / plain CONNECT upgrades.
@@ -254,65 +377,15 @@ pub(crate) fn run_h2_extended_connect_sequence(scenario: &FuzzH2ConnectScenario)
                 } else {
                     &expected[..]
                 };
-            let mut raw_opt: Option<RawUpgraded<LocalMode>> = None;
-            let mut u_opt: Option<Upgraded<LocalMode>> = Some(u);
-            for op in scenario.ops.iter().take(16) {
-                match op {
-                    FuzzStreamOp::Read { cap } => {
-                        let size = (*cap as usize).min(MAX_BUFFER_CAP);
-                        let mut buf = vec![0u8; size];
-                        let mut hbuf = hyper::rt::ReadBuf::new(&mut buf);
-                        if let Some(u) = u_opt.as_mut() {
-                            let _ = Pin::new(u).poll_read(&mut cx, hbuf.unfilled());
-                        } else if let Some(r) = raw_opt.as_mut() {
-                            let _ = Pin::new(r).poll_read(&mut cx, hbuf.unfilled());
-                        }
-                    }
-                    FuzzStreamOp::Write { data } => {
-                        let slice = &data[..data.len().min(64)];
-                        if let Some(u) = u_opt.as_mut() {
-                            let _ = Pin::new(u).poll_write(&mut cx, slice);
-                        } else if let Some(r) = raw_opt.as_mut() {
-                            let _ = Pin::new(r).poll_write(&mut cx, slice);
-                        }
-                    }
-                    FuzzStreamOp::Flush => {
-                        if let Some(u) = u_opt.as_mut() {
-                            let _ = Pin::new(u).poll_flush(&mut cx);
-                        } else if let Some(r) = raw_opt.as_mut() {
-                            let _ = Pin::new(r).poll_flush(&mut cx);
-                        }
-                    }
-                    FuzzStreamOp::Shutdown => {
-                        if let Some(u) = u_opt.as_mut() {
-                            let _ = Pin::new(u).poll_shutdown(&mut cx);
-                        } else if let Some(r) = raw_opt.as_mut() {
-                            let _ = Pin::new(r).poll_shutdown(&mut cx);
-                        }
-                    }
-                    FuzzStreamOp::StepDriver => {
-                        if !conn_done && conn_fut.as_mut().poll(&mut cx).is_ready() {
-                            conn_done = true;
-                        }
-                        drain_send_tasks();
-                    }
-                    FuzzStreamOp::IntoInner => {
-                        if let Some(u) = u_opt.take() {
-                            raw_opt = Some(u.into_inner());
-                            assert_eq!(active.load(Ordering::Acquire), 1);
-                        }
-                    }
-                    FuzzStreamOp::DropHandle => {
-                        u_opt.take();
-                        raw_opt.take();
-                        assert_eq!(active.load(Ordering::Acquire), 0);
-                    }
-                    FuzzStreamOp::CloseGroup | FuzzStreamOp::DropDriver => {}
-                }
-            }
+            drive_h2_upgrade_ops(
+                u,
+                &scenario.ops,
+                &active,
+                &mut conn_done,
+                &mut conn_fut,
+                &mut cx,
+            );
             let _ = check_expected;
-            drop(u_opt);
-            drop(raw_opt);
         }
         assert_eq!(
             active.load(Ordering::Acquire),
@@ -346,64 +419,14 @@ pub(crate) fn run_h2_extended_connect_sequence(scenario: &FuzzH2ConnectScenario)
         }
         if let Some(u) = upgraded {
             assert_eq!(active.load(Ordering::Acquire), 1);
-            let mut raw_opt: Option<RawUpgraded<SendMode>> = None;
-            let mut u_opt: Option<Upgraded<SendMode>> = Some(u);
-            for op in scenario.ops.iter().take(16) {
-                match op {
-                    FuzzStreamOp::Read { cap } => {
-                        let size = (*cap as usize).min(MAX_BUFFER_CAP);
-                        let mut buf = vec![0u8; size];
-                        let mut hbuf = hyper::rt::ReadBuf::new(&mut buf);
-                        if let Some(u) = u_opt.as_mut() {
-                            let _ = Pin::new(u).poll_read(&mut cx, hbuf.unfilled());
-                        } else if let Some(r) = raw_opt.as_mut() {
-                            let _ = Pin::new(r).poll_read(&mut cx, hbuf.unfilled());
-                        }
-                    }
-                    FuzzStreamOp::Write { data } => {
-                        let slice = &data[..data.len().min(64)];
-                        if let Some(u) = u_opt.as_mut() {
-                            let _ = Pin::new(u).poll_write(&mut cx, slice);
-                        } else if let Some(r) = raw_opt.as_mut() {
-                            let _ = Pin::new(r).poll_write(&mut cx, slice);
-                        }
-                    }
-                    FuzzStreamOp::Flush => {
-                        if let Some(u) = u_opt.as_mut() {
-                            let _ = Pin::new(u).poll_flush(&mut cx);
-                        } else if let Some(r) = raw_opt.as_mut() {
-                            let _ = Pin::new(r).poll_flush(&mut cx);
-                        }
-                    }
-                    FuzzStreamOp::Shutdown => {
-                        if let Some(u) = u_opt.as_mut() {
-                            let _ = Pin::new(u).poll_shutdown(&mut cx);
-                        } else if let Some(r) = raw_opt.as_mut() {
-                            let _ = Pin::new(r).poll_shutdown(&mut cx);
-                        }
-                    }
-                    FuzzStreamOp::StepDriver => {
-                        if !conn_done && conn_fut.as_mut().poll(&mut cx).is_ready() {
-                            conn_done = true;
-                        }
-                        drain_send_tasks();
-                    }
-                    FuzzStreamOp::IntoInner => {
-                        if let Some(u) = u_opt.take() {
-                            raw_opt = Some(u.into_inner());
-                            assert_eq!(active.load(Ordering::Acquire), 1);
-                        }
-                    }
-                    FuzzStreamOp::DropHandle => {
-                        u_opt.take();
-                        raw_opt.take();
-                        assert_eq!(active.load(Ordering::Acquire), 0);
-                    }
-                    FuzzStreamOp::CloseGroup | FuzzStreamOp::DropDriver => {}
-                }
-            }
-            drop(u_opt);
-            drop(raw_opt);
+            drive_h2_upgrade_ops(
+                u,
+                &scenario.ops,
+                &active,
+                &mut conn_done,
+                &mut conn_fut,
+                &mut cx,
+            );
         }
         assert_eq!(
             active.load(Ordering::Acquire),
@@ -612,7 +635,13 @@ pub(crate) fn run_observation_sequence(scenario: &FuzzObservationScenario) {
                 let avail = *available as usize;
                 let deliv = (*delivered as usize).min(avail);
                 if let Some(ch) = channel.as_mut() {
-                    ch.read(avail, deliv);
+                    if avail > 0 {
+                        ch.read(if deliv == 0 {
+                            ReadStatus::Eof
+                        } else {
+                            ReadStatus::Bytes(deliv)
+                        });
+                    }
                     if !ref_detached && !ref_eof {
                         ref_read = ref_read.saturating_add(deliv as u64);
                         if avail != 0 && deliv == 0 {

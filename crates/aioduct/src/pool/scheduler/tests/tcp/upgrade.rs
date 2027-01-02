@@ -1,7 +1,6 @@
 use super::*;
-use ::hyper::rt::{Read as HyperRead, ReadBuf, Write as HyperWrite};
+use crate::io::{PollRead, PollWrite};
 use std::future::poll_fn;
-use std::pin::Pin;
 
 pub(super) const SWITCHING: &[u8] =
     b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
@@ -62,11 +61,11 @@ impl crate::ConnectionObservation for UpgradeObserver {
     }
 }
 
-async fn retire_pending_read<T: HyperRead + HyperWrite + Unpin>(io: &mut T, retire: impl FnOnce()) {
+async fn retire_pending_read<T: PollRead + PollWrite>(io: &mut T, retire: impl FnOnce()) {
     let mut retire = Some(retire);
     let mut byte = [0];
     let error = poll_fn(|cx| {
-        let result = Pin::new(&mut *io).poll_read(cx, ReadBuf::new(&mut byte).unfilled());
+        let result = io.poll_read(cx, &mut byte);
         if let Some(retire) = retire.take() {
             assert!(result.is_pending(), "the peer is holding the tunnel open");
             retire();
@@ -76,9 +75,7 @@ async fn retire_pending_read<T: HyperRead + HyperWrite + Unpin>(io: &mut T, reti
     .await
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotConnected);
-    let error = poll_fn(|cx| Pin::new(&mut *io).poll_write(cx, b"x"))
-        .await
-        .unwrap_err();
+    let error = poll_fn(|cx| io.poll_write(cx, b"x")).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotConnected);
 }
 

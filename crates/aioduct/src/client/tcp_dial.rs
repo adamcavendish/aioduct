@@ -6,13 +6,13 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use http::Uri;
-use hyper::rt::{Read, Write};
 
 use super::{ConnectionDeadline, HttpEngineInner};
 use crate::AioductError;
 #[cfg(feature = "tower")]
 use crate::connector::ConnectInfo;
 use crate::happy_eyeballs::AttemptStart;
+use crate::io::{PollRead, PollWrite};
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{ConnectAttemptObserver, ConnectionObservationOwner, TransportKind};
 use crate::pool::{
@@ -44,7 +44,7 @@ impl<C, M: ExecutionMode> Clone for TcpDialEndpoint<'_, C, M> {
 
 /// Mode-specific TCP dialing and disposal hooks for [`HttpEngineInner`].
 pub(crate) trait TcpMode<R, C>: ExecutionMode {
-    type Stream: Read + Write + SocketConfig + Unpin + 'static;
+    type Stream: PollRead + PollWrite + SocketConfig + Unpin + 'static;
 
     fn spawn_disposal(observe: DialObservation<PooledConnection<Self::BoxBody>>);
 

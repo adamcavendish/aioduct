@@ -302,7 +302,7 @@ async fn processed_post_is_not_replayed_when_response_is_lost() {
             let requests = Arc::clone(&server_requests);
             let side_effects = Arc::clone(&server_side_effects);
             tokio::spawn(async move {
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let service = hyper::service::service_fn(
                     move |request: http::Request<hyper::body::Incoming>| {
                         let requests = Arc::clone(&requests);

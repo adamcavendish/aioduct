@@ -865,7 +865,6 @@ mod tests_dual_mode {
     use std::mem::size_of_val;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::ops::Deref;
-    use std::pin::Pin;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -873,9 +872,9 @@ mod tests_dual_mode {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use hyper::rt::{Read, ReadBufCursor, Write};
 
     use crate::client::HttpEngineBuilder;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
     use crate::mode::{ChunkDownloadMode, ChunkParallelMode, ChunkSinkMode, LocalMode, SendMode};
     use crate::observer::NoopObserver;
     use crate::retry::RetryConfig;
@@ -958,30 +957,32 @@ mod tests_dual_mode {
         }
     }
 
-    impl Read for RangeStubStream {
+    impl PollRead for RangeStubStream {
         fn poll_read(
-            mut self: Pin<&mut Self>,
+            &mut self,
             cx: &mut Context<'_>,
-            mut buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             if self.resp_buf.is_empty() {
                 self.read_waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
             let remaining = &self.resp_buf[self.resp_offset..];
-            let n = remaining.len().min(buf.remaining());
-            buf.put_slice(&remaining[..n]);
+            if remaining.is_empty() {
+                return Poll::Ready(Ok(ReadStatus::Eof));
+            }
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
             self.resp_offset += n;
-            Poll::Ready(Ok(()))
+            Poll::Ready(Ok(ReadStatus::Bytes(n)))
         }
     }
 
-    impl Write for RangeStubStream {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for RangeStubStream {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             self.req_buf.extend_from_slice(buf);
             if self.resp_buf.is_empty() && self.req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
                 self.resp_buf = build_http1_response(&self.req_buf);
@@ -992,11 +993,11 @@ mod tests_dual_mode {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }

@@ -1,7 +1,7 @@
 //! Pure safe Rust RFC 9293 / 3168 / 7323 / 2018 / 2883 / 6298 / 8257 / 8985 / 9438 TCP engine.
 //!
 //! All protocol state lives inside the per-worker [`TcpTable`] with zero `unsafe`
-//! code, exposing [`DpdkTcpStream`] (`hyper::rt::Read + Write`), [`DpdkTcpConnect`],
+//! code, exposing [`DpdkTcpStream`] (`aioduct::io::{PollRead, PollWrite}`), [`DpdkTcpConnect`],
 //! and [`DpdkTcpListener`] for asynchronous HTTP/1.1, HTTP/2, and WebSocket I/O.
 
 /// Pluggable TCP congestion control ([`CongestionControl`] trait, RFC 9438 [`Cubic`],

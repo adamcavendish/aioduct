@@ -166,8 +166,8 @@ pub trait SocketConfig {
 /// which guarantees `Send` futures.
 #[allow(async_fn_in_trait)]
 pub trait ConnectorLocal: 'static {
-    /// The byte stream type passed to hyper for HTTP framing.
-    type Stream: hyper::rt::Read + hyper::rt::Write + Unpin + SocketConfig + 'static;
+    /// The byte stream type used for HTTP framing and upgraded tunnels.
+    type Stream: crate::io::PollRead + crate::io::PollWrite + Unpin + SocketConfig + 'static;
 
     /// Establish a connection to a pre-resolved socket address. Transfer the supplied
     /// [`TransportLifetime`] to the owner responsible for disposal.
@@ -198,8 +198,8 @@ pub trait ConnectorLocal: 'static {
 /// used by [`HttpEngine`](crate::HttpEngine) and the tower connector layer.
 /// Completion-based runtimes (compio) implement only [`ConnectorLocal`].
 pub trait ConnectorSend: Clone + Send + Sync + 'static {
-    /// The byte stream type passed to hyper for HTTP framing.
-    type Stream: hyper::rt::Read + hyper::rt::Write + Send + Unpin + SocketConfig + 'static;
+    /// The byte stream type used for HTTP framing and upgraded tunnels.
+    type Stream: crate::io::PollRead + crate::io::PollWrite + Send + Unpin + SocketConfig + 'static;
 
     /// Establish a connection to a pre-resolved socket address. Transfer the supplied
     /// [`TransportLifetime`] to the owner responsible for disposal.

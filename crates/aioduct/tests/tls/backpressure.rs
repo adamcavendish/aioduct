@@ -2,7 +2,6 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
@@ -13,6 +12,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::Response;
 
 use aioduct::HttpEngine;
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::runtime::{ConnectorSend, SocketConfig, TokioRuntime};
 
@@ -129,34 +129,26 @@ struct DeferredWriteErrorStream {
     fail_next_write: Arc<AtomicBool>,
 }
 
-impl hyper::rt::Read for DeferredWriteErrorStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+impl PollRead for DeferredWriteErrorStream {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        self.inner.poll_read(cx, buf)
     }
 }
 
-impl hyper::rt::Write for DeferredWriteErrorStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if self.fail_next_write.swap(false, Ordering::SeqCst) {
+impl PollWrite for DeferredWriteErrorStream {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if !buf.is_empty() && self.fail_next_write.swap(false, Ordering::SeqCst) {
             return Poll::Ready(Err(io::Error::other("injected deferred TLS write failure")));
         }
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        self.inner.poll_write(cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_shutdown(cx)
     }
 }
 

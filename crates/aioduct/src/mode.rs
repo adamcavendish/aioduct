@@ -268,8 +268,6 @@ pub struct LocalMode;
 
 pub(crate) mod sealed {
     #[cfg(not(target_arch = "wasm32"))]
-    use std::pin::Pin;
-    #[cfg(not(target_arch = "wasm32"))]
     use std::task::{Context, Poll};
     #[cfg(not(target_arch = "wasm32"))]
     use std::time::Duration;
@@ -278,45 +276,54 @@ pub(crate) mod sealed {
     use http_body_util::BodyExt as _;
 
     use crate::error::AioductError;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::io::{PollRead, PollWrite, ReadStatus};
 
     #[cfg(not(target_arch = "wasm32"))]
     #[repr(transparent)]
     pub struct SendUpgradeIo(pub(crate) crate::upgrade::SendIo);
 
     #[cfg(not(target_arch = "wasm32"))]
-    impl hyper::rt::Read for SendUpgradeIo {
+    impl PollRead for SendUpgradeIo {
         #[inline]
         fn poll_read(
-            mut self: Pin<&mut Self>,
+            &mut self,
             cx: &mut Context<'_>,
-            buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.0).poll_read(cx, buf)
+            buf: &mut [u8],
+        ) -> Poll<std::io::Result<ReadStatus>> {
+            self.0.poll_read(cx, buf)
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    impl hyper::rt::Write for SendUpgradeIo {
+    impl PollWrite for SendUpgradeIo {
         #[inline]
-        fn poll_write(
-            mut self: Pin<&mut Self>,
+        fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            self.0.poll_write(cx, buf)
+        }
+
+        #[inline]
+        fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.0.poll_flush(cx)
+        }
+
+        #[inline]
+        fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.0.poll_shutdown(cx)
+        }
+
+        #[inline]
+        fn is_write_vectored(&self) -> bool {
+            self.0.is_write_vectored()
+        }
+
+        #[inline]
+        fn poll_write_vectored(
+            &mut self,
             cx: &mut Context<'_>,
-            buf: &[u8],
+            bufs: &[std::io::IoSlice<'_>],
         ) -> Poll<std::io::Result<usize>> {
-            Pin::new(&mut self.0).poll_write(cx, buf)
-        }
-
-        #[inline]
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.0).poll_flush(cx)
-        }
-
-        #[inline]
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.0).poll_shutdown(cx)
+            self.0.poll_write_vectored(cx, bufs)
         }
     }
 
@@ -325,39 +332,46 @@ pub(crate) mod sealed {
     pub struct LocalUpgradeIo(pub(crate) crate::upgrade::LocalIo);
 
     #[cfg(not(target_arch = "wasm32"))]
-    impl hyper::rt::Read for LocalUpgradeIo {
+    impl PollRead for LocalUpgradeIo {
         #[inline]
         fn poll_read(
-            mut self: Pin<&mut Self>,
+            &mut self,
             cx: &mut Context<'_>,
-            buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.0).poll_read(cx, buf)
+            buf: &mut [u8],
+        ) -> Poll<std::io::Result<ReadStatus>> {
+            self.0.poll_read(cx, buf)
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    impl hyper::rt::Write for LocalUpgradeIo {
+    impl PollWrite for LocalUpgradeIo {
         #[inline]
-        fn poll_write(
-            mut self: Pin<&mut Self>,
+        fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            self.0.poll_write(cx, buf)
+        }
+
+        #[inline]
+        fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.0.poll_flush(cx)
+        }
+
+        #[inline]
+        fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.0.poll_shutdown(cx)
+        }
+
+        #[inline]
+        fn is_write_vectored(&self) -> bool {
+            self.0.is_write_vectored()
+        }
+
+        #[inline]
+        fn poll_write_vectored(
+            &mut self,
             cx: &mut Context<'_>,
-            buf: &[u8],
+            bufs: &[std::io::IoSlice<'_>],
         ) -> Poll<std::io::Result<usize>> {
-            Pin::new(&mut self.0).poll_write(cx, buf)
-        }
-
-        #[inline]
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.0).poll_flush(cx)
-        }
-
-        #[inline]
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.0).poll_shutdown(cx)
+            self.0.poll_write_vectored(cx, bufs)
         }
     }
 
@@ -408,7 +422,7 @@ pub(crate) mod sealed {
         type ForwardResponseHook;
 
         #[cfg(not(target_arch = "wasm32"))]
-        type UpgradedIo: hyper::rt::Read + hyper::rt::Write + Unpin + 'static;
+        type UpgradedIo: PollRead + PollWrite + Unpin + 'static;
 
         fn empty_body() -> Self::BoxBody;
 

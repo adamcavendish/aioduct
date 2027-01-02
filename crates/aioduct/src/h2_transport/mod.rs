@@ -26,7 +26,6 @@ use std::task::{Context, Poll};
 
 use bytes::Buf;
 use http_body::Body;
-use hyper::rt::{Read, Write};
 
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
@@ -35,6 +34,7 @@ use crate::h2_proto::frame::Reason;
 use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
 #[cfg(test)]
 use crate::http2::Http2Config;
+use crate::io::{PollRead, PollWrite};
 #[cfg(test)]
 use crate::runtime::RuntimeCompletion;
 
@@ -344,7 +344,7 @@ pub(crate) fn handshake<R, S, B>(
 ) -> (H2Connection<B>, H2Driver<RuntimeH2Clock<R>, S, B>)
 where
     R: RuntimeCompletion,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,
@@ -366,7 +366,7 @@ pub(crate) fn handshake_with_clock<C, S, B>(
 ) -> (H2Connection<B>, H2Driver<C, S, B>)
 where
     C: H2Clock + Default,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,
@@ -420,7 +420,7 @@ pub(crate) fn handshake_with_clock_instance<C, S, B>(
 ) -> (H2Connection<B>, H2Driver<C, S, B>)
 where
     C: H2Clock,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,

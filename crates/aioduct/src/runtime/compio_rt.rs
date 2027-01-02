@@ -9,8 +9,6 @@ use std::time::{Duration, SystemTime};
 
 use compio_driver::{ToSharedFd, op::Connect};
 use compio_runtime::FutureExt;
-use hyper::rt::{self, Read, Write};
-use pin_project_lite::pin_project;
 
 use super::executor::Session;
 use super::system_resolver::{discover, finalize_resolved_addrs};
@@ -19,6 +17,10 @@ use super::{
     ResolveRequest, RuntimeCompletion, RuntimeLocal, TransportLifetime,
 };
 use crate::core::time::MonoTime;
+use crate::io::{
+    PollRead, PollWrite, ReadStatus, empty_read_buf_error, poll_retry_interrupted,
+    read_status_from_len, total_io_slice_len, validate_write_len,
+};
 
 type CompioPollFd = compio_runtime::fd::PollFd<compio_net::SocketWithState>;
 
@@ -370,66 +372,86 @@ async fn new_tcp_socket(addr: SocketAddr) -> io::Result<compio_net::TcpStream> {
 
 // ── CompioTcpStream ──────────────────────────────────────────────────────────
 
-pin_project! {
-    /// Compio TCP stream backed by direct readiness I/O on the native socket.
-    /// Socket configuration and the readiness adapter share one underlying fd.
-    pub struct CompioTcpStream {
-        socket_handle: compio_net::TcpStream,
-        #[pin]
-        poll_fd: CompioPollFd,
-        close: super::transport::DialGuard,
-    }
+/// Compio TCP stream backed by direct readiness I/O on the native socket.
+/// Socket configuration and the readiness adapter share one underlying fd.
+pub struct CompioTcpStream {
+    socket_handle: compio_net::TcpStream,
+    poll_fd: CompioPollFd,
+    /// RAII close guard; must remain the last field so `socket_handle` and
+    /// `poll_fd` release their fd references before close is requested.
+    _close: super::transport::DialGuard,
 }
 
 impl CompioTcpStream {
     /// Create a stream with one native readiness handle for all HTTP I/O.
-    fn new(stream: compio_net::TcpStream, close: super::transport::DialGuard) -> io::Result<Self> {
+    fn new(stream: compio_net::TcpStream, _close: super::transport::DialGuard) -> io::Result<Self> {
         let poll_fd = stream.to_poll_fd()?;
         Ok(Self {
             socket_handle: stream,
             poll_fd,
-            close,
+            _close,
         })
     }
 }
 
-impl Read for CompioTcpStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.as_mut().project();
-        super::read_buf::poll_initialized(buf, |dst| this.poll_fd.poll_read(cx, dst))
+impl PollRead for CompioTcpStream {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
+        let cap = buf.len();
+        match poll_retry_interrupted(|| {
+            futures_io::AsyncRead::poll_read(Pin::new(&mut self.poll_fd), cx, buf)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(read_status_from_len(n, cap)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
-impl Write for CompioTcpStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.as_mut().project();
-        this.poll_fd.poll_write(cx, buf)
+impl PollWrite for CompioTcpStream {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match poll_retry_interrupted(|| {
+            futures_io::AsyncWrite::poll_write(Pin::new(&mut self.poll_fd), cx, buf)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, buf.len())),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.as_mut().project();
-        this.poll_fd.poll_flush(cx)
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| {
+            futures_io::AsyncWrite::poll_flush(Pin::new(&mut self.poll_fd), cx)
+        })
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        futures_io::AsyncWrite::poll_close(self.project().poll_fd, cx)
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| {
+            futures_io::AsyncWrite::poll_close(Pin::new(&mut self.poll_fd), cx)
+        })
     }
 
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
+        &mut self,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let this = self.as_mut().project();
-        this.poll_fd.poll_write_vectored(cx, bufs)
+        let offered = total_io_slice_len(bufs);
+        if offered == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        match poll_retry_interrupted(|| {
+            futures_io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.poll_fd), cx, bufs)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, offered)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -452,71 +474,111 @@ impl Future for CompioSleep {
     }
 }
 
-pin_project! {
-    /// Adapter bridging futures-io `AsyncRead`/`AsyncWrite` to hyper's `Read`/`Write` for compio.
-    pub struct CompioIo<T> {
-        #[pin]
-        inner: T,
-    }
+/// Adapter bridging `futures-io` `AsyncRead`/`AsyncWrite` to
+/// [`PollRead`] and [`PollWrite`] for Compio.
+pub struct CompioIo<T> {
+    inner: T,
+    vectored: bool,
 }
 
 impl<T> CompioIo<T> {
-    /// Wrap an async-io type.
+    /// Wrap a `futures-io` stream.
+    ///
+    /// Reports [`PollWrite::is_write_vectored`] as `false` because
+    /// `futures_io::AsyncWrite` does not expose a runtime vectored-write
+    /// capability query.
     pub fn new(inner: T) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            vectored: false,
+        }
+    }
+
+    /// Wrap a `futures-io` stream known to support native vectored writes
+    /// (such as `compio_runtime::fd::PollFd`).
+    #[cfg(any(feature = "dns", test))]
+    pub(crate) fn new_vectored(inner: T) -> Self {
+        Self {
+            inner,
+            vectored: true,
+        }
     }
 
     /// Get a reference to the inner I/O type.
     pub fn inner(&self) -> &T {
         &self.inner
     }
-}
 
-impl<T> Read for CompioIo<T>
-where
-    T: futures_io::AsyncRead,
-{
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        super::read_buf::poll_initialized(buf, |dst| {
-            futures_io::AsyncRead::poll_read(self.project().inner, cx, dst)
-        })
+    /// Consume the adapter and return the inner I/O type.
+    pub fn into_inner(self) -> T {
+        self.inner
     }
 }
 
-impl<T> Write for CompioIo<T>
+impl<T> PollRead for CompioIo<T>
 where
-    T: futures_io::AsyncWrite,
+    T: futures_io::AsyncRead + Unpin,
 {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        futures_io::AsyncWrite::poll_write(self.project().inner, cx, buf)
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
+        let cap = buf.len();
+        match poll_retry_interrupted(|| {
+            futures_io::AsyncRead::poll_read(Pin::new(&mut self.inner), cx, buf)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(read_status_from_len(n, cap)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T> PollWrite for CompioIo<T>
+where
+    T: futures_io::AsyncWrite + Unpin,
+{
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match poll_retry_interrupted(|| {
+            futures_io::AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, buf)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, buf.len())),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        futures_io::AsyncWrite::poll_flush(self.project().inner, cx)
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| futures_io::AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        futures_io::AsyncWrite::poll_close(self.project().inner, cx)
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| futures_io::AsyncWrite::poll_close(Pin::new(&mut self.inner), cx))
     }
 
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        &mut self,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        futures_io::AsyncWrite::poll_write_vectored(self.project().inner, cx, bufs)
+        let offered = total_io_slice_len(bufs);
+        if offered == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        match poll_retry_interrupted(|| {
+            futures_io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.inner), cx, bufs)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, offered)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
-        true
+        self.vectored
     }
 }
 
@@ -560,16 +622,22 @@ mod tests {
 
     async fn start_pending_read(stream: &mut CompioTcpStream) {
         std::future::poll_fn(|cx| {
-            let mut buf = [0];
-            let mut buf = rt::ReadBuf::new(&mut buf);
-            assert!(
-                Pin::new(&mut *stream)
-                    .poll_read(cx, buf.unfilled())
-                    .is_pending()
-            );
+            let mut buf = [0u8; 1];
+            assert!(stream.poll_read(cx, &mut buf).is_pending());
             Poll::Ready(())
         })
         .await
+    }
+
+    #[test]
+    fn compio_io_vectored_opt_in_and_into_inner() {
+        let plain = CompioIo::new(futures_util::io::Cursor::new(Vec::<u8>::new()));
+        assert!(!PollWrite::is_write_vectored(&plain));
+        assert!(plain.into_inner().into_inner().is_empty());
+
+        let vectored = CompioIo::new_vectored(futures_util::io::Cursor::new(b"ok".to_vec()));
+        assert!(PollWrite::is_write_vectored(&vectored));
+        assert_eq!(vectored.into_inner().into_inner(), b"ok");
     }
 
     #[test]
@@ -582,7 +650,7 @@ mod tests {
                 .connect(addr, crate::runtime::transport::test_lifetime())
                 .await
                 .unwrap();
-            assert!(Write::is_write_vectored(&stream));
+            assert!(PollWrite::is_write_vectored(&stream));
         });
     }
 
@@ -830,10 +898,14 @@ mod tests {
     // ── CompioIo tests ─────────────────────────────────────────────────
 
     #[test]
-    fn compio_io_new_and_inner() {
+    fn compio_io_new_inner_into_inner_and_vectored_default() {
         let val = 42u32;
         let io = CompioIo::new(val);
         assert_eq!(*io.inner(), 42u32);
+        assert_eq!(io.into_inner(), 42u32);
+
+        let wrapped = CompioIo::new(futures_util::io::Cursor::new(Vec::<u8>::new()));
+        assert!(!wrapped.is_write_vectored());
     }
 
     // ── CompioSleep new() constructor ──────────────────────────────────
@@ -997,27 +1069,24 @@ mod tests {
 
                 let mut written = 0;
                 while written < PAYLOAD.len() {
-                    let n = poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, &PAYLOAD[written..]))
+                    let n = poll_fn(|cx| stream.poll_write(cx, &PAYLOAD[written..]))
                         .await
                         .unwrap();
                     assert!(n > 0, "unexpected zero-byte write on loopback socket");
                     written += n;
                 }
-                poll_fn(|cx| Pin::new(&mut stream).poll_flush(cx))
-                    .await
-                    .unwrap();
+                poll_fn(|cx| stream.poll_flush(cx)).await.unwrap();
 
                 let mut received = [0_u8; PAYLOAD.len()];
-                let mut read_buf = rt::ReadBuf::new(&mut received);
-                while read_buf.filled().len() < PAYLOAD.len() {
-                    let before = read_buf.filled().len();
-                    poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, read_buf.unfilled()))
+                let mut filled = 0;
+                while filled < PAYLOAD.len() {
+                    match poll_fn(|cx| stream.poll_read(cx, &mut received[filled..]))
                         .await
-                        .unwrap();
-                    assert!(
-                        read_buf.filled().len() > before,
-                        "unexpected EOF before echo payload completed"
-                    );
+                        .unwrap()
+                    {
+                        ReadStatus::Bytes(n) => filled += n,
+                        ReadStatus::Eof => panic!("unexpected EOF before echo payload completed"),
+                    }
                 }
                 received
             })

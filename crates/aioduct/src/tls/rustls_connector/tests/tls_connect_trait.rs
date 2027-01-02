@@ -52,11 +52,11 @@ async fn tls_connect_trait_data_roundtrip() {
 
     // Client writes, server reads
     let msg = b"trait connect test";
-    let n = std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_write(cx, msg))
+    let n = std::future::poll_fn(|cx| client_tls.poll_write(cx, msg))
         .await
         .unwrap();
     assert_eq!(n, msg.len());
-    std::future::poll_fn(|cx| Pin::new(&mut client_tls).poll_flush(cx))
+    std::future::poll_fn(|cx| client_tls.poll_flush(cx))
         .await
         .unwrap();
 

@@ -43,6 +43,10 @@ use crate::dns::proto::doh::{
     DOH_MEDIA_TYPE, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk, finalize_doh_reply,
     is_dns_message_content_type, parse_http_age_secs, validate_doh_response_head,
 };
+use crate::io::{PollRead, PollWrite};
+#[cfg(test)]
+use crate::io::{ReadStatus, empty_read_buf_error};
+use crate::runtime::hyper_io::HyperIo;
 
 /// Execute one RFC 8484 DNS-over-HTTPS exchange over transport `T` using a
 /// pre-validated [`ValidatedDohEndpoint`].
@@ -79,12 +83,14 @@ async fn execute_doh_http1<S>(
     request: http::Request<Full<Bytes>>,
 ) -> Result<DohExchangeReply, DnsError>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
+    // TODO(#810): Remove HyperIo wrapper once native h1_transport replaces
+    // hyper::client::conn::http1.
     let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
         .max_header_size(DOH_HTTP1_MAX_HEADER_BYTES)
         .max_buf_size(DOH_HTTP1_MAX_BUF_BYTES)
-        .handshake::<_, Full<Bytes>>(tls_stream)
+        .handshake::<_, Full<Bytes>>(HyperIo::new(tls_stream))
         .await
         .map_err(map_hyper_error)?;
 
@@ -116,7 +122,7 @@ async fn execute_doh_http2<S, T>(
     request: http::Request<Full<Bytes>>,
 ) -> Result<DohExchangeReply, DnsError>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin,
+    S: PollRead + PollWrite + Unpin,
     T: DnsTransport,
 {
     //= references/rfc/rfc8484.txt#section-3
@@ -153,7 +159,6 @@ where
 #[cfg(test)]
 mod tests {
     use std::future::poll_fn;
-    use std::pin::Pin;
     use std::task::{Context, Poll};
 
     use http::{HeaderMap, HeaderValue, StatusCode};
@@ -789,12 +794,15 @@ mod tests {
             wrote_request: bool,
         }
 
-        impl hyper::rt::Read for ResetAfterWriteStream {
+        impl PollRead for ResetAfterWriteStream {
             fn poll_read(
-                self: Pin<&mut Self>,
+                &mut self,
                 _cx: &mut Context<'_>,
-                _buf: hyper::rt::ReadBufCursor<'_>,
-            ) -> Poll<io::Result<()>> {
+                buf: &mut [u8],
+            ) -> Poll<io::Result<ReadStatus>> {
+                if buf.is_empty() {
+                    return Poll::Ready(Err(empty_read_buf_error()));
+                }
                 if self.wrote_request {
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
@@ -806,12 +814,8 @@ mod tests {
             }
         }
 
-        impl hyper::rt::Write for ResetAfterWriteStream {
-            fn poll_write(
-                mut self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
+        impl PollWrite for ResetAfterWriteStream {
+            fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
                 if !self.wrote_request {
                     self.wrote_request = true;
                     cx.waker().wake_by_ref();
@@ -819,11 +823,11 @@ mod tests {
                 Poll::Ready(Ok(buf.len()))
             }
 
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
 
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
         }
@@ -1027,7 +1031,6 @@ mod tests {
     #[test]
     fn map_h2_and_hyper_errors_preserve_tls_io_and_protocol_causes() {
         use std::io;
-        use std::pin::Pin;
         use std::task::{Context, Poll};
 
         use crate::dns::DnsTlsKind;
@@ -1071,31 +1074,30 @@ mod tests {
         struct TlsAlertReadStream {
             wrote_request: bool,
         }
-        impl hyper::rt::Read for TlsAlertReadStream {
+        impl PollRead for TlsAlertReadStream {
             fn poll_read(
-                self: Pin<&mut Self>,
+                &mut self,
                 _cx: &mut Context<'_>,
-                _buf: hyper::rt::ReadBufCursor<'_>,
-            ) -> Poll<io::Result<()>> {
+                buf: &mut [u8],
+            ) -> Poll<io::Result<ReadStatus>> {
+                if buf.is_empty() {
+                    return Poll::Ready(Err(empty_read_buf_error()));
+                }
                 Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     rustls::Error::AlertReceived(rustls::AlertDescription::BadRecordMac),
                 )))
             }
         }
-        impl hyper::rt::Write for TlsAlertReadStream {
-            fn poll_write(
-                mut self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
+        impl PollWrite for TlsAlertReadStream {
+            fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
                 self.wrote_request = true;
                 Poll::Ready(Ok(buf.len()))
             }
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
         }
@@ -1129,36 +1131,36 @@ mod tests {
         struct MalformedH2FrameStream {
             sent_garbage: bool,
         }
-        impl hyper::rt::Read for MalformedH2FrameStream {
+        impl PollRead for MalformedH2FrameStream {
             fn poll_read(
-                mut self: Pin<&mut Self>,
+                &mut self,
                 _cx: &mut Context<'_>,
-                mut buf: hyper::rt::ReadBufCursor<'_>,
-            ) -> Poll<io::Result<()>> {
+                buf: &mut [u8],
+            ) -> Poll<io::Result<ReadStatus>> {
+                if buf.is_empty() {
+                    return Poll::Ready(Err(empty_read_buf_error()));
+                }
                 if self.sent_garbage {
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(ReadStatus::Eof));
                 }
                 self.sent_garbage = true;
                 // Invalid HTTP/2 SETTINGS frame (length 5 is not a multiple of 6 -> FRAME_SIZE_ERROR).
                 let bad_frame: &[u8] = &[
                     0x00, 0x00, 0x05, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5,
                 ];
-                buf.put_slice(bad_frame);
-                Poll::Ready(Ok(()))
+                let n = bad_frame.len().min(buf.len());
+                buf[..n].copy_from_slice(&bad_frame[..n]);
+                Poll::Ready(Ok(ReadStatus::Bytes(n)))
             }
         }
-        impl hyper::rt::Write for MalformedH2FrameStream {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
+        impl PollWrite for MalformedH2FrameStream {
+            fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
                 Poll::Ready(Ok(buf.len()))
             }
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
         }
@@ -1248,38 +1250,35 @@ mod tests {
         struct ScriptedH2Stream {
             incoming: std::collections::VecDeque<u8>,
         }
-        impl hyper::rt::Read for ScriptedH2Stream {
+        impl PollRead for ScriptedH2Stream {
             fn poll_read(
-                mut self: Pin<&mut Self>,
+                &mut self,
                 _cx: &mut Context<'_>,
-                mut buf: hyper::rt::ReadBufCursor<'_>,
-            ) -> Poll<io::Result<()>> {
-                if self.incoming.is_empty() {
-                    return Poll::Ready(Ok(()));
+                buf: &mut [u8],
+            ) -> Poll<io::Result<ReadStatus>> {
+                if buf.is_empty() {
+                    return Poll::Ready(Err(empty_read_buf_error()));
                 }
-                let take = self.incoming.len().min(buf.remaining());
-                let mut tmp = Vec::with_capacity(take);
-                for _ in 0..take {
+                if self.incoming.is_empty() {
+                    return Poll::Ready(Ok(ReadStatus::Eof));
+                }
+                let take = self.incoming.len().min(buf.len());
+                for slot in &mut buf[..take] {
                     if let Some(byte) = self.incoming.pop_front() {
-                        tmp.push(byte);
+                        *slot = byte;
                     }
                 }
-                buf.put_slice(&tmp);
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(ReadStatus::Bytes(take)))
             }
         }
-        impl hyper::rt::Write for ScriptedH2Stream {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
+        impl PollWrite for ScriptedH2Stream {
+            fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
                 Poll::Ready(Ok(buf.len()))
             }
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
         }

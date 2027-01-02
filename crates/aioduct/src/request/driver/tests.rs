@@ -13,7 +13,6 @@ use bytes::Bytes;
 use http::header::{CACHE_CONTROL, HeaderMap, HeaderValue};
 use http::{Method, StatusCode, Uri};
 use http_body::{Body, Frame};
-use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::cache::HttpCache;
 use crate::client::{
@@ -21,6 +20,7 @@ use crate::client::{
     HttpEngineBuilder, PendingResponse,
 };
 use crate::error::AioductError;
+use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
     AttemptEvent, AttemptObserver, BackoffState, CleanupState, Interest, NoopConnectionObservation,
@@ -1062,33 +1062,28 @@ impl StubStream {
     }
 }
 
-impl Read for StubStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for StubStream {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
         if !self.request_written {
             self.read_waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
         let remaining = &self.response[self.offset..];
         if remaining.is_empty() {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(ReadStatus::Eof));
         }
-        let n = remaining.len().min(buf.remaining());
-        buf.put_slice(&remaining[..n]);
+        let n = remaining.len().min(buf.len());
+        buf[..n].copy_from_slice(&remaining[..n]);
         self.offset += n;
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(ReadStatus::Bytes(n)))
     }
 }
 
-impl Write for StubStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for StubStream {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         self.request_written = true;
         if let Some(waker) = self.read_waker.take() {
             waker.wake();
@@ -1096,11 +1091,11 @@ impl Write for StubStream {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -1909,32 +1904,31 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
         read_waker: Option<Waker>,
     }
 
-    impl Read for SequenceStream {
+    impl PollRead for SequenceStream {
         fn poll_read(
-            mut self: Pin<&mut Self>,
+            &mut self,
             cx: &mut Context<'_>,
-            mut buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             if self.current.is_empty() {
                 if !self.keep_alive && self.sent_response {
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(ReadStatus::Eof));
                 }
                 self.read_waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
-            let n = self.current.len().min(buf.remaining());
+            let n = self.current.len().min(buf.len());
             let chunk = self.current.split_to(n);
-            buf.put_slice(&chunk);
-            Poll::Ready(Ok(()))
+            buf[..n].copy_from_slice(&chunk);
+            Poll::Ready(Ok(ReadStatus::Bytes(n)))
         }
     }
 
-    impl Write for SequenceStream {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for SequenceStream {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             self.write_buf.extend_from_slice(buf);
             if let Some(pos) = self.write_buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 self.write_buf.drain(..pos + 4);
@@ -1954,11 +1948,11 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }

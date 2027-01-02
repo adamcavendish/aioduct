@@ -90,9 +90,10 @@ impl BoundaryTarget {
 /// Pure Sans-IO modules whose production code must remain free of `unsafe`,
 /// ambient clocks, ambient entropy, async runtimes, and OS I/O.
 const PURE_SANS_IO_TARGETS: &[BoundaryTarget] = &[
-    // Core deterministic time and PRNG primitives
+    // Core deterministic time, PRNG, and byte-stream I/O primitives
     BoundaryTarget::allowing_std_time_types("core/time.rs"),
     BoundaryTarget::strict("core/entropy.rs"),
+    BoundaryTarget::strict("io.rs"),
     // DNS pure Sans-IO state machines, wire codecs, cache, DNSSEC, and config parsers
     BoundaryTarget::strict("dns/addr_select.rs"),
     BoundaryTarget::strict("dns/cache"),

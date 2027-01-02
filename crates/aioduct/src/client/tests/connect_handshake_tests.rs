@@ -1,11 +1,12 @@
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::pin::{Pin, pin};
+    use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
     use crate::client::proxy_connect::do_connect_handshake;
     use crate::error::AioductError;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
     use crate::proxy::connect_proto::parse_connect_response;
     use crate::proxy::{ProxyConfig, ProxyError};
 
@@ -25,40 +26,42 @@ mod tests {
         }
     }
 
-    impl hyper::rt::Write for PendingAfterBytesStream {
+    impl PollWrite for PendingAfterBytesStream {
         fn poll_write(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
 
-    impl hyper::rt::Read for PendingAfterBytesStream {
+    impl PollRead for PendingAfterBytesStream {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            mut buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            let this = self.get_mut();
-            if this.read_pos < this.response.len() {
-                let remaining = &this.response[this.read_pos..];
-                let to_copy = remaining.len().min(buf.remaining());
-                buf.put_slice(&remaining[..to_copy]);
-                this.read_pos += to_copy;
-                return Poll::Ready(Ok(()));
+            buf: &mut [u8],
+        ) -> Poll<std::io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
             }
-            if this.eof_at_end {
-                Poll::Ready(Ok(()))
+            if self.read_pos < self.response.len() {
+                let remaining = &self.response[self.read_pos..];
+                let to_copy = remaining.len().min(buf.len());
+                buf[..to_copy].copy_from_slice(&remaining[..to_copy]);
+                self.read_pos += to_copy;
+                return Poll::Ready(Ok(ReadStatus::Bytes(to_copy)));
+            }
+            if self.eof_at_end {
+                Poll::Ready(Ok(ReadStatus::Eof))
             } else {
                 Poll::Pending
             }
@@ -238,36 +241,30 @@ mod tests {
         #[derive(Debug)]
         struct PanicOnIoStream;
 
-        impl hyper::rt::Write for PanicOnIoStream {
+        impl PollWrite for PanicOnIoStream {
             fn poll_write(
-                self: Pin<&mut Self>,
+                &mut self,
                 _cx: &mut Context<'_>,
                 _buf: &[u8],
             ) -> Poll<std::io::Result<usize>> {
                 panic!("malformed CONNECT target must be rejected before writing to proxy stream");
             }
 
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
+            fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
                 panic!("malformed CONNECT target must not flush proxy stream");
             }
 
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
+            fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
         }
 
-        impl hyper::rt::Read for PanicOnIoStream {
+        impl PollRead for PanicOnIoStream {
             fn poll_read(
-                self: Pin<&mut Self>,
+                &mut self,
                 _cx: &mut Context<'_>,
-                _buf: hyper::rt::ReadBufCursor<'_>,
-            ) -> Poll<std::io::Result<()>> {
+                _buf: &mut [u8],
+            ) -> Poll<std::io::Result<ReadStatus>> {
                 panic!("malformed CONNECT target must not read from proxy stream");
             }
         }
@@ -297,28 +294,24 @@ mod tests {
 #[cfg(test)]
 mod tokio_tests {
     use std::cell::Cell;
-    use std::pin::Pin;
     use std::task::{Context, Poll};
 
     use crate::client::proxy_connect::{PrefixedIo, do_connect_handshake};
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
+    use crate::runtime::test_runtime::DevTokioIo;
 
-    async fn read_exact_hyper<S: hyper::rt::Read + Unpin>(
-        stream: &mut S,
-        buf: &mut [u8],
-    ) -> std::io::Result<()> {
+    async fn read_exact_poll<S: PollRead>(stream: &mut S, buf: &mut [u8]) -> std::io::Result<()> {
         let mut read = 0;
         while read < buf.len() {
-            let mut rbuf = hyper::rt::ReadBuf::new(&mut buf[read..]);
-            std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, rbuf.unfilled()))
-                .await?;
-            let n = rbuf.filled().len();
-            if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected eof",
-                ));
+            match std::future::poll_fn(|cx| stream.poll_read(cx, &mut buf[read..])).await? {
+                ReadStatus::Bytes(n) => read += n,
+                ReadStatus::Eof => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected eof",
+                    ));
+                }
             }
-            read += n;
         }
         Ok(())
     }
@@ -334,7 +327,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = aioduct_test_server::TokioIo::new(client_io);
+        let stream = DevTokioIo::new(client_io);
         do_connect_handshake(stream, &proxy, "target.example.com:443")
             .await
             .map(|_| ())
@@ -364,7 +357,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = aioduct_test_server::TokioIo::new(client_io);
+        let stream = DevTokioIo::new(client_io);
         let result = do_connect_handshake(stream, &proxy, &target).await;
         assert!(result.is_ok(), "handshake should succeed");
     }
@@ -415,7 +408,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = aioduct_test_server::TokioIo::new(client_io);
+        let stream = DevTokioIo::new(client_io);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             do_connect_handshake(stream, &proxy, "target.example.com:443"),
@@ -445,13 +438,13 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = aioduct_test_server::TokioIo::new(client_io);
+        let stream = DevTokioIo::new(client_io);
         let (stream, leftover) = do_connect_handshake(stream, &proxy, "target.example.com:443")
             .await
             .unwrap();
         let mut tunneled = PrefixedIo::new(leftover, stream);
         let mut tunnel_byte = [0u8; 1];
-        read_exact_hyper(&mut tunneled, &mut tunnel_byte)
+        read_exact_poll(&mut tunneled, &mut tunnel_byte)
             .await
             .unwrap();
 
@@ -512,13 +505,13 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = aioduct_test_server::TokioIo::new(client_io);
+        let stream = DevTokioIo::new(client_io);
         let (stream, leftover) = do_connect_handshake(stream, &proxy, "target.example.com:443")
             .await
             .unwrap();
         let mut tunneled = PrefixedIo::new(leftover, stream);
         let mut tunnel_byte = [0u8; 1];
-        read_exact_hyper(&mut tunneled, &mut tunnel_byte)
+        read_exact_poll(&mut tunneled, &mut tunnel_byte)
             .await
             .unwrap();
 
@@ -550,13 +543,13 @@ mod tokio_tests {
             });
 
             let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-            let stream = aioduct_test_server::TokioIo::new(client_io);
+            let stream = DevTokioIo::new(client_io);
             let (stream, leftover) = do_connect_handshake(stream, &proxy, "target.example.com:443")
                 .await
                 .unwrap();
             let mut tunneled = PrefixedIo::new(leftover, stream);
             let mut tunnel_bytes = [0u8; 6];
-            read_exact_hyper(&mut tunneled, &mut tunnel_bytes)
+            read_exact_poll(&mut tunneled, &mut tunnel_bytes)
                 .await
                 .unwrap();
             assert_eq!(&tunnel_bytes, b"TUNNEL");
@@ -602,7 +595,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = aioduct_test_server::TokioIo::new(client_io);
+        let stream = DevTokioIo::new(client_io);
         let result = do_connect_handshake(stream, &proxy, &target).await;
         assert!(result.is_err());
         let err = format!("{}", result.err().unwrap());
@@ -623,7 +616,7 @@ mod tokio_tests {
         });
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
-        let stream = aioduct_test_server::TokioIo::new(client_io);
+        let stream = DevTokioIo::new(client_io);
         let result = do_connect_handshake(stream, &proxy, &target).await;
         assert!(result.is_err());
     }
@@ -651,7 +644,7 @@ mod tokio_tests {
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080")
             .unwrap()
             .basic_auth("user", "pass");
-        let stream = aioduct_test_server::TokioIo::new(client_io);
+        let stream = DevTokioIo::new(client_io);
         let result = do_connect_handshake(stream, &proxy, &target).await;
         assert!(result.is_ok());
     }
@@ -679,49 +672,47 @@ mod tokio_tests {
         }
     }
 
-    impl hyper::rt::Write for FlushTrackingStream {
+    impl PollWrite for FlushTrackingStream {
         fn poll_write(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             self.flushed.set(true);
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
 
-    impl hyper::rt::Read for FlushTrackingStream {
+    impl PollRead for FlushTrackingStream {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            mut buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            let this = self.get_mut();
+            buf: &mut [u8],
+        ) -> Poll<std::io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             // Assert flush was called before any read
             assert!(
-                this.flushed.get(),
+                self.flushed.get(),
                 "poll_flush must be called before poll_read"
             );
-            if this.read_pos < this.response.len() {
-                let remaining = &this.response[this.read_pos..];
-                let to_copy = remaining.len().min(buf.remaining());
-                let dest = unsafe { buf.as_mut() };
-                // Manually copy from initialized bytes into MaybeUninit buffer
-                for (i, &byte) in remaining[..to_copy].iter().enumerate() {
-                    dest[i].write(byte);
-                }
-                unsafe { buf.advance(to_copy) };
-                this.read_pos += to_copy;
+            if self.read_pos < self.response.len() {
+                let remaining = &self.response[self.read_pos..];
+                let to_copy = remaining.len().min(buf.len());
+                buf[..to_copy].copy_from_slice(&remaining[..to_copy]);
+                self.read_pos += to_copy;
+                return Poll::Ready(Ok(ReadStatus::Bytes(to_copy)));
             }
-            Poll::Ready(Ok(()))
+            Poll::Ready(Ok(ReadStatus::Eof))
         }
     }
 
@@ -750,40 +741,37 @@ mod tokio_tests {
             // Stream that fails on flush
             #[derive(Debug)]
             struct FlushFailingStream;
-            impl hyper::rt::Write for FlushFailingStream {
+            impl PollWrite for FlushFailingStream {
                 fn poll_write(
-                    self: Pin<&mut Self>,
+                    &mut self,
                     _cx: &mut Context<'_>,
                     buf: &[u8],
                 ) -> Poll<std::io::Result<usize>> {
                     Poll::Ready(Ok(buf.len()))
                 }
 
-                fn poll_flush(
-                    self: Pin<&mut Self>,
-                    _cx: &mut Context<'_>,
-                ) -> Poll<std::io::Result<()>> {
+                fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
                     Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "flush failed",
                     )))
                 }
 
-                fn poll_shutdown(
-                    self: Pin<&mut Self>,
-                    _cx: &mut Context<'_>,
-                ) -> Poll<std::io::Result<()>> {
+                fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
                     Poll::Ready(Ok(()))
                 }
             }
 
-            impl hyper::rt::Read for FlushFailingStream {
+            impl PollRead for FlushFailingStream {
                 fn poll_read(
-                    self: Pin<&mut Self>,
+                    &mut self,
                     _cx: &mut Context<'_>,
-                    _buf: hyper::rt::ReadBufCursor<'_>,
-                ) -> Poll<std::io::Result<()>> {
-                    Poll::Ready(Ok(()))
+                    buf: &mut [u8],
+                ) -> Poll<std::io::Result<ReadStatus>> {
+                    if buf.is_empty() {
+                        return Poll::Ready(Err(empty_read_buf_error()));
+                    }
+                    Poll::Ready(Ok(ReadStatus::Eof))
                 }
             }
 

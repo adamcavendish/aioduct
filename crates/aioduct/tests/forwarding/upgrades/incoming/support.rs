@@ -69,7 +69,7 @@ pub(super) async fn start_h1_broker(upstream: http::Uri) -> (SocketAddr, ReportR
 
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         let service = service_fn(move |request: Request<hyper::body::Incoming>| {
             forward_incoming_tunnel(client.clone(), upstream.clone(), request, bridge_tx.clone())
         });

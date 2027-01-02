@@ -16,7 +16,6 @@ use futures_channel::oneshot;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version};
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Empty, Full};
-use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 use parking_lot::Mutex as FastMutex;
 
 use crate::clock::MonoClock;
@@ -32,6 +31,7 @@ use crate::h2_proto::settings::{
     SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS,
 };
 use crate::http2::{Http2Config, Protocol};
+use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 use crate::observer::{
     ConnectionObservation, ConnectionObservationEvent, ConnectionObservationOwner, Interest,
     NoopRequestObservation, Observer, RequestInfo,
@@ -177,36 +177,34 @@ impl MockPeer {
     }
 }
 
-impl Read for MockClientIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for MockClientIo {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
         let mut st = self.state.lock();
         if !st.peer_to_client.is_empty() {
-            let n = st.peer_to_client.len().min(buf.remaining());
-            buf.put_slice(&st.peer_to_client[..n]);
+            let n = st.peer_to_client.len().min(buf.len());
+            buf[..n].copy_from_slice(&st.peer_to_client[..n]);
             st.peer_to_client.advance(n);
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(ReadStatus::Bytes(n)));
         }
         if let Some(kind) = st.read_error.take() {
             return Poll::Ready(Err(io::Error::new(kind, "injected read failure")));
         }
         if st.peer_eof {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(ReadStatus::Eof));
         }
         st.client_read_waker = Some(cx.waker().clone());
         Poll::Pending
     }
 }
 
-impl Write for MockClientIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for MockClientIo {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let waker = {
             let mut st = self.state.lock();
             if let Some(kind) = st.write_error {
@@ -225,7 +223,7 @@ impl Write for MockClientIo {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut st = self.state.lock();
         if let Some(kind) = st.write_error {
             return Poll::Ready(Err(io::Error::new(kind, "injected flush failure")));
@@ -237,7 +235,7 @@ impl Write for MockClientIo {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -657,16 +655,14 @@ fn connect_201_and_extended_connect_tunnel_bidirectional_io() {
 
         // Write into tunnel and shut down write half.
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        let written = match Pin::new(&mut tunnel).poll_write(&mut cx, b"ping-tunnel") {
+        let written = match tunnel.poll_write(&mut cx, b"ping-tunnel") {
             Poll::Ready(Ok(n)) => n,
             other => panic!("expected write ok, got {other:?}"),
         };
         assert_eq!(written, b"ping-tunnel".len());
         // poll_shutdown queues END_STREAM and waits until the driver flushes
         // both the payload and END_STREAM onto the wire.
-        let mut shutdown_fut = pin!(std::future::poll_fn(|cx| {
-            Pin::new(&mut tunnel).poll_shutdown(cx)
-        }));
+        let mut shutdown_fut = pin!(std::future::poll_fn(|cx| tunnel.poll_shutdown(cx)));
         assert!(matches!(
             rt.poll_until_stalled(shutdown_fut.as_mut()),
             Poll::Ready(Ok(()))
@@ -677,21 +673,18 @@ fn connect_201_and_extended_connect_tunnel_bidirectional_io() {
         rt.run_until_stalled();
 
         let mut buf = [0u8; 32];
-        let mut rbuf = ReadBuf::new(&mut buf);
-        assert!(matches!(
-            Pin::new(&mut tunnel).poll_read(&mut cx, rbuf.unfilled()),
-            Poll::Ready(Ok(()))
-        ));
-        assert_eq!(rbuf.filled(), b"pong-tunnel");
+        let n = match tunnel.poll_read(&mut cx, &mut buf) {
+            Poll::Ready(Ok(ReadStatus::Bytes(n))) => n,
+            other => panic!("expected pong-tunnel bytes, got {other:?}"),
+        };
+        assert_eq!(&buf[..n], b"pong-tunnel");
 
         // Next read observes clean EOF.
         let mut eof_buf = [0u8; 8];
-        let mut eof_rbuf = ReadBuf::new(&mut eof_buf);
         assert!(matches!(
-            Pin::new(&mut tunnel).poll_read(&mut cx, eof_rbuf.unfilled()),
-            Poll::Ready(Ok(()))
+            tunnel.poll_read(&mut cx, &mut eof_buf),
+            Poll::Ready(Ok(ReadStatus::Eof))
         ));
-        assert!(eof_rbuf.filled().is_empty());
 
         let frames = parse_client_frames(&peer.take_client_bytes());
         assert!(frames.iter().any(|(h, p)| {
@@ -1224,7 +1217,7 @@ fn tunnel_write_backpressure_resumes_when_out_buf_drains_without_incoming_reads(
         let mut stalled = false;
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..16 {
-            match Pin::new(&mut tunnel).poll_write(&mut cx, &payload) {
+            match tunnel.poll_write(&mut cx, &payload) {
                 Poll::Ready(Ok(_)) => {
                     rt.run_until_stalled();
                 }
@@ -1243,7 +1236,7 @@ fn tunnel_write_backpressure_resumes_when_out_buf_drains_without_incoming_reads(
         // Now use a real future write so it registers a waker, then resume socket writes
         // with ZERO incoming reads — the writer MUST wake and finish!
         let mut write_fut = pin!(std::future::poll_fn(|cx| {
-            Pin::new(&mut tunnel).poll_write(cx, b"after-drain")
+            tunnel.poll_write(cx, b"after-drain")
         }));
         assert!(rt.poll_until_stalled(write_fut.as_mut()).is_pending());
 
@@ -1497,57 +1490,52 @@ fn upgrade_io_body_and_control_state_edge_cases() {
         ));
     });
 
-    // StreamChannel & H2UpgradeIo: partial reads into small ReadBuf, empty write,
-    // double shutdown, write after shutdown, and error propagation across Read/Write/Flush/Shutdown.
+    // StreamChannel & H2UpgradeIo: empty read rejection, partial reads into small buffers,
+    // empty write, double shutdown, write after shutdown, and error propagation across
+    // PollRead/PollWrite/Flush/Shutdown.
     let ctrl2 = Arc::new(H2Control::new(16_384, 16_384));
     let ch = Arc::new(StreamChannel::new(1, Arc::clone(&ctrl2), None, false));
     assert!(ch.push_data(Bytes::from_static(b"0123456789"), false));
     let mut upg = H2UpgradeIo::new(Arc::clone(&ch));
 
+    // Empty read buffer is rejected with InvalidInput without consuming buffered bytes.
+    match upg.poll_read(&mut cx, &mut []) {
+        Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::InvalidInput),
+        other => panic!("expected InvalidInput for empty buf, got {other:?}"),
+    }
+
     // Read 3 bytes from 10-byte chunk -> populates internal read_buf (7 left).
     let mut small = [0u8; 3];
-    let mut rb = ReadBuf::new(&mut small);
     assert!(matches!(
-        Pin::new(&mut upg).poll_read(&mut cx, rb.unfilled()),
-        Poll::Ready(Ok(()))
+        upg.poll_read(&mut cx, &mut small),
+        Poll::Ready(Ok(ReadStatus::Bytes(3)))
     ));
-    assert_eq!(rb.filled(), b"012");
+    assert_eq!(&small, b"012");
 
     // Read 3 bytes from read_buf (4 left -> advance branch).
     let mut small2 = [0u8; 3];
-    let mut rb2 = ReadBuf::new(&mut small2);
     assert!(matches!(
-        Pin::new(&mut upg).poll_read(&mut cx, rb2.unfilled()),
-        Poll::Ready(Ok(()))
+        upg.poll_read(&mut cx, &mut small2),
+        Poll::Ready(Ok(ReadStatus::Bytes(3)))
     ));
-    assert_eq!(rb2.filled(), b"345");
+    assert_eq!(&small2, b"345");
 
     // Read remaining 4 bytes from read_buf (drains read_buf completely).
     let mut rest = [0u8; 8];
-    let mut rb3 = ReadBuf::new(&mut rest);
     assert!(matches!(
-        Pin::new(&mut upg).poll_read(&mut cx, rb3.unfilled()),
-        Poll::Ready(Ok(()))
+        upg.poll_read(&mut cx, &mut rest),
+        Poll::Ready(Ok(ReadStatus::Bytes(4)))
     ));
-    assert_eq!(rb3.filled(), b"6789");
+    assert_eq!(&rest[..4], b"6789");
 
     // Empty write -> Ok(0); shutdown without driver flush -> Pending until driver flushes;
     // second shutdown after driver confirms flush -> Ok(()); write after shutdown -> BrokenPipe.
-    assert!(matches!(
-        Pin::new(&mut upg).poll_write(&mut cx, b""),
-        Poll::Ready(Ok(0))
-    ));
-    assert!(Pin::new(&mut upg).poll_shutdown(&mut cx).is_pending());
+    assert!(matches!(upg.poll_write(&mut cx, b""), Poll::Ready(Ok(0))));
+    assert!(upg.poll_shutdown(&mut cx).is_pending());
     ch.on_driver_took_tunnel_write(1, 0, 0, TunnelFlushState::ShutdownFlushed);
-    assert!(matches!(
-        Pin::new(&mut upg).poll_shutdown(&mut cx),
-        Poll::Ready(Ok(()))
-    ));
-    assert!(matches!(
-        Pin::new(&mut upg).poll_shutdown(&mut cx),
-        Poll::Ready(Ok(()))
-    ));
-    match Pin::new(&mut upg).poll_write(&mut cx, b"nope") {
+    assert!(matches!(upg.poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
+    assert!(matches!(upg.poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
+    match upg.poll_write(&mut cx, b"nope") {
         Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::BrokenPipe),
         other => panic!("expected BrokenPipe after shutdown, got {other:?}"),
     }
@@ -1561,21 +1549,17 @@ fn upgrade_io_body_and_control_state_edge_cases() {
         },
     ));
     let mut buf = [0u8; 4];
-    let mut rb4 = ReadBuf::new(&mut buf);
     assert!(matches!(
-        Pin::new(&mut fail_upg).poll_read(&mut cx, rb4.unfilled()),
+        fail_upg.poll_read(&mut cx, &mut buf),
         Poll::Ready(Err(_))
     ));
     assert!(matches!(
-        Pin::new(&mut fail_upg).poll_write(&mut cx, b"hi"),
+        fail_upg.poll_write(&mut cx, b"hi"),
         Poll::Ready(Err(_))
     ));
+    assert!(matches!(fail_upg.poll_flush(&mut cx), Poll::Ready(Err(_))));
     assert!(matches!(
-        Pin::new(&mut fail_upg).poll_flush(&mut cx),
-        Poll::Ready(Err(_))
-    ));
-    assert!(matches!(
-        Pin::new(&mut fail_upg).poll_shutdown(&mut cx),
+        fail_upg.poll_shutdown(&mut cx),
         Poll::Ready(Err(_))
     ));
 
@@ -1629,21 +1613,20 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
         pending_once: bool,
         return_zero: bool,
     }
-    impl Read for FlakyWriteIo {
+    impl PollRead for FlakyWriteIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            _buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             Poll::Pending
         }
     }
-    impl Write for FlakyWriteIo {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for FlakyWriteIo {
+        fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             if self.pending_once {
                 self.pending_once = false;
                 cx.waker().wake_by_ref();
@@ -1654,10 +1637,10 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
             }
             Poll::Ready(Ok(buf.len()))
         }
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -1933,9 +1916,7 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
         let mut tun = topened.upgrade.unwrap();
         peer_t.push_bytes(&data_wire(1, b"", true));
         rt.run_until_stalled();
-        let mut tun_shutdown = pin!(std::future::poll_fn(|cx| {
-            Pin::new(&mut tun).poll_shutdown(cx)
-        }));
+        let mut tun_shutdown = pin!(std::future::poll_fn(|cx| tun.poll_shutdown(cx)));
         assert!(matches!(
             rt.poll_until_stalled(tun_shutdown.as_mut()),
             Poll::Ready(Ok(()))
@@ -2206,13 +2187,11 @@ fn tunnel_flush_and_shutdown_wait_for_socket_flush_and_avoid_cancel_race() {
         // Pause socket writes: write buffers cleanly, poll_flush stays Pending.
         peer.set_pause_writes(true);
         let written = rt
-            .block_on(poll_fn(|cx| {
-                Pin::new(&mut tunnel).poll_write(cx, b"hello tunnel")
-            }))
+            .block_on(poll_fn(|cx| tunnel.poll_write(cx, b"hello tunnel")))
             .unwrap();
         assert_eq!(written, 12);
 
-        let mut flush_fut = Box::pin(poll_fn(|cx| Pin::new(&mut tunnel).poll_flush(cx)));
+        let mut flush_fut = Box::pin(poll_fn(|cx| tunnel.poll_flush(cx)));
         assert!(
             rt.poll_until_stalled(flush_fut.as_mut()).is_pending(),
             "poll_flush must wait while socket writes are paused"
@@ -2242,11 +2221,11 @@ fn tunnel_flush_and_shutdown_wait_for_socket_flush_and_avoid_cancel_race() {
 
         // Write tail payload and pause flush; poll_shutdown must wait until END_STREAM flushes.
         let n_tail = rt
-            .block_on(poll_fn(|cx| Pin::new(&mut tunnel).poll_write(cx, b"tail")))
+            .block_on(poll_fn(|cx| tunnel.poll_write(cx, b"tail")))
             .unwrap();
         assert_eq!(n_tail, 4);
         peer.set_pause_flush(true);
-        let mut shut_fut = Box::pin(poll_fn(|cx| Pin::new(&mut tunnel).poll_shutdown(cx)));
+        let mut shut_fut = Box::pin(poll_fn(|cx| tunnel.poll_shutdown(cx)));
         assert!(
             rt.poll_until_stalled(shut_fut.as_mut()).is_pending(),
             "poll_shutdown must wait until tail DATA + END_STREAM flush"
@@ -2261,19 +2240,16 @@ fn tunnel_flush_and_shutdown_wait_for_socket_flush_and_avoid_cancel_race() {
         // Peer finishes its half; client drains to EOF and drops tunnel -> zero RST_STREAM.
         peer.push_bytes(&data_wire(1, b"bye", true));
         let mut buf = [0u8; 16];
-        let mut read_buf = ReadBuf::new(&mut buf);
-        rt.block_on(poll_fn(|cx| {
-            Pin::new(&mut tunnel).poll_read(cx, read_buf.unfilled())
-        }))
-        .unwrap();
-        assert_eq!(read_buf.filled(), b"bye");
+        let status = rt
+            .block_on(poll_fn(|cx| tunnel.poll_read(cx, &mut buf)))
+            .unwrap();
+        assert_eq!(status, ReadStatus::Bytes(3));
+        assert_eq!(&buf[..3], b"bye");
         let mut eof_buf = [0u8; 8];
-        let mut eof_read = ReadBuf::new(&mut eof_buf);
-        rt.block_on(poll_fn(|cx| {
-            Pin::new(&mut tunnel).poll_read(cx, eof_read.unfilled())
-        }))
-        .unwrap();
-        assert!(eof_read.filled().is_empty());
+        let eof_status = rt
+            .block_on(poll_fn(|cx| tunnel.poll_read(cx, &mut eof_buf)))
+            .unwrap();
+        assert_eq!(eof_status, ReadStatus::Eof);
         drop(tunnel);
         rt.run_until_stalled();
 
@@ -2305,9 +2281,9 @@ fn tunnel_flush_and_shutdown_wait_for_socket_flush_and_avoid_cancel_race() {
         };
         peer.set_pause_writes(true);
         let _ = rt
-            .block_on(poll_fn(|cx| Pin::new(&mut tunnel2).poll_write(cx, b"x")))
+            .block_on(poll_fn(|cx| tunnel2.poll_write(cx, b"x")))
             .unwrap();
-        let mut shut_fut2 = Box::pin(poll_fn(|cx| Pin::new(&mut tunnel2).poll_shutdown(cx)));
+        let mut shut_fut2 = Box::pin(poll_fn(|cx| tunnel2.poll_shutdown(cx)));
         assert!(rt.poll_until_stalled(shut_fut2.as_mut()).is_pending());
         peer.push_bytes(&rst_wire(3, Reason::Cancel));
         assert!(matches!(
@@ -2723,24 +2699,19 @@ fn completed_response_survives_upload_error_and_tunnel_read_eof_isolates_write_e
 
         // Read half must still deliver buffered bytes + clean EOF.
         let mut buf = [0u8; 32];
-        let mut rbuf = ReadBuf::new(&mut buf);
-        rt.block_on(poll_fn(|cx| {
-            Pin::new(&mut tunnel).poll_read(cx, rbuf.unfilled())
-        }))
-        .unwrap();
-        assert_eq!(rbuf.filled(), b"final-read");
+        let status = rt
+            .block_on(poll_fn(|cx| tunnel.poll_read(cx, &mut buf)))
+            .unwrap();
+        assert_eq!(status, ReadStatus::Bytes(b"final-read".len()));
+        assert_eq!(&buf[..b"final-read".len()], b"final-read");
         let mut eof_buf = [0u8; 8];
-        let mut eof_rbuf = ReadBuf::new(&mut eof_buf);
-        rt.block_on(poll_fn(|cx| {
-            Pin::new(&mut tunnel).poll_read(cx, eof_rbuf.unfilled())
-        }))
-        .unwrap();
-        assert!(eof_rbuf.filled().is_empty());
+        let eof_status = rt
+            .block_on(poll_fn(|cx| tunnel.poll_read(cx, &mut eof_buf)))
+            .unwrap();
+        assert_eq!(eof_status, ReadStatus::Eof);
 
         // Write half must surface the tunnel write error instead of hanging.
-        let write_err = rt.block_on(poll_fn(|cx| {
-            Pin::new(&mut tunnel).poll_write(cx, b"after-rst")
-        }));
+        let write_err = rt.block_on(poll_fn(|cx| tunnel.poll_write(cx, b"after-rst")));
         assert!(write_err.is_err(), "tunnel write after RST must fail");
     });
 }
@@ -2962,12 +2933,10 @@ fn tunnel_same_packet_end_stream_and_rst_fails_pending_shutdown_and_preserves_ab
 
         // Queue payload + poll_shutdown behind zero send window (out_buf stays empty).
         let n = rt
-            .block_on(poll_fn(|cx| {
-                Pin::new(&mut tunnel).poll_write(cx, b"blocked")
-            }))
+            .block_on(poll_fn(|cx| tunnel.poll_write(cx, b"blocked")))
             .unwrap();
         assert_eq!(n, 7);
-        let mut shut_fut = Box::pin(poll_fn(|cx| Pin::new(&mut tunnel).poll_shutdown(cx)));
+        let mut shut_fut = Box::pin(poll_fn(|cx| tunnel.poll_shutdown(cx)));
         assert!(
             rt.poll_until_stalled(shut_fut.as_mut()).is_pending(),
             "poll_shutdown must wait while payload + END_STREAM are blocked on flow control"
@@ -2990,19 +2959,16 @@ fn tunnel_same_packet_end_stream_and_rst_fails_pending_shutdown_and_preserves_ab
 
         // Unread response half is still preserved cleanly through EOF.
         let mut buf = [0u8; 32];
-        let mut rbuf = ReadBuf::new(&mut buf);
-        rt.block_on(poll_fn(|cx| {
-            Pin::new(&mut tunnel).poll_read(cx, rbuf.unfilled())
-        }))
-        .unwrap();
-        assert_eq!(rbuf.filled(), b"last-read");
+        let status = rt
+            .block_on(poll_fn(|cx| tunnel.poll_read(cx, &mut buf)))
+            .unwrap();
+        assert_eq!(status, ReadStatus::Bytes(b"last-read".len()));
+        assert_eq!(&buf[..b"last-read".len()], b"last-read");
         let mut eof = [0u8; 8];
-        let mut eof_rbuf = ReadBuf::new(&mut eof);
-        rt.block_on(poll_fn(|cx| {
-            Pin::new(&mut tunnel).poll_read(cx, eof_rbuf.unfilled())
-        }))
-        .unwrap();
-        assert!(eof_rbuf.filled().is_empty());
+        let eof_status = rt
+            .block_on(poll_fn(|cx| tunnel.poll_read(cx, &mut eof)))
+            .unwrap();
+        assert_eq!(eof_status, ReadStatus::Eof);
 
         // Channel drop must report clean=false (do NOT complete pooled lease on peer RST)
         // and must NOT emit a redundant client RST_STREAM.
@@ -3052,8 +3018,7 @@ fn tunnel_same_packet_end_stream_and_rst_fails_pending_shutdown_and_preserves_ab
             Poll::Ready(Ok(o)) => o.upgrade.expect("CONNECT 200 yields upgrade"),
             other => panic!("expected CONNECT 200 OK, got {other:?}"),
         };
-        rt.block_on(poll_fn(|cx| Pin::new(&mut t2).poll_shutdown(cx)))
-            .unwrap();
+        rt.block_on(poll_fn(|cx| t2.poll_shutdown(cx))).unwrap();
 
         // Now inject a socket write failure (triggered by a PING ACK) in the same
         // incoming batch as the tunnel's remote DATA(END_STREAM).
@@ -3064,22 +3029,18 @@ fn tunnel_same_packet_end_stream_and_rst_fails_pending_shutdown_and_preserves_ab
         rt.run_until_stalled();
 
         // Both halves completed cleanly: poll_shutdown stays Ok(()), read yields "done" + EOF.
-        rt.block_on(poll_fn(|cx| Pin::new(&mut t2).poll_shutdown(cx)))
-            .unwrap();
+        rt.block_on(poll_fn(|cx| t2.poll_shutdown(cx))).unwrap();
         let mut b2 = [0u8; 16];
-        let mut rb2 = ReadBuf::new(&mut b2);
-        rt.block_on(poll_fn(|cx| {
-            Pin::new(&mut t2).poll_read(cx, rb2.unfilled())
-        }))
-        .unwrap();
-        assert_eq!(rb2.filled(), b"done");
+        let status2 = rt
+            .block_on(poll_fn(|cx| t2.poll_read(cx, &mut b2)))
+            .unwrap();
+        assert_eq!(status2, ReadStatus::Bytes(4));
+        assert_eq!(&b2[..4], b"done");
         let mut e2 = [0u8; 8];
-        let mut erb2 = ReadBuf::new(&mut e2);
-        rt.block_on(poll_fn(|cx| {
-            Pin::new(&mut t2).poll_read(cx, erb2.unfilled())
-        }))
-        .unwrap();
-        assert!(erb2.filled().is_empty());
+        let eof2 = rt
+            .block_on(poll_fn(|cx| t2.poll_read(cx, &mut e2)))
+            .unwrap();
+        assert_eq!(eof2, ReadStatus::Eof);
         drop(t2);
         drop(conn2);
     });
@@ -3349,12 +3310,10 @@ fn recv_capacity_releases_batch_and_flush_on_pending_eof_low_window_and_drop() {
     let mut upg = H2UpgradeIo::new(Arc::clone(&ch_t));
     let mut small = [0u8; 256];
     for _ in 0..64 {
-        let mut rb = ReadBuf::new(&mut small);
         assert!(matches!(
-            Pin::new(&mut upg).poll_read(&mut cx, rb.unfilled()),
-            Poll::Ready(Ok(()))
+            upg.poll_read(&mut cx, &mut small),
+            Poll::Ready(Ok(ReadStatus::Bytes(256)))
         ));
-        assert_eq!(rb.filled().len(), 256);
     }
     cmds.clear();
     ctrl_t.drain_commands(&mut cmds, cx.waker());
@@ -3377,28 +3336,17 @@ fn recv_capacity_releases_batch_and_flush_on_pending_eof_low_window_and_drop() {
     // Partial read stays batched until conn_window_low flips true on Pending.
     assert!(ch_t.push_data(Bytes::from(vec![b'z'; 512]), false));
     let mut buf512 = [0u8; 512];
-    let mut rb = ReadBuf::new(&mut buf512);
     assert!(matches!(
-        Pin::new(&mut upg).poll_read(&mut cx, rb.unfilled()),
-        Poll::Ready(Ok(()))
+        upg.poll_read(&mut cx, &mut buf512),
+        Poll::Ready(Ok(ReadStatus::Bytes(512)))
     ));
-    let mut rb2 = ReadBuf::new(&mut buf512);
-    assert!(
-        Pin::new(&mut upg)
-            .poll_read(&mut cx, rb2.unfilled())
-            .is_pending()
-    );
+    assert!(upg.poll_read(&mut cx, &mut buf512).is_pending());
     cmds.clear();
     ctrl_t.drain_commands(&mut cmds, cx.waker());
     assert!(cmds.is_empty());
 
     ctrl_t.set_conn_window_low(true);
-    let mut rb3 = ReadBuf::new(&mut buf512);
-    assert!(
-        Pin::new(&mut upg)
-            .poll_read(&mut cx, rb3.unfilled())
-            .is_pending()
-    );
+    assert!(upg.poll_read(&mut cx, &mut buf512).is_pending());
     cmds.clear();
     ctrl_t.drain_commands(&mut cmds, cx.waker());
     assert_eq!(cmds.len(), 1);
@@ -3851,11 +3799,11 @@ fn concurrent_uploads_and_tunnels_interleave_fairly_under_tight_send_window() {
         let payload_a = vec![b'a'; 48 * 1024];
         let payload_b = vec![b'b'; 48 * 1024];
         assert!(matches!(
-            Pin::new(&mut t1).poll_write(&mut cx, &payload_a),
+            t1.poll_write(&mut cx, &payload_a),
             Poll::Ready(Ok(49_152))
         ));
         assert!(matches!(
-            Pin::new(&mut t3).poll_write(&mut cx, &payload_b),
+            t3.poll_write(&mut cx, &payload_b),
             Poll::Ready(Ok(49_152))
         ));
         rt.run_until_stalled();
@@ -3892,40 +3840,36 @@ fn bounded_write_pass_allows_reads_during_large_ready_upload() {
         saw_read: Arc<AtomicBool>,
     }
 
-    impl Read for CappedWriteIo {
+    impl PollRead for CappedWriteIo {
         fn poll_read(
-            mut self: Pin<&mut Self>,
+            &mut self,
             cx: &mut Context<'_>,
-            buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
             if !self.saw_read.swap(true, Ordering::SeqCst) {
                 self.writes_before_first_read
                     .store(self.writes_count.load(Ordering::SeqCst), Ordering::SeqCst);
             }
-            Pin::new(&mut self.inner).poll_read(cx, buf)
+            self.inner.poll_read(cx, buf)
         }
     }
 
-    impl Write for CappedWriteIo {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for CappedWriteIo {
+        fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             let cap = buf.len().min(self.cap_per_write);
-            let res = Pin::new(&mut self.inner).poll_write(cx, &buf[..cap]);
+            let res = self.inner.poll_write(cx, &buf[..cap]);
             if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
                 self.writes_count.fetch_add(1, Ordering::SeqCst);
             }
             res
         }
 
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.inner).poll_flush(cx)
+        fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.inner.poll_flush(cx)
         }
 
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.inner).poll_shutdown(cx)
+        fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.inner.poll_shutdown(cx)
         }
     }
 

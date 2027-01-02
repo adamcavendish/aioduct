@@ -1,19 +1,22 @@
 //! Thin async transport driver bridging pure Sans-IO proxy handshake state
 //! machines (`proxy::{connect_proto, socks4_proto, socks5_proto}`) to any
-//! `hyper::rt::{Read, Write} + Unpin` stream (`SendMode` and `LocalMode`).
+//! `crate::io::{PollRead, PollWrite} + Unpin` stream (`SendMode` and
+//! `LocalMode`).
 
 #![forbid(unsafe_code)]
 
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::{IpAddr, Ipv4Addr};
-use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes};
-use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 
 use crate::error::{AioductError, classify_proxy_handshake_io_error};
+use crate::io::{
+    PollRead, PollWrite, ReadStatus, empty_read_buf_error, poll_retry_interrupted,
+    validate_read_status,
+};
 use crate::proxy::{
     ConnectAction, ConnectHandshake, ProxyAuth, ProxyConfig, ProxyError, ProxyProtocol,
     Socks4Action, Socks4Handshake, Socks5Action, Socks5Dns, Socks5Handshake,
@@ -36,7 +39,14 @@ pub(in crate::client) struct PrefixedIo<S> {
 impl<S> PrefixedIo<S> {
     /// Wrap `inner` with buffered `prefix` bytes to be yielded first on read.
     pub(in crate::client) fn new(prefix: Bytes, inner: S) -> Self {
-        Self { prefix, inner }
+        Self {
+            prefix: if prefix.is_empty() {
+                Bytes::new()
+            } else {
+                prefix
+            },
+            inner,
+        }
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
@@ -50,55 +60,49 @@ impl<S> PrefixedIo<S> {
     }
 }
 
-impl<S: Read + Unpin> Read for PrefixedIo<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if !this.prefix.is_empty() {
-            let to_copy = this.prefix.len().min(buf.remaining());
-            buf.put_slice(&this.prefix[..to_copy]);
-            if to_copy == this.prefix.len() {
-                // Release the backing allocation immediately once drained.
-                this.prefix = Bytes::new();
-            } else {
-                this.prefix.advance(to_copy);
-            }
-            return Poll::Ready(Ok(()));
+impl<S: PollRead> PollRead for PrefixedIo<S> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
         }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
+        if !self.prefix.is_empty() {
+            let to_copy = self.prefix.len().min(buf.len());
+            buf[..to_copy].copy_from_slice(&self.prefix[..to_copy]);
+            if to_copy == self.prefix.len() {
+                // Release the backing allocation immediately once drained.
+                self.prefix = Bytes::new();
+            } else {
+                self.prefix.advance(to_copy);
+            }
+            return Poll::Ready(Ok(ReadStatus::Bytes(to_copy)));
+        }
+        self.inner.poll_read(cx, buf)
     }
 }
 
-impl<S: Write + Unpin> Write for PrefixedIo<S> {
+impl<S: PollWrite> PollWrite for PrefixedIo<S> {
     #[inline]
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.inner.poll_write(cx, buf)
     }
 
     #[inline]
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_flush(cx)
     }
 
     #[inline]
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_shutdown(cx)
     }
 
     #[inline]
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        &mut self,
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+        self.inner.poll_write_vectored(cx, bufs)
     }
 
     #[inline]
@@ -107,35 +111,35 @@ impl<S: Write + Unpin> Write for PrefixedIo<S> {
     }
 }
 
-async fn write_slice_once<S: Write + Unpin>(
+async fn write_slice_once<S: PollWrite>(
     stream: &mut S,
     protocol: ProxyProtocol,
     buf: &[u8],
 ) -> Result<usize, AioductError> {
-    poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, buf))
+    poll_fn(|cx| poll_retry_interrupted(|| stream.poll_write(cx, buf)))
         .await
         .map_err(|error| classify_proxy_handshake_io_error(protocol, error))
 }
 
-async fn flush_stream<S: Write + Unpin>(
+async fn flush_stream<S: PollWrite>(
     stream: &mut S,
     protocol: ProxyProtocol,
 ) -> Result<(), AioductError> {
-    poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx))
+    poll_fn(|cx| poll_retry_interrupted(|| stream.poll_flush(cx)))
         .await
         .map_err(|error| classify_proxy_handshake_io_error(protocol, error))
 }
 
-async fn read_into_slice<S: Read + Unpin>(
+async fn read_into_slice<S: PollRead>(
     stream: &mut S,
     protocol: ProxyProtocol,
     buf: &mut [u8],
-) -> Result<usize, AioductError> {
-    let mut read_buf = ReadBuf::new(buf);
-    poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, read_buf.unfilled()))
+) -> Result<ReadStatus, AioductError> {
+    let status = poll_fn(|cx| poll_retry_interrupted(|| stream.poll_read(cx, buf)))
         .await
         .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
-    Ok(read_buf.filled().len())
+    validate_read_status(status, buf.len())
+        .map_err(|error| classify_proxy_handshake_io_error(protocol, error))
 }
 
 /// Perform an HTTP `CONNECT` handshake through `stream` to `target`.
@@ -145,14 +149,15 @@ async fn read_into_slice<S: Read + Unpin>(
 /// that arrived immediately after the final `2xx` header terminator (empty in
 /// the common non-pipelined case so callers avoid wrapping in [`PrefixedIo`]).
 ///
-/// Works for both `SendMode` and `LocalMode` — requires only `Read + Write + Unpin`.
+/// Works for both `SendMode` and `LocalMode` — requires only
+/// `PollRead + PollWrite + Unpin`.
 pub(in crate::client) async fn do_connect_handshake<S>(
     mut stream: S,
     proxy: &ProxyConfig,
     target: &str,
 ) -> Result<(S, Bytes), AioductError>
 where
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite + Unpin,
 {
     let mut machine = ConnectHandshake::new(proxy, target)?;
     let protocol = machine.protocol();
@@ -172,10 +177,11 @@ where
                 machine.on_flushed()?;
             }
             ConnectAction::Read => {
-                let n = read_into_slice(&mut stream, protocol, &mut read_buf).await?;
-                if n == 0 {
+                let ReadStatus::Bytes(n) =
+                    read_into_slice(&mut stream, protocol, &mut read_buf).await?
+                else {
                     return Err(machine.on_eof().into());
-                }
+                };
                 let consumed = machine.feed(&read_buf[..n])?;
                 if matches!(machine.action()?, ConnectAction::Complete(_)) {
                     let leftover = if consumed < n {
@@ -198,7 +204,7 @@ async fn drive_socks4_handshake<S>(
     mut machine: Socks4Handshake,
 ) -> Result<(), AioductError>
 where
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite + Unpin,
 {
     let protocol = machine.protocol();
     let mut read_buf = [0u8; SOCKS4_READ_BUF_LEN];
@@ -224,10 +230,11 @@ where
                     }
                     .into());
                 }
-                let n = read_into_slice(stream, protocol, &mut read_buf[..cap]).await?;
-                if n == 0 {
+                let ReadStatus::Bytes(n) =
+                    read_into_slice(stream, protocol, &mut read_buf[..cap]).await?
+                else {
                     return Err(machine.on_eof().into());
-                }
+                };
                 let consumed = machine.feed(&read_buf[..n])?;
                 if consumed != n {
                     return Err(ProxyError::Internal {
@@ -252,7 +259,7 @@ pub(in crate::client) async fn socks4_handshake_async<S>(
     auth: Option<&ProxyAuth>,
 ) -> Result<(), AioductError>
 where
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite + Unpin,
 {
     let machine = Socks4Handshake::new_v4(addr, port, auth)?;
     drive_socks4_handshake(stream, machine).await
@@ -269,13 +276,14 @@ pub(in crate::client) async fn socks4a_handshake_async<S>(
     auth: Option<&ProxyAuth>,
 ) -> Result<(), AioductError>
 where
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite + Unpin,
 {
     let machine = Socks4Handshake::new_v4a(host, port, auth)?;
     drive_socks4_handshake(stream, machine).await
 }
 
-/// Async SOCKS5 / SOCKS5h handshake directly over any hyper-compatible stream.
+/// Async SOCKS5 / SOCKS5h handshake directly over any [`PollRead`] +
+/// [`PollWrite`] stream.
 ///
 /// Caps every `poll_read` to the stage-exact remaining byte count so zero
 /// tunnel bytes are ever over-read. For [`Socks5Dns::Local`], callers must
@@ -289,7 +297,7 @@ pub(in crate::client) async fn socks5_handshake_async<S>(
     resolved_addr: Option<IpAddr>,
 ) -> Result<(), AioductError>
 where
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite + Unpin,
 {
     let mut machine = Socks5Handshake::new(host, port, auth, dns, resolved_addr);
     let protocol = machine.protocol();
@@ -316,10 +324,11 @@ where
                     }
                     .into());
                 }
-                let n = read_into_slice(stream, protocol, &mut read_buf[..cap]).await?;
-                if n == 0 {
+                let ReadStatus::Bytes(n) =
+                    read_into_slice(stream, protocol, &mut read_buf[..cap]).await?
+                else {
                     return Err(machine.on_eof().into());
-                }
+                };
                 let consumed = machine.feed(&read_buf[..n])?;
                 if consumed != n {
                     return Err(ProxyError::Internal {
@@ -346,9 +355,9 @@ pub(crate) mod fuzz_harness {
     use std::task::{Context, Poll, Waker};
 
     use http::{HeaderName, HeaderValue};
-    use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 
     use crate::AioductError;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
     use crate::proxy::connect_proto::{
         ConnectAction, ConnectHandshake, MAX_CONNECT_RESPONSE_HEAD, ParsedConnectResponse,
     };
@@ -395,90 +404,87 @@ pub(crate) mod fuzz_harness {
         }
     }
 
-    impl Read for FuzzAsyncStream {
+    impl PollRead for FuzzAsyncStream {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             cx: &mut Context<'_>,
-            mut buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            let step = this.read_polls;
-            this.read_polls += 1;
-            if step < 16 && (this.pending_read_mask & (1u16 << step)) != 0 {
-                this.pending_read_mask &= !(1u16 << step);
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
+            let step = self.read_polls;
+            self.read_polls += 1;
+            if step < 16 && (self.pending_read_mask & (1u16 << step)) != 0 {
+                self.pending_read_mask &= !(1u16 << step);
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            if let Some((at, kind)) = this.read_err_at
-                && this.read_pos >= at
+            if let Some((at, kind)) = self.read_err_at
+                && self.read_pos >= at
             {
                 return Poll::Ready(Err(io::Error::new(kind, "fuzz read fault")));
             }
-            let rem = &this.read_bytes[this.read_pos..];
-            if rem.is_empty() || buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
+            let rem = &self.read_bytes[self.read_pos..];
+            if rem.is_empty() {
+                return Poll::Ready(Ok(ReadStatus::Eof));
             }
-            let cap = if this.read_chunk_cap == 0 {
-                rem.len()
-            } else {
-                this.read_chunk_cap
+            let cap = match self.read_chunk_cap {
+                0 => rem.len(),
+                c => c,
             };
-            let n = rem.len().min(buf.remaining()).min(cap);
-            buf.put_slice(&rem[..n]);
-            this.read_pos += n;
-            Poll::Ready(Ok(()))
+            let n = rem.len().min(buf.len()).min(cap);
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.read_pos += n;
+            Poll::Ready(Ok(ReadStatus::Bytes(n)))
         }
     }
 
-    impl Write for FuzzAsyncStream {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            let this = self.get_mut();
-            let step = this.write_polls;
-            this.write_polls += 1;
-            if step < 16 && (this.pending_write_mask & (1u16 << step)) != 0 {
-                this.pending_write_mask &= !(1u16 << step);
+    impl PollWrite for FuzzAsyncStream {
+        fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let step = self.write_polls;
+            self.write_polls += 1;
+            if step < 16 && (self.pending_write_mask & (1u16 << step)) != 0 {
+                self.pending_write_mask &= !(1u16 << step);
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            let written_len = this.written.borrow().len();
-            if let Some((at, kind)) = this.write_err_at
+            let written_len = self.written.borrow().len();
+            if let Some((at, kind)) = self.write_err_at
                 && written_len >= at
             {
                 return Poll::Ready(Err(io::Error::new(kind, "fuzz write fault")));
             }
-            if let Some(at) = this.write_zero_at
+            if let Some(at) = self.write_zero_at
                 && written_len >= at
             {
                 return Poll::Ready(Ok(0));
             }
-            let cap = if this.write_chunk_cap == 0 {
-                buf.len()
-            } else {
-                this.write_chunk_cap
+            let cap = match self.write_chunk_cap {
+                0 => buf.len(),
+                c => c,
             };
             let n = buf.len().min(cap);
-            this.written.borrow_mut().extend_from_slice(&buf[..n]);
+            self.written.borrow_mut().extend_from_slice(&buf[..n]);
             Poll::Ready(Ok(n))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            if this.pending_flush {
-                this.pending_flush = false;
+        fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.pending_flush {
+                self.pending_flush = false;
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            if let Some(kind) = this.flush_err {
+            if let Some(kind) = self.flush_err {
                 return Poll::Ready(Err(io::Error::new(kind, "fuzz flush fault")));
             }
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -746,23 +752,25 @@ pub(crate) mod fuzz_harness {
             let drain_bound = server_bytes.len().saturating_add(64);
             let mut saw_eof = false;
             for _ in 0..drain_bound {
-                let mut rbuf = ReadBuf::new(&mut chunk);
-                match Pin::new(&mut wrapped).poll_read(&mut cx, rbuf.unfilled()) {
+                match wrapped.poll_read(&mut cx, &mut chunk) {
                     Poll::Pending => continue,
                     Poll::Ready(res) => {
                         assert!(
                             res.is_ok(),
                             "unexpected I/O error draining PrefixedIo: {res:?}"
                         );
-                        if res.is_err() {
+                        let Ok(status) = res else {
                             return;
+                        };
+                        match status {
+                            ReadStatus::Eof => {
+                                saw_eof = true;
+                                break;
+                            }
+                            ReadStatus::Bytes(n) => {
+                                drained.extend_from_slice(&chunk[..n]);
+                            }
                         }
-                        let filled = rbuf.filled();
-                        if filled.is_empty() {
-                            saw_eof = true;
-                            break;
-                        }
-                        drained.extend_from_slice(filled);
                     }
                 }
             }
@@ -1105,7 +1113,7 @@ pub(crate) mod fuzz_harness {
 mod tests {
     use std::cell::Cell;
     use std::future::Future;
-    use std::pin::{Pin, pin};
+    use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
     use super::*;
@@ -1152,78 +1160,78 @@ mod tests {
         }
     }
 
-    impl Read for MockStream {
+    impl PollRead for MockStream {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            mut buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            if this.require_flush_before_read {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
+            if self.require_flush_before_read {
                 assert!(
-                    this.flushed_since_last_write.get(),
+                    self.flushed_since_last_write.get(),
                     "poll_flush must be called before poll_read"
                 );
             }
-            if let Some(err) = this.read_err.take() {
+            if let Some(err) = self.read_err.take() {
                 return Poll::Ready(Err(err));
             }
-            let rem = &this.read_bytes[this.read_pos..];
-            let cap = if this.read_chunk_cap == 0 {
-                rem.len()
-            } else {
-                this.read_chunk_cap
+            let rem = &self.read_bytes[self.read_pos..];
+            if rem.is_empty() {
+                return Poll::Ready(Ok(ReadStatus::Eof));
+            }
+            let cap = match self.read_chunk_cap {
+                0 => rem.len(),
+                c => c,
             };
-            let n = rem.len().min(buf.remaining()).min(cap);
-            buf.put_slice(&rem[..n]);
-            this.read_pos += n;
-            Poll::Ready(Ok(()))
+            let n = rem.len().min(buf.len()).min(cap);
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.read_pos += n;
+            Poll::Ready(Ok(ReadStatus::Bytes(n)))
         }
     }
 
-    impl Write for MockStream {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            let this = self.get_mut();
-            if let Some(err) = this.write_err.take() {
-                return Poll::Ready(Err(err));
-            }
-            if this.write_zero {
+    impl PollWrite for MockStream {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            this.flushed_since_last_write.set(false);
-            this.written.extend_from_slice(buf);
+            if let Some(err) = self.write_err.take() {
+                return Poll::Ready(Err(err));
+            }
+            if self.write_zero {
+                return Poll::Ready(Ok(0));
+            }
+            self.flushed_since_last_write.set(false);
+            self.written.extend_from_slice(buf);
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            if let Some(err) = this.flush_err.take() {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if let Some(err) = self.flush_err.take() {
                 return Poll::Ready(Err(err));
             }
-            this.flushes += 1;
-            this.flushed_since_last_write.set(true);
+            self.flushes += 1;
+            self.flushed_since_last_write.set(true);
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.get_mut().shutdown_calls += 1;
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shutdown_calls += 1;
             Poll::Ready(Ok(()))
         }
 
         fn poll_write_vectored(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
             bufs: &[IoSlice<'_>],
         ) -> Poll<io::Result<usize>> {
-            let this = self.get_mut();
-            this.vectored_calls += 1;
+            self.vectored_calls += 1;
             let mut total = 0;
             for slice in bufs {
-                this.written.extend_from_slice(slice);
+                self.written.extend_from_slice(slice);
                 total += slice.len();
             }
             Poll::Ready(Ok(total))
@@ -1252,62 +1260,53 @@ mod tests {
 
         let mut cx = Context::from_waker(Waker::noop());
 
-        // Zero-capacity read must not lose prefix bytes.
+        // Zero-capacity read must reject with InvalidInput without losing prefix bytes.
         let mut empty = [];
-        let mut rbuf = ReadBuf::new(&mut empty);
         assert!(matches!(
-            Pin::new(&mut io).poll_read(&mut cx, rbuf.unfilled()),
-            Poll::Ready(Ok(()))
+            io.poll_read(&mut cx, &mut empty),
+            Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::InvalidInput
         ));
         assert_eq!(io.buffered_len(), 4);
 
         // Partial read consumes only prefix slice.
         let mut two = [0u8; 2];
-        let mut rbuf = ReadBuf::new(&mut two);
         assert!(matches!(
-            Pin::new(&mut io).poll_read(&mut cx, rbuf.unfilled()),
-            Poll::Ready(Ok(()))
+            io.poll_read(&mut cx, &mut two),
+            Poll::Ready(Ok(ReadStatus::Bytes(2)))
         ));
-        assert_eq!(rbuf.filled(), b"HE");
+        assert_eq!(&two, b"HE");
         assert_eq!(io.buffered_len(), 2);
 
         // Reading remaining prefix clears it immediately.
         let mut four = [0u8; 4];
-        let mut rbuf = ReadBuf::new(&mut four);
         assert!(matches!(
-            Pin::new(&mut io).poll_read(&mut cx, rbuf.unfilled()),
-            Poll::Ready(Ok(()))
+            io.poll_read(&mut cx, &mut four),
+            Poll::Ready(Ok(ReadStatus::Bytes(2)))
         ));
-        assert_eq!(rbuf.filled(), b"AD");
+        assert_eq!(&four[..2], b"AD");
         assert_eq!(io.buffered_len(), 0);
 
-        // Next read delegates to inner stream.
+        // Next read delegates to inner stream, followed by EOF.
         let mut rest = [0u8; 8];
-        let mut rbuf = ReadBuf::new(&mut rest);
         assert!(matches!(
-            Pin::new(&mut io).poll_read(&mut cx, rbuf.unfilled()),
-            Poll::Ready(Ok(()))
+            io.poll_read(&mut cx, &mut rest),
+            Poll::Ready(Ok(ReadStatus::Bytes(5)))
         ));
-        assert_eq!(rbuf.filled(), b"-TAIL");
+        assert_eq!(&rest[..5], b"-TAIL");
+        assert!(matches!(
+            io.poll_read(&mut cx, &mut rest),
+            Poll::Ready(Ok(ReadStatus::Eof))
+        ));
 
         // Write, vectored write, flush, and shutdown all forward cleanly.
-        assert!(matches!(
-            Pin::new(&mut io).poll_write(&mut cx, b"A"),
-            Poll::Ready(Ok(1))
-        ));
+        assert!(matches!(io.poll_write(&mut cx, b"A"), Poll::Ready(Ok(1))));
         let slices = [IoSlice::new(b"BC"), IoSlice::new(b"D")];
         assert!(matches!(
-            Pin::new(&mut io).poll_write_vectored(&mut cx, &slices),
+            io.poll_write_vectored(&mut cx, &slices),
             Poll::Ready(Ok(3))
         ));
-        assert!(matches!(
-            Pin::new(&mut io).poll_flush(&mut cx),
-            Poll::Ready(Ok(()))
-        ));
-        assert!(matches!(
-            Pin::new(&mut io).poll_shutdown(&mut cx),
-            Poll::Ready(Ok(()))
-        ));
+        assert!(matches!(io.poll_flush(&mut cx), Poll::Ready(Ok(()))));
+        assert!(matches!(io.poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
 
         let inner = io.into_inner();
         assert_eq!(inner.written, b"ABCD");

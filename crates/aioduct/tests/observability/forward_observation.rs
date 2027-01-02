@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aioduct::runtime::tokio_rt::{TcpConnector, TokioIo, TokioRuntime};
+use aioduct::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 use aioduct::{
     HttpEngine, Interest, NoopConnectionObservation, Observer, RequestFinish, RequestFinishReason,
     RequestInfo, RequestObservation, ResponseBodyEvent, ResponseHeaders,
 };
+use aioduct_test_server::TokioIo;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1;

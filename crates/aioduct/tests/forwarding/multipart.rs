@@ -326,7 +326,7 @@ async fn start_identified_http1_multipart_upstream(
             let (stream, _) = listener.accept().await.unwrap();
             let connection_id = counter2.inc_connections() + 1;
             let request_counter = counter2.clone();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = aioduct_test_server::TokioIo::new(stream);
             tokio::spawn(async move {
                 let _ = server_http1::Builder::new()
                     .serve_connection(
@@ -362,7 +362,7 @@ async fn start_identified_h2c_multipart_upstream(
             let (stream, _) = listener.accept().await.unwrap();
             let connection_id = counter2.inc_connections() + 1;
             let request_counter = counter2.clone();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = aioduct_test_server::TokioIo::new(stream);
             tokio::spawn(async move {
                 let _ = server_http2::Builder::new(TokioExec)
                     .serve_connection(
@@ -421,7 +421,7 @@ async fn start_identified_tls_h2_multipart_upstream(
                     Ok(stream) => stream,
                     Err(_) => return,
                 };
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                let io = aioduct_test_server::TokioIo::new(tls_stream);
                 let _ = server_http2::Builder::new(TokioExec)
                     .serve_connection(
                         io,
@@ -450,7 +450,7 @@ async fn start_http_multipart_upstream(marker: &'static str) -> SocketAddr {
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = aioduct_test_server::TokioIo::new(stream);
             tokio::spawn(async move {
                 let _ = server_http1::Builder::new()
                     .serve_connection(
@@ -534,7 +534,7 @@ async fn start_http1_stale_multipart_upstream(
                     return;
                 }
 
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let _ = server_http1::Builder::new()
                     .serve_connection(
                         io,
@@ -595,7 +595,7 @@ async fn start_tls_h2_goaway_multipart_upstream(
                     Ok(stream) => stream,
                     Err(_) => return,
                 };
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                let io = aioduct_test_server::TokioIo::new(tls_stream);
 
                 if connection_id == 1 {
                     let (warm_seen_tx, mut warm_seen_rx) = tokio::sync::oneshot::channel();
@@ -852,7 +852,7 @@ async fn start_forwarding_broker_with_protocol(
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = aioduct_test_server::TokioIo::new(stream);
             let client = client.clone();
             let upstream = upstream.clone();
             tokio::spawn(async move {

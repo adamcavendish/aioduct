@@ -2,6 +2,7 @@ use super::*;
 use crate::body::BoxBodyLocal;
 use crate::runtime::CompioRuntime;
 use crate::runtime::compio_rt::CompioIo;
+use crate::runtime::hyper_io::HyperIo;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal};
 
 async fn make_h1_conn() -> PooledConnection<BoxBodyLocal> {
@@ -29,7 +30,7 @@ async fn make_h1_conn() -> PooledConnection<BoxBodyLocal> {
     })
     .detach();
 
-    let io = CompioIo::new(client_tcp);
+    let io = HyperIo::new(CompioIo::new(client_tcp));
     let (sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .expect("h1 handshake should succeed");

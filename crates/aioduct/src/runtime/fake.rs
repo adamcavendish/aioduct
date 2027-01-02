@@ -1052,33 +1052,33 @@ impl RuntimePoll for FakeRuntime {
     }
 }
 
-/// Zero-size `hyper::rt::{Read, Write}` stream used by [`NoopSendConnector`].
+/// Zero-size [`PollRead`](crate::io::PollRead) / [`PollWrite`](crate::io::PollWrite)
+/// stream used by [`NoopSendConnector`].
 pub(crate) struct NoopSendStream;
 
-impl hyper::rt::Read for NoopSendStream {
+impl crate::io::PollRead for NoopSendStream {
     fn poll_read(
-        self: Pin<&mut Self>,
+        &mut self,
         _cx: &mut Context<'_>,
-        _buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<crate::io::ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(crate::io::empty_read_buf_error()));
+        }
+        Poll::Ready(Ok(crate::io::ReadStatus::Eof))
     }
 }
 
-impl hyper::rt::Write for NoopSendStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
+impl crate::io::PollWrite for NoopSendStream {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }

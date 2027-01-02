@@ -46,7 +46,7 @@ async fn test_https_no_alpn_server() {
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                    let io = aioduct_test_server::TokioIo::new(tls_stream);
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
                             io,

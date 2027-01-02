@@ -9,11 +9,12 @@ use aioduct::__fuzz::pool::FuzzActiveStreamPermit;
 use aioduct::__fuzz::runtime::{FuzzCloseOnDrop, FuzzTaskGroup};
 use aioduct::__fuzz::upgrade::{
     FuzzPendingUpgrade, LocalH1Handoff, ManagedIo, active_claims_for_fuzz,
-    attach_pending_upgrade_send, channel_new_for_test, local_buffered_io_new, local_upgrade_claim,
-    raw_upgraded_from_managed, raw_upgraded_local_new, upgraded_from_parts,
+    attach_pending_upgrade_send, channel_new_for_test, hyper_io_new, local_buffered_io_new,
+    local_upgrade_claim, raw_upgraded_from_managed, raw_upgraded_local_new, upgraded_from_parts,
 };
 use aioduct::error::AioductError;
-use aioduct::mode::{ExecutionMode, SendMode};
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
+use aioduct::mode::ExecutionMode;
 use aioduct::observer::{ChannelHandoffMode, Interest};
 use aioduct::upgrade::{RawUpgraded, Upgraded};
 use bytes::Bytes;
@@ -285,17 +286,9 @@ fn make_h1_local_deliver_fut(
         response_bytes.extend_from_slice(&live);
     }
     let h1_mock = MockIo::from_bytes(&[], 0);
-    let parts = run_h1_without_shutdown(&h1_mock, &response_bytes)?;
-    Some(Box::pin(handoff.deliver(parts)))
-}
-
-fn run_h1_without_shutdown(
-    h1_mock: &MockIo,
-    response_bytes: &[u8],
-) -> Option<hyper::client::conn::http1::Parts<MockIoHandle>> {
     let mut cx = Context::from_waker(Waker::noop());
     let mut hs = pin!(hyper::client::conn::http1::handshake::<_, EmptyBody>(
-        h1_mock.handle()
+        hyper_io_new(h1_mock.handle())
     ));
     let Poll::Ready(Ok((mut sender, conn))) = hs.as_mut().poll(&mut cx) else {
         return None;
@@ -325,7 +318,7 @@ fn run_h1_without_shutdown(
         conn_done = true;
         parts = p.ok();
     }
-    h1_mock.push_read(response_bytes);
+    h1_mock.push_read(&response_bytes);
     for _ in 0..8 {
         if !conn_done && let Poll::Ready(p) = conn_fut.as_mut().poll(&mut cx) {
             conn_done = true;
@@ -341,7 +334,8 @@ fn run_h1_without_shutdown(
             break;
         }
     }
-    got_101.then_some(parts).flatten()
+    let parts = got_101.then_some(parts).flatten()?;
+    Some(Box::pin(handoff.deliver(parts)))
 }
 
 // ── Track 1: driver.rs, mod.rs, and drop-order guarantees ────────────────────
@@ -382,36 +376,34 @@ impl Drop for DropProbeIo {
     }
 }
 
-impl hyper::rt::Read for DropProbeIo {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.prefix_pending && buf.remaining() > 0 {
+impl PollRead for DropProbeIo {
+    fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PollRead::poll_read requires a non-empty buffer",
+            )));
+        }
+        if self.prefix_pending {
             self.prefix_pending = false;
-            buf.put_slice(b"!");
-            return Poll::Ready(Ok(()));
+            buf[0] = b'!';
+            return Poll::Ready(Ok(ReadStatus::Bytes(1)));
         }
         self.read_done = true;
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(ReadStatus::Eof))
     }
 }
 
-impl hyper::rt::Write for DropProbeIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for DropProbeIo {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.write_done = true;
         Poll::Ready(Ok(()))
     }
@@ -459,17 +451,12 @@ pub(crate) fn run_driver_and_drop_order_sequence(scenario: &FuzzDriverScenario) 
                 if *end_both_directions {
                     let mut out = [0u8; 64];
                     for _ in 0..16 {
-                        let mut hbuf = hyper::rt::ReadBuf::new(&mut out);
-                        let _ = hyper::rt::Read::poll_read(
-                            Pin::new(&mut upgraded),
-                            &mut cx,
-                            hbuf.unfilled(),
-                        );
-                        if hbuf.filled().is_empty() {
-                            break;
+                        match PollRead::poll_read(&mut upgraded, &mut cx, &mut out) {
+                            Poll::Ready(Ok(ReadStatus::Bytes(_))) => {}
+                            _ => break,
                         }
                     }
-                    let _ = hyper::rt::Write::poll_shutdown(Pin::new(&mut upgraded), &mut cx);
+                    let _ = PollWrite::poll_shutdown(&mut upgraded, &mut cx);
                 }
                 if *into_inner {
                     let raw = upgraded.into_inner();
@@ -660,6 +647,61 @@ pub(crate) fn run_driver_and_drop_order_sequence(scenario: &FuzzDriverScenario) 
     clear_send_tasks();
 }
 
+enum UpgradedHandle<M: ExecutionMode> {
+    Upgraded(Upgraded<M>),
+    Raw(RawUpgraded<M>),
+}
+
+impl<M: ExecutionMode> PollRead for UpgradedHandle<M> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        match self {
+            Self::Upgraded(u) => u.poll_read(cx, buf),
+            Self::Raw(r) => r.poll_read(cx, buf),
+        }
+    }
+}
+
+impl<M: ExecutionMode> PollWrite for UpgradedHandle<M> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match self {
+            Self::Upgraded(u) => u.poll_write(cx, buf),
+            Self::Raw(r) => r.poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self {
+            Self::Upgraded(u) => u.poll_flush(cx),
+            Self::Raw(r) => r.poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self {
+            Self::Upgraded(u) => u.poll_shutdown(cx),
+            Self::Raw(r) => r.poll_shutdown(cx),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Upgraded(u) => u.is_write_vectored(),
+            Self::Raw(r) => r.is_write_vectored(),
+        }
+    }
+
+    fn poll_write_vectored(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self {
+            Self::Upgraded(u) => u.poll_write_vectored(cx, bufs),
+            Self::Raw(r) => r.poll_write_vectored(cx, bufs),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_h1_upgrade_case(
     local_mode: bool,
@@ -688,7 +730,7 @@ fn run_h1_upgrade_case(
     let group = FuzzTaskGroup::default();
     let mut cx = Context::from_waker(Waker::noop());
     let mut hs = pin!(hyper::client::conn::http1::handshake::<_, EmptyBody>(
-        mock.handle()
+        hyper_io_new(mock.handle())
     ));
     let Poll::Ready(Ok((mut sender, conn))) = hs.as_mut().poll(&mut cx) else {
         return;
@@ -791,58 +833,15 @@ fn run_h1_upgrade_case(
             &expected[..]
         };
         if let Some(u) = upgraded {
-            enum Handle<M: ExecutionMode> {
-                Upgraded(Upgraded<M>),
-                Raw(RawUpgraded<M>),
-            }
-            impl<M: ExecutionMode> hyper::rt::Read for Handle<M> {
-                fn poll_read(
-                    self: Pin<&mut Self>,
-                    cx: &mut Context<'_>,
-                    buf: hyper::rt::ReadBufCursor<'_>,
-                ) -> Poll<io::Result<()>> {
-                    match self.get_mut() {
-                        Self::Upgraded(u) => Pin::new(u).poll_read(cx, buf),
-                        Self::Raw(r) => Pin::new(r).poll_read(cx, buf),
-                    }
-                }
-            }
-            impl<M: ExecutionMode> hyper::rt::Write for Handle<M> {
-                fn poll_write(
-                    self: Pin<&mut Self>,
-                    cx: &mut Context<'_>,
-                    buf: &[u8],
-                ) -> Poll<io::Result<usize>> {
-                    match self.get_mut() {
-                        Self::Upgraded(u) => Pin::new(u).poll_write(cx, buf),
-                        Self::Raw(r) => Pin::new(r).poll_write(cx, buf),
-                    }
-                }
-                fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                    match self.get_mut() {
-                        Self::Upgraded(u) => Pin::new(u).poll_flush(cx),
-                        Self::Raw(r) => Pin::new(r).poll_flush(cx),
-                    }
-                }
-                fn poll_shutdown(
-                    self: Pin<&mut Self>,
-                    cx: &mut Context<'_>,
-                ) -> Poll<io::Result<()>> {
-                    match self.get_mut() {
-                        Self::Upgraded(u) => Pin::new(u).poll_shutdown(cx),
-                        Self::Raw(r) => Pin::new(r).poll_shutdown(cx),
-                    }
-                }
-            }
             drive_stream_ops(
-                Some(Handle::Upgraded(u)),
+                Some(UpgradedHandle::Upgraded(u)),
                 drv_opt,
                 Some(&group),
                 check_expected,
                 ops,
                 |h| match h {
-                    Handle::Upgraded(u) => Some(Handle::Raw(u.into_inner())),
-                    Handle::Raw(r) => Some(Handle::Raw(r)),
+                    UpgradedHandle::Upgraded(u) => Some(UpgradedHandle::Raw(u.into_inner())),
+                    UpgradedHandle::Raw(r) => Some(UpgradedHandle::Raw(r)),
                 },
             );
         } else {
@@ -921,58 +920,15 @@ fn run_h1_upgrade_case(
             &expected[..]
         };
         if let Some(u) = upgraded {
-            enum Handle {
-                Upgraded(Upgraded<SendMode>),
-                Raw(RawUpgraded<SendMode>),
-            }
-            impl hyper::rt::Read for Handle {
-                fn poll_read(
-                    self: Pin<&mut Self>,
-                    cx: &mut Context<'_>,
-                    buf: hyper::rt::ReadBufCursor<'_>,
-                ) -> Poll<io::Result<()>> {
-                    match self.get_mut() {
-                        Self::Upgraded(u) => Pin::new(u).poll_read(cx, buf),
-                        Self::Raw(r) => Pin::new(r).poll_read(cx, buf),
-                    }
-                }
-            }
-            impl hyper::rt::Write for Handle {
-                fn poll_write(
-                    self: Pin<&mut Self>,
-                    cx: &mut Context<'_>,
-                    buf: &[u8],
-                ) -> Poll<io::Result<usize>> {
-                    match self.get_mut() {
-                        Self::Upgraded(u) => Pin::new(u).poll_write(cx, buf),
-                        Self::Raw(r) => Pin::new(r).poll_write(cx, buf),
-                    }
-                }
-                fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                    match self.get_mut() {
-                        Self::Upgraded(u) => Pin::new(u).poll_flush(cx),
-                        Self::Raw(r) => Pin::new(r).poll_flush(cx),
-                    }
-                }
-                fn poll_shutdown(
-                    self: Pin<&mut Self>,
-                    cx: &mut Context<'_>,
-                ) -> Poll<io::Result<()>> {
-                    match self.get_mut() {
-                        Self::Upgraded(u) => Pin::new(u).poll_shutdown(cx),
-                        Self::Raw(r) => Pin::new(r).poll_shutdown(cx),
-                    }
-                }
-            }
             drive_stream_ops(
-                Some(Handle::Upgraded(u)),
+                Some(UpgradedHandle::Upgraded(u)),
                 drv_opt,
                 Some(&group),
                 check_expected,
                 ops,
                 |h| match h {
-                    Handle::Upgraded(u) => Some(Handle::Raw(u.into_inner())),
-                    Handle::Raw(r) => Some(Handle::Raw(r)),
+                    UpgradedHandle::Upgraded(u) => Some(UpgradedHandle::Raw(u.into_inner())),
+                    UpgradedHandle::Raw(r) => Some(UpgradedHandle::Raw(r)),
                 },
             );
         } else {

@@ -13,13 +13,13 @@ use bytes::Bytes;
 use futures_channel::oneshot;
 use http::{StatusCode, Uri, Version};
 use http_body::Body;
-use hyper::rt::{Read, Write};
 
 use crate::body::{BodyEnd, BodyObserver};
 use crate::error::AioductError;
 use crate::h2_proto::settings::LocalSettings;
 use crate::h2_transport::{FnNowH2Clock, H2Connection, H2UpgradeIo, handshake_with_clock_instance};
 use crate::http2::Protocol;
+use crate::io::{PollRead, PollWrite};
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
     ChannelIoEvent, Interest, RequestInfo, RequestObservationHandle, ResponseChannelHandoffEvent,
@@ -29,6 +29,7 @@ use crate::pool::fuzz_shim::FuzzActiveStreamPermit;
 use crate::response::{Response, ResponseBody};
 use crate::runtime::RuntimePoll;
 use crate::runtime::fuzz_shim::{FuzzCloseOnDrop, FuzzTaskGroup};
+use crate::runtime::hyper_io::{HyperIo, HyperUpgradedIo};
 
 use super::driver::PendingUpgradeSend;
 use super::{PendingUpgrade, RawUpgraded, Upgraded};
@@ -74,7 +75,7 @@ pub fn channel_new_for_test<T: FuzzChannelObserver>(observer: T) -> Channel {
 
 /// Opaque wrapper around `oneshot::Sender` for `PendingUpgradeSend::from_parts_for_test`.
 pub struct FuzzUpgradeSender(
-    #[allow(dead_code)] oneshot::Sender<Result<ManagedIo<hyper::upgrade::Upgraded>, hyper::Error>>,
+    #[allow(dead_code)] oneshot::Sender<Result<ManagedIo<HyperUpgradedIo>, hyper::Error>>,
 );
 
 /// Opaque wrapper around crate-private [`PendingUpgrade`].
@@ -150,7 +151,7 @@ where
     resp
 }
 
-pub fn local_buffered_io_new<T: Read + Write + Unpin + 'static>(
+pub fn local_buffered_io_new<T: PollRead + PollWrite + Unpin + 'static>(
     io: T,
     read_buf: Bytes,
 ) -> LocalBufferedIo {
@@ -161,7 +162,7 @@ pub fn raw_upgraded_from_managed(io: ManagedIo<LocalBufferedIo>) -> RawUpgraded<
     RawUpgraded::<LocalMode>::from_managed(io)
 }
 
-pub fn raw_upgraded_local_new<T: Read + Write + Unpin + 'static>(
+pub fn raw_upgraded_local_new<T: PollRead + PollWrite + Unpin + 'static>(
     io: T,
     read_buf: Bytes,
     close: Option<FuzzCloseOnDrop>,
@@ -169,6 +170,11 @@ pub fn raw_upgraded_local_new<T: Read + Write + Unpin + 'static>(
     let mut raw = RawUpgraded::<LocalMode>::new(io, read_buf);
     raw.close = close.map(FuzzCloseOnDrop::into_inner);
     raw
+}
+
+// TODO(#810): Remove once native `h1_transport` replaces `hyper::client::conn::http1`.
+pub fn hyper_io_new<T>(io: T) -> HyperIo<T> {
+    HyperIo::new(io)
 }
 
 pub fn upgraded_from_parts<M: ExecutionMode>(
@@ -209,7 +215,7 @@ pub fn h2_handshake_with_fn_now<S, B>(
     local: LocalSettings,
 ) -> (H2Connection<B>, Pin<Box<dyn Future<Output = ()> + 'static>>)
 where
-    S: Read + Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     B: Body + Unpin + 'static,
     B::Data: bytes::Buf,
     B::Error: crate::h2_transport::error::IntoH2BodyError,

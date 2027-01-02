@@ -21,7 +21,7 @@ async fn start_h1_connect_upstream() -> (SocketAddr, ReportReceiver<TunnelObserv
 
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+        let io = aioduct_test_server::TokioIo::new(stream);
         let _ = server_http1::Builder::new()
             .serve_connection(
                 io,

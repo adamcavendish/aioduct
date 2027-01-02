@@ -237,8 +237,9 @@ pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductErr
 ## Unsafe code
 
 - **Restrict `unsafe` to what safe Rust cannot express:** pin projection over
-  foreign I/O types, I/O adapters (`TokioIo`, `SmolIo`), and syscall / IOCP /
-  `io_uring` glue. Prefer `pin_project_lite` over manual pin projection.
+  foreign I/O types, quarantined temporary protocol bridges (e.g. `HyperIo`
+  until `#810`), and syscall / IOCP / `io_uring` glue. Prefer
+  `pin_project_lite` over manual pin projection.
 - **Document every `unsafe` block with a `// SAFETY:` comment** stating the
   invariant relied upon and why surrounding code upholds it.
 - **Verify `unsafe` changes with targeted tests and `just miri`** for covered

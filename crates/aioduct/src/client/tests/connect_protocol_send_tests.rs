@@ -2,7 +2,7 @@ mod send_tests {
     use aioduct_test_server::TokioIo;
 
     use crate::client::HttpEngineSend;
-    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector, DevTokioIo};
 
     /// Helper: build a `SendMode` `HttpEngine` with default settings.
     fn make_engine() -> HttpEngineSend<DevPollRuntime, DevTcpConnector> {
@@ -34,7 +34,7 @@ mod send_tests {
             }
         });
 
-        let io = TokioIo::new(client_io);
+        let io = DevTokioIo::new(client_io);
         let engine = make_engine();
         let result = engine.inner.connect_h1(io).await;
         assert!(result.is_ok());
@@ -65,7 +65,7 @@ mod send_tests {
                 .await;
         });
 
-        let io = TokioIo::new(client_io);
+        let io = DevTokioIo::new(client_io);
         let engine = make_engine();
         let result = engine.inner.connect_h2_prior_knowledge(io).await;
         assert!(result.is_ok());
@@ -90,7 +90,7 @@ mod send_tests {
             }
         });
 
-        let io = TokioIo::new(client_io);
+        let io = DevTokioIo::new(client_io);
         let engine = make_engine();
         let result = engine.inner.connect_plaintext_with_hint(io, false).await;
         assert!(result.is_ok());
@@ -113,7 +113,7 @@ mod send_tests {
             }
         });
 
-        let io = TokioIo::new(client_io);
+        let io = DevTokioIo::new(client_io);
         let engine = make_engine();
         let result = engine.inner.connect_plaintext_with_hint(io, false).await;
         assert!(result.is_ok());
@@ -143,7 +143,7 @@ mod send_tests {
                 .await;
         });
 
-        let io = TokioIo::new(client_io);
+        let io = DevTokioIo::new(client_io);
         let engine = make_engine();
         let result = engine.inner.connect_plaintext_with_hint(io, true).await;
         assert!(result.is_ok());
@@ -173,7 +173,7 @@ mod send_tests {
                 .await;
         });
 
-        let io = TokioIo::new(client_io);
+        let io = DevTokioIo::new(client_io);
         let engine = make_h2_engine();
         // http2_prior_knowledge = true means connect_plaintext should use h2
         let result = engine.inner.connect_plaintext_with_hint(io, true).await;
@@ -189,7 +189,7 @@ mod send_tests {
         // hyper's h1 handshake doesn't require server data.
         drop(server_io);
 
-        let io = TokioIo::new(client_io);
+        let io = DevTokioIo::new(client_io);
         let engine = make_engine();
         let result = engine.inner.connect_h1(io).await;
         // h1 handshake does not require server response — it just creates the sender
@@ -202,7 +202,7 @@ mod send_tests {
         // Drop server immediately — h2 handshake requires preface exchange
         drop(server_io);
 
-        let io = TokioIo::new(client_io);
+        let io = DevTokioIo::new(client_io);
         let engine = make_engine();
         let result = engine.inner.connect_h2_prior_knowledge(io).await;
         // h2 handshake needs server preface; will fail with closed connection
@@ -255,7 +255,7 @@ mod send_tests {
             }
         });
 
-        let io = TokioIo::new(client_io);
+        let io = DevTokioIo::new(client_io);
         let engine = make_engine();
         // connect_plaintext with default engine (no http2_prior_knowledge) should use H1
         let result = engine.inner.connect_plaintext_with_hint(io, false).await;

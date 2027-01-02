@@ -72,7 +72,7 @@ and protocol boundaries.
 
 hyper 1.x provides raw connection-level primitives. hyper-util wraps them in a legacy `Client` that mimics hyper 0.x behavior. aioduct skips hyper-util entirely and implements:
 
-- **I/O adapters** bridge Tokio, smol, and compio streams to `hyper::rt::Read` and `hyper::rt::Write`. Adapters that accept a mutable byte slice initialize the unfilled region before reading.
+- **I/O adapters** bridge Tokio, smol, and compio streams to aioduct's own zero-`unsafe` `aioduct::io::{PollRead, PollWrite}` traits operating on initialized `&mut [u8]` slices with explicit `ReadStatus::{Bytes(usize), Eof}` EOF semantics.
 - **Runtime-agnostic Sans-IO HTTP/2 engine**: `h2_proto` (pure Sans-IO HPACK RFC 7541, frames, flow control, RFC 9113 / RFC 8441 client state machine) paired with `h2_transport` (single-task, zero-`unsafe` driver spawned once per connection via `R::spawn_send` or `R::spawn_local`, with zero `h2` crate dependency and exact `GOAWAY last_stream_id` visibility).
 - **Pure Sans-IO HTTP/3 engine and thin QUIC driver**: `h3_proto` (zero-`unsafe` RFC 9000 varint, RFC 9114 framing/control/stream state machines, RFC 9204 static-table QPACK reusing the shared RFC 7541 Huffman codec) paired with `h3_transport` and aioduct's own `quic` async driver directly over `quinn-proto` + `quinn-udp` (zero runtime `quinn` or `h3` crate dependency, `aioduct`-owned UDP socket traits, and exact `GOAWAY last_stream_id` replay visibility).
 

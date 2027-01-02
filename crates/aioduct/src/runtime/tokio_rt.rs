@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
-use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 use tokio::runtime::Handle;
 
@@ -18,6 +17,10 @@ use super::{
     ResolveRequest, RuntimeCompletion, RuntimePoll, TransportLifetime,
 };
 use crate::core::time::MonoTime;
+use crate::io::{
+    PollRead, PollWrite, ReadStatus, empty_read_buf_error, poll_retry_interrupted,
+    read_status_from_len, total_io_slice_len, validate_write_len,
+};
 
 /// Tokio async runtime implementation.
 ///
@@ -429,14 +432,12 @@ impl Future for TokioSleep {
     }
 }
 
-// -- TokioIo: bridges tokio::io::{AsyncRead, AsyncWrite} to hyper::rt::{Read, Write} --
+// -- TokioIo: bridges tokio::io::{AsyncRead, AsyncWrite} to aioduct::io::{PollRead, PollWrite} --
 
-pin_project! {
-    /// Adapter bridging tokio's `AsyncRead`/`AsyncWrite` to hyper's `Read`/`Write`.
-    pub struct TokioIo<T> {
-        #[pin]
-        inner: T,
-    }
+/// Adapter bridging Tokio's `AsyncRead`/`AsyncWrite` to
+/// [`PollRead`] and [`PollWrite`].
+pub struct TokioIo<T> {
+    inner: T,
 }
 
 impl<T> TokioIo<T> {
@@ -456,57 +457,73 @@ impl<T> TokioIo<T> {
     }
 }
 
-impl<T> Read for TokioIo<T>
+impl<T> PollRead for TokioIo<T>
 where
-    T: tokio::io::AsyncRead,
+    T: tokio::io::AsyncRead + Unpin,
 {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        // SAFETY: Tokio borrows only the unfilled tail and preserves initialized bytes.
-        let n = unsafe {
-            let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
-            match tokio::io::AsyncRead::poll_read(self.project().inner, cx, &mut tbuf) {
-                Poll::Ready(Ok(())) => tbuf.filled().len(),
-                other => return other,
-            }
-        };
-        // SAFETY: n is the initialized prefix reported by that same Tokio buffer.
-        unsafe {
-            buf.advance(n);
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
         }
-        Poll::Ready(Ok(()))
+        let cap = buf.len();
+        match poll_retry_interrupted(|| {
+            let mut tbuf = tokio::io::ReadBuf::new(buf);
+            match tokio::io::AsyncRead::poll_read(Pin::new(&mut self.inner), cx, &mut tbuf) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(tbuf.filled().len())),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            }
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(read_status_from_len(n, cap)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
-impl<T> Write for TokioIo<T>
+impl<T> PollWrite for TokioIo<T>
 where
-    T: tokio::io::AsyncWrite,
+    T: tokio::io::AsyncWrite + Unpin,
 {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        tokio::io::AsyncWrite::poll_write(self.project().inner, cx, buf)
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match poll_retry_interrupted(|| {
+            tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, buf)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, buf.len())),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        tokio::io::AsyncWrite::poll_flush(self.project().inner, cx)
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        tokio::io::AsyncWrite::poll_shutdown(self.project().inner, cx)
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| {
+            tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.inner), cx)
+        })
     }
 
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        &mut self,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        tokio::io::AsyncWrite::poll_write_vectored(self.project().inner, cx, bufs)
+        let offered = total_io_slice_len(bufs);
+        if offered == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        match poll_retry_interrupted(|| {
+            tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.inner), cx, bufs)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, offered)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -696,7 +713,7 @@ mod tests {
             .connect(addr, crate::runtime::transport::test_lifetime())
             .await
             .unwrap();
-        assert!(Write::is_write_vectored(&stream));
+        assert!(PollWrite::is_write_vectored(&stream));
     }
 
     // ── ConnectorSend & SocketConfig & Resolver trait tests ────────────────
@@ -860,23 +877,18 @@ mod tests {
     // ── TokioIo read/write edge cases ──────────────────────────────────
 
     #[tokio::test]
-    async fn tokio_io_read_eof_returns_zero_advance() {
+    async fn tokio_io_read_eof_and_empty_buf_contract() {
         use std::future::poll_fn;
         let (client, server) = tokio::io::duplex(1024);
         drop(server); // immediately close the write end
 
         let mut io = TokioIo::new(client);
-        let mut buf = [0u8; 64];
-        let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
+        let err = poll_fn(|cx| io.poll_read(cx, &mut [])).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        poll_fn(|cx| Pin::new(&mut io).poll_read(cx, read_buf.unfilled()))
-            .await
-            .unwrap();
-        assert_eq!(
-            read_buf.filled().len(),
-            0,
-            "EOF should produce 0 filled bytes"
-        );
+        let mut buf = [0u8; 64];
+        let status = poll_fn(|cx| io.poll_read(cx, &mut buf)).await.unwrap();
+        assert_eq!(status, ReadStatus::Eof);
     }
 
     #[tokio::test]
@@ -887,15 +899,13 @@ mod tests {
         let (client, mut server) = tokio::io::duplex(1024);
         let mut io = TokioIo::new(client);
 
+        assert_eq!(poll_fn(|cx| io.poll_write(cx, &[])).await.unwrap(), 0);
+
         let data = b"tokio io test";
-        let n = poll_fn(|cx| Pin::new(&mut io).poll_write(cx, data))
-            .await
-            .unwrap();
+        let n = poll_fn(|cx| io.poll_write(cx, data)).await.unwrap();
         assert_eq!(n, data.len());
 
-        poll_fn(|cx| Pin::new(&mut io).poll_flush(cx))
-            .await
-            .unwrap();
+        poll_fn(|cx| io.poll_flush(cx)).await.unwrap();
 
         let mut buf = vec![0u8; data.len()];
         server.read_exact(&mut buf).await.unwrap();
@@ -910,9 +920,7 @@ mod tests {
         let (client, mut server) = tokio::io::duplex(1024);
         let mut io = TokioIo::new(client);
 
-        poll_fn(|cx| Pin::new(&mut io).poll_shutdown(cx))
-            .await
-            .unwrap();
+        poll_fn(|cx| io.poll_shutdown(cx)).await.unwrap();
 
         // Server should see EOF
         let mut buf = [0u8; 1];

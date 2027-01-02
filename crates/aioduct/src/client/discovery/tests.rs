@@ -1034,13 +1034,11 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
 
 #[test]
 fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_back_on_os_error() {
-    use std::pin::Pin;
     use std::task::{Context, Poll};
-
-    use hyper::rt::{Read, ReadBufCursor, Write};
 
     use crate::client::HttpEngineBuilder;
     use crate::core::entropy::SplitMix64;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
     use crate::mode::{EngineMode, LocalMode, SendMode};
     use crate::observer::NoopObserver;
     use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
@@ -1059,30 +1057,29 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
         }
     }
 
-    impl Read for UnusedStream {
+    impl PollRead for UnusedStream {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _: &mut Context<'_>,
-            _: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
+            Poll::Ready(Ok(ReadStatus::Eof))
         }
     }
 
-    impl Write for UnusedStream {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for UnusedStream {
+        fn poll_write(&mut self, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -1193,12 +1190,10 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
 
 #[test]
 fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() {
-    use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    use hyper::rt::{Read, ReadBufCursor, Write};
-
     use crate::client::HttpEngineBuilder;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
     use crate::mode::{EngineMode, LocalMode, SendMode};
     use crate::observer::NoopObserver;
     use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
@@ -1218,30 +1213,29 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
         }
     }
 
-    impl Read for UnusedStream {
+    impl PollRead for UnusedStream {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _: &mut Context<'_>,
-            _: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
+            Poll::Ready(Ok(ReadStatus::Eof))
         }
     }
 
-    impl Write for UnusedStream {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for UnusedStream {
+        fn poll_write(&mut self, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }

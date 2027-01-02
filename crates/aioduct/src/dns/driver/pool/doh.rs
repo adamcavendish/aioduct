@@ -130,6 +130,8 @@ use crate::error::AioductError;
 ))]
 use crate::h2_transport::H2Control;
 use crate::h2_transport::{FnNowH2Clock, H2Connection, H2Driver, H2SendOutcome};
+use crate::io::{PollRead, PollWrite};
+use crate::runtime::hyper_io::HyperIo;
 
 /// Multiplexed HTTP/2 connection flow-control window (1 MiB) so up to 16
 /// concurrent full-size DNS replies never stall on connection-level credit
@@ -420,7 +422,7 @@ pub(super) async fn handshake_pooled_h2<S, T, Evict>(
     on_evict: Evict,
 ) -> Result<(PooledH2Handle, impl Future<Output = ()> + 'static), DnsError>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     Evict: FnOnce(u64) + 'static,
 {
@@ -476,7 +478,7 @@ where
 ))]
 struct H2DriverRuntime<S, T, Evict>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     Evict: FnOnce(u64) + 'static,
 {
@@ -497,7 +499,7 @@ where
 ))]
 impl<S, T, Evict> H2DriverRuntime<S, T, Evict>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     Evict: FnOnce(u64) + 'static,
 {
@@ -528,7 +530,7 @@ fn run_h2_driver<S, T, Evict>(
     on_evict: Evict,
 ) -> impl Future<Output = ()>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     Evict: FnOnce(u64) + 'static,
 {
@@ -771,16 +773,18 @@ pub(super) async fn send_doh_h2_request_with_guard<T: DnsTransport>(
 /// spawning any background task.
 pub(super) struct IdleH1Conn<S>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
-    conn: Pin<Box<hyper::client::conn::http1::Connection<S, Full<Bytes>>>>,
+    // TODO(#810): Remove HyperIo wrapper once native h1_transport replaces
+    // hyper::client::conn::http1.
+    conn: Pin<Box<hyper::client::conn::http1::Connection<HyperIo<S>, Full<Bytes>>>>,
     last_used: MonoTime,
 }
 
 impl<S> IdleH1Conn<S>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     pub(super) fn is_expired(&self, now: MonoTime, idle_timeout: Duration) -> bool {
         !is_idle_fresh(self.last_used, now, idle_timeout)
@@ -795,13 +799,15 @@ where
 /// Complete an HTTP/1.1 handshake over `tls_stream` for DoH keep-alive reuse.
 pub(super) async fn handshake_h1_conn<S, T>(tls_stream: S) -> Result<IdleH1Conn<S>, DnsError>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
 {
+    // TODO(#810): Remove HyperIo wrapper once native h1_transport replaces
+    // hyper::client::conn::http1.
     let (sender, conn) = hyper::client::conn::http1::Builder::new()
         .max_header_size(DOH_HTTP1_MAX_HEADER_BYTES)
         .max_buf_size(DOH_HTTP1_MAX_BUF_BYTES)
-        .handshake::<_, Full<Bytes>>(tls_stream)
+        .handshake::<_, Full<Bytes>>(HyperIo::new(tls_stream))
         .await
         .map_err(map_hyper_error)?;
     Ok(IdleH1Conn {
@@ -821,7 +827,7 @@ pub(super) async fn execute_doh_h1_reusable<S, T>(
     reuse: ConnReuse,
 ) -> DohSendOutcome<(DohExchangeReply, Option<IdleH1Conn<S>>)>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
 {
     let request = match build_doh_request(endpoint, DohHttpVersion::Http1, packet) {
@@ -927,7 +933,7 @@ where
 /// zero self-referential executor cycles.
 pub(super) struct IdleInlineH2Conn<S>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     sender: H2Connection<Full<Bytes>>,
     driver: H2Driver<FnNowH2Clock, S, Full<Bytes>>,
@@ -936,7 +942,7 @@ where
 
 impl<S> IdleInlineH2Conn<S>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     pub(super) fn is_usable(&self, now: MonoTime, idle_timeout: Duration) -> bool {
         !self.sender.is_closed() && is_idle_fresh(self.last_used, now, idle_timeout)
@@ -953,7 +959,7 @@ pub(super) async fn handshake_inline_h2<S, T>(
     tls_stream: S,
 ) -> Result<IdleInlineH2Conn<S>, DnsError>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
 {
     let (sender, mut driver) =
@@ -982,7 +988,7 @@ pub(super) async fn execute_doh_inline_h2_reusable<S, T>(
     reuse: ConnReuse,
 ) -> DohSendOutcome<(DohExchangeReply, Option<IdleInlineH2Conn<S>>)>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
 {
     let request = match build_doh_request(endpoint, DohHttpVersion::Http2, packet) {
@@ -1095,6 +1101,7 @@ pub(crate) mod fuzz_harness {
     use crate::dns::driver::pool::sync::ShutdownSignal;
     use crate::dns::driver::transport::DnsTransport;
     use crate::dns::proto::doh::MAX_DOH_RESPONSE_BYTES;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 
     const H2_CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     const H2_FRAME_DATA: u8 = 0x0;
@@ -1220,12 +1227,15 @@ pub(crate) mod fuzz_harness {
         }
     }
 
-    impl hyper::rt::Read for FuzzDuplex {
+    impl PollRead for FuzzDuplex {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            mut buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             let mut pipe = self.inner.s2c.lock();
             if pipe.read_interrupted_once {
                 pipe.read_interrupted_once = false;
@@ -1235,29 +1245,25 @@ pub(crate) mod fuzz_harness {
                 return Poll::Ready(Err(io::Error::new(kind, "fuzz read err")));
             }
             if !pipe.buf.is_empty() {
-                let max = buf.remaining().min(pipe.buf.len()).min(pipe.max_read_chunk);
-                let mut tmp = vec![0u8; max];
-                for slot in &mut tmp {
-                    if let Some(b) = pipe.buf.pop_front() {
-                        *slot = b;
-                    }
+                let cap = pipe.max_read_chunk.max(1).min(buf.len());
+                let max = pipe.buf.len().min(cap);
+                for (slot, b) in buf[..max].iter_mut().zip(pipe.buf.drain(..max)) {
+                    *slot = b;
                 }
-                buf.put_slice(&tmp);
-                return Poll::Ready(Ok(()));
+                Poll::Ready(Ok(ReadStatus::Bytes(max)))
+            } else if pipe.closed {
+                Poll::Ready(Ok(ReadStatus::Eof))
+            } else {
+                Poll::Pending
             }
-            if pipe.closed {
-                return Poll::Ready(Ok(()));
-            }
-            Poll::Pending
         }
     }
 
-    impl hyper::rt::Write for FuzzDuplex {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for FuzzDuplex {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
             let mut pipe = self.inner.c2s.lock();
             if pipe.write_pending_once {
                 pipe.write_pending_once = false;
@@ -1278,7 +1284,7 @@ pub(crate) mod fuzz_harness {
             Poll::Ready(Ok(n))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             let pipe = self.inner.c2s.lock();
             if let Some(kind) = pipe.write_error {
                 return Poll::Ready(Err(io::Error::new(kind, "fuzz flush err")));
@@ -1286,7 +1292,7 @@ pub(crate) mod fuzz_harness {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.inner.c2s.lock().closed = true;
             Poll::Ready(Ok(()))
         }
@@ -2285,7 +2291,6 @@ mod unit_tests {
     #[test]
     fn execute_doh_inline_h2_reusable_handles_goaway_reset_and_idle_eof() {
         use std::collections::VecDeque;
-        use std::pin::Pin;
         use std::task::{Context, Poll};
 
         use bytes::BytesMut;
@@ -2294,46 +2299,44 @@ mod unit_tests {
         use crate::dns::config::parse_doh_endpoint_url;
         use crate::dns::driver::transport::TestAsyncIoTransport;
         use crate::h2_proto::frame::{self, Reason};
+        use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 
         struct CannedStream {
             incoming: VecDeque<u8>,
             eof: bool,
         }
-        impl hyper::rt::Read for CannedStream {
+        impl PollRead for CannedStream {
             fn poll_read(
-                mut self: Pin<&mut Self>,
+                &mut self,
                 _cx: &mut Context<'_>,
-                mut buf: hyper::rt::ReadBufCursor<'_>,
-            ) -> Poll<io::Result<()>> {
+                buf: &mut [u8],
+            ) -> Poll<io::Result<ReadStatus>> {
+                if buf.is_empty() {
+                    return Poll::Ready(Err(empty_read_buf_error()));
+                }
                 if self.incoming.is_empty() {
                     if self.eof {
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(ReadStatus::Eof));
                     }
                     return Poll::Pending;
                 }
-                let take = self.incoming.len().min(buf.remaining());
-                let mut tmp = Vec::with_capacity(take);
-                for _ in 0..take {
+                let take = self.incoming.len().min(buf.len());
+                for slot in &mut buf[..take] {
                     if let Some(b) = self.incoming.pop_front() {
-                        tmp.push(b);
+                        *slot = b;
                     }
                 }
-                buf.put_slice(&tmp);
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(ReadStatus::Bytes(take)))
             }
         }
-        impl hyper::rt::Write for CannedStream {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
+        impl PollWrite for CannedStream {
+            fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
                 Poll::Ready(Ok(buf.len()))
             }
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
         }

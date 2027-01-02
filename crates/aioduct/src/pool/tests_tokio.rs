@@ -2,7 +2,7 @@ use aioduct_test_server::TokioIo;
 
 use super::*;
 use crate::body::BoxBodySend;
-use crate::runtime::test_runtime::DevPollRuntime;
+use crate::runtime::test_runtime::{DevPollRuntime, DevTokioIo};
 
 /// Helper: perform an HTTP/1.1 handshake over a duplex stream and return
 /// the resulting `PooledConnection`.
@@ -302,7 +302,7 @@ pub(super) async fn make_h2_conn() -> PooledConnection<BoxBodySend> {
             .await;
     });
 
-    let io = TokioIo::new(client_io);
+    let io = DevTokioIo::new(client_io);
     let (sender, conn) =
         crate::h2_transport::handshake::<DevPollRuntime, _, crate::pool::H2Body<BoxBodySend>>(
             io, None,
@@ -794,7 +794,7 @@ async fn make_h2_conn_with_shutdown() -> (
         }
     });
 
-    let io = TokioIo::new(client_io);
+    let io = DevTokioIo::new(client_io);
     let (sender, conn) =
         crate::h2_transport::handshake::<DevPollRuntime, _, crate::pool::H2Body<BoxBodySend>>(
             io, None,

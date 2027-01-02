@@ -6,9 +6,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use hyper::rt::{self, Read, Write};
-use pin_project_lite::pin_project;
-
 use super::system_resolver::{discover, finalize_resolved_addrs};
 use super::tcp_transport::TcpTransport;
 use super::{
@@ -16,6 +13,10 @@ use super::{
     ResolveRequest, RuntimeCompletion, RuntimePoll, TransportLifetime,
 };
 use crate::core::time::MonoTime;
+use crate::io::{
+    PollRead, PollWrite, ReadStatus, empty_read_buf_error, poll_retry_interrupted,
+    read_status_from_len, total_io_slice_len, validate_write_len,
+};
 
 /// Smol async runtime implementation.
 pub struct SmolRuntime;
@@ -215,14 +216,14 @@ async fn connect_tcp(
             .await?;
             std_stream.set_nonblocking(true)?;
             let smol_stream = smol::net::TcpStream::try_from(std_stream)?;
-            Ok(SmolIo::new(smol_stream))
+            Ok(SmolIo::new_vectored(smol_stream))
         }
         .await
     } else {
         let dial = async {
             let stream = smol::net::TcpStream::connect(addr).await?;
             stream.set_nodelay(true)?;
-            Ok(SmolIo::new(stream))
+            Ok(SmolIo::new_vectored(stream))
         };
         crate::timeout::race_deadline(dial, lifetime.close_requested())
             .await
@@ -317,20 +318,35 @@ impl Future for SmolSleep {
     }
 }
 
-// -- SmolIo: bridges futures-io AsyncRead/AsyncWrite to hyper::rt::Read/Write --
+// -- SmolIo: bridges futures-io AsyncRead/AsyncWrite to aioduct::io::{PollRead, PollWrite} --
 
-pin_project! {
-    /// Adapter bridging futures-io `AsyncRead`/`AsyncWrite` to hyper's `Read`/`Write`.
-    pub struct SmolIo<T> {
-        #[pin]
-        inner: T,
-    }
+/// Adapter bridging `futures-io` `AsyncRead`/`AsyncWrite` to
+/// [`PollRead`] and [`PollWrite`].
+pub struct SmolIo<T> {
+    inner: T,
+    vectored: bool,
 }
 
 impl<T> SmolIo<T> {
-    /// Wrap a futures-io type.
+    /// Wrap a `futures-io` stream.
+    ///
+    /// Reports [`PollWrite::is_write_vectored`] as `false` because
+    /// `futures_io::AsyncWrite` does not expose a runtime vectored-write
+    /// capability query.
     pub fn new(inner: T) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            vectored: false,
+        }
+    }
+
+    /// Wrap a `futures-io` stream known to support native vectored writes
+    /// (such as `smol::net::TcpStream`).
+    pub(crate) fn new_vectored(inner: T) -> Self {
+        Self {
+            inner,
+            vectored: true,
+        }
     }
 
     /// Get a reference to the inner I/O type.
@@ -344,51 +360,70 @@ impl<T> SmolIo<T> {
     }
 }
 
-impl<T> Read for SmolIo<T>
+impl<T> PollRead for SmolIo<T>
 where
-    T: futures_io::AsyncRead,
+    T: futures_io::AsyncRead + Unpin,
 {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        super::read_buf::poll_initialized(buf, |dst| {
-            futures_io::AsyncRead::poll_read(self.project().inner, cx, dst)
-        })
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
+        let cap = buf.len();
+        match poll_retry_interrupted(|| {
+            futures_io::AsyncRead::poll_read(Pin::new(&mut self.inner), cx, buf)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(read_status_from_len(n, cap)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
-impl<T> Write for SmolIo<T>
+impl<T> PollWrite for SmolIo<T>
 where
-    T: futures_io::AsyncWrite,
+    T: futures_io::AsyncWrite + Unpin,
 {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        futures_io::AsyncWrite::poll_write(self.project().inner, cx, buf)
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match poll_retry_interrupted(|| {
+            futures_io::AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, buf)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, buf.len())),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        futures_io::AsyncWrite::poll_flush(self.project().inner, cx)
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| futures_io::AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        futures_io::AsyncWrite::poll_close(self.project().inner, cx)
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_retry_interrupted(|| futures_io::AsyncWrite::poll_close(Pin::new(&mut self.inner), cx))
     }
 
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        &mut self,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        futures_io::AsyncWrite::poll_write_vectored(self.project().inner, cx, bufs)
+        let offered = total_io_slice_len(bufs);
+        if offered == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        match poll_retry_interrupted(|| {
+            futures_io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.inner), cx, bufs)
+        }) {
+            Poll::Ready(Ok(n)) => Poll::Ready(validate_write_len(n, offered)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
-        true
+        self.vectored
     }
 }
 
@@ -450,7 +485,7 @@ mod tests {
                 .connect(addr, crate::runtime::transport::test_lifetime())
                 .await
                 .unwrap();
-            assert!(Write::is_write_vectored(&stream));
+            assert!(PollWrite::is_write_vectored(&stream));
         });
     }
 
@@ -609,7 +644,7 @@ mod tests {
     // ── SmolIo read/write edge cases ───────────────────────────────────
 
     #[test]
-    fn smol_io_read_eof_returns_zero_advance() {
+    fn smol_io_read_eof_empty_buf_and_vectored_default() {
         use std::future::poll_fn;
 
         smol::block_on(async {
@@ -620,17 +655,14 @@ mod tests {
             drop(server); // close write end
 
             let mut io = SmolIo::new(stream);
-            let mut buf = [0u8; 64];
-            let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
+            assert!(!io.is_write_vectored());
 
-            poll_fn(|cx| Pin::new(&mut io).poll_read(cx, read_buf.unfilled()))
-                .await
-                .unwrap();
-            assert_eq!(
-                read_buf.filled().len(),
-                0,
-                "EOF should produce 0 filled bytes"
-            );
+            let err = poll_fn(|cx| io.poll_read(cx, &mut [])).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+            let mut buf = [0u8; 64];
+            let status = poll_fn(|cx| io.poll_read(cx, &mut buf)).await.unwrap();
+            assert_eq!(status, ReadStatus::Eof);
         });
     }
 
@@ -645,16 +677,13 @@ mod tests {
             let (mut server, _) = listener.accept().await.unwrap();
 
             let mut io = SmolIo::new(stream);
+            assert_eq!(poll_fn(|cx| io.poll_write(cx, &[])).await.unwrap(), 0);
 
             let data = b"smol io test";
-            let n = poll_fn(|cx| Pin::new(&mut io).poll_write(cx, data))
-                .await
-                .unwrap();
+            let n = poll_fn(|cx| io.poll_write(cx, data)).await.unwrap();
             assert_eq!(n, data.len());
 
-            poll_fn(|cx| Pin::new(&mut io).poll_flush(cx))
-                .await
-                .unwrap();
+            poll_fn(|cx| io.poll_flush(cx)).await.unwrap();
 
             // Read from the other end
             use futures_io::AsyncRead;
@@ -682,9 +711,7 @@ mod tests {
 
             let mut io = SmolIo::new(stream);
 
-            poll_fn(|cx| Pin::new(&mut io).poll_shutdown(cx))
-                .await
-                .unwrap();
+            poll_fn(|cx| io.poll_shutdown(cx)).await.unwrap();
 
             // Reader should see EOF
             use futures_io::AsyncRead;

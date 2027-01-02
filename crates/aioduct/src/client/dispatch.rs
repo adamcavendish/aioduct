@@ -1418,13 +1418,13 @@ struct AdmitConnectionContext<'a> {
 mod tests {
     use std::io;
     use std::net::SocketAddr;
-    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};
 
     use http::Uri;
 
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
     use crate::proxy::{NoProxy, ProxyChain, ProxyConfig, ProxySettings};
     use crate::proxy_credential::CredentialResolver;
     use crate::runtime::fake::FakeRuntime;
@@ -1446,30 +1446,29 @@ mod tests {
         }
     }
 
-    impl hyper::rt::Read for DummyStream {
+    impl PollRead for DummyStream {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            _buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
+            Poll::Ready(Ok(ReadStatus::Eof))
         }
     }
 
-    impl hyper::rt::Write for DummyStream {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for DummyStream {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::runtime::RuntimeCompletion;
 use aioduct_test_server::upgrade::{hyper_read, hyper_read_exact, hyper_write_all};
 use bytes::Bytes;
@@ -126,6 +127,47 @@ where
         .map_err(|error| format!("tunnel shutdown failed: {error}"))
 }
 
+async fn poll_read<T: PollRead>(io: &mut T, bytes: &mut [u8]) -> Result<ReadStatus, String> {
+    std::future::poll_fn(|cx| PollRead::poll_read(io, cx, bytes))
+        .await
+        .map_err(|error| format!("tunnel read failed: {error}"))
+}
+
+async fn poll_read_exact<T: PollRead>(io: &mut T, bytes: &mut [u8]) -> Result<(), String> {
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match poll_read(io, &mut bytes[filled..]).await? {
+            ReadStatus::Eof => {
+                return Err("tunnel closed before the expected bytes arrived".to_owned());
+            }
+            ReadStatus::Bytes(read) => filled += read,
+        }
+    }
+    Ok(())
+}
+
+async fn poll_write_all<T: PollWrite>(io: &mut T, bytes: &[u8]) -> Result<(), String> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let count = std::future::poll_fn(|cx| PollWrite::poll_write(io, cx, &bytes[written..]))
+            .await
+            .map_err(|error| format!("tunnel write failed: {error}"))?;
+        if count == 0 {
+            return Err("tunnel write returned zero".to_owned());
+        }
+        written += count;
+    }
+    std::future::poll_fn(|cx| PollWrite::poll_flush(io, cx))
+        .await
+        .map_err(|error| format!("tunnel flush failed: {error}"))
+}
+
+async fn poll_shutdown<T: PollWrite>(io: &mut T) -> Result<(), String> {
+    std::future::poll_fn(|cx| PollWrite::poll_shutdown(io, cx))
+        .await
+        .map_err(|error| format!("tunnel shutdown failed: {error}"))
+}
+
 async fn await_with_timeout<R, F>(future: F, description: &str) -> F::Output
 where
     R: RuntimeCompletion,
@@ -160,13 +202,13 @@ fn send_report<T>(sender: &TunnelSender<T>, result: Result<T, String>) {
 async fn assert_upgrade_echo<R, T>(upgraded: &mut T, payload: &'static [u8])
 where
     R: RuntimeCompletion,
-    T: hyper::rt::Read + hyper::rt::Write + Unpin,
+    T: PollRead + PollWrite,
 {
     await_with_timeout::<R, _>(
         async {
-            hyper_write_all(upgraded, payload).await.unwrap();
+            poll_write_all(upgraded, payload).await.unwrap();
             let mut echoed = vec![0_u8; payload.len()];
-            hyper_read_exact(upgraded, &mut echoed).await.unwrap();
+            poll_read_exact(upgraded, &mut echoed).await.unwrap();
             assert_eq!(echoed, payload);
         },
         "upgrade tunnel echo",
@@ -600,6 +642,7 @@ macro_rules! forwarding_upgrades_contract {
                 use std::sync::{Arc, Mutex};
                 use std::time::Duration;
 
+                use aioduct::io::ReadStatus;
                 use aioduct::runtime::RuntimeCompletion;
                 use aioduct::$client as Client;
                 use aioduct_test_server::upgrade::{
@@ -616,7 +659,8 @@ macro_rules! forwarding_upgrades_contract {
                 use super::super::super::{
                     DOWNSTREAM_PAYLOAD, FuturesIo, H2ConnectServer, TEST_TIMEOUT, UPSTREAM_ACK,
                     UPSTREAM_GREETING, assert_upgrade_echo, await_report, await_with_timeout,
-                    h2_connect_request, hyper_shutdown, open_raw_h1_upgrade, send_report,
+                    h2_connect_request, hyper_shutdown, open_raw_h1_upgrade, poll_read,
+                    poll_read_exact, poll_shutdown, poll_write_all, send_report,
                     start_h1_upgrade_upstream, start_h2_connect_echo_server,
                     start_reusable_upgrade_server,
                 };
@@ -936,17 +980,17 @@ macro_rules! forwarding_upgrades_contract {
                         .unwrap()
                         .into_inner();
                         let payload = format!("clean-tunnel-round-{round}");
-                        hyper_write_all(&mut tunnel, payload.as_bytes())
+                        poll_write_all(&mut tunnel, payload.as_bytes())
                             .await
                             .unwrap();
-                        hyper_shutdown(&mut tunnel).await.unwrap();
+                        poll_shutdown(&mut tunnel).await.unwrap();
                         let mut echoed = vec![0u8; payload.len()];
-                        hyper_read_exact(&mut tunnel, &mut echoed).await.unwrap();
+                        poll_read_exact(&mut tunnel, &mut echoed).await.unwrap();
                         assert_eq!(echoed, payload.as_bytes());
                         let mut eof = [0u8; 8];
                         assert_eq!(
-                            hyper_read(&mut tunnel, &mut eof).await.unwrap(),
-                            0,
+                            poll_read(&mut tunnel, &mut eof).await.unwrap(),
+                            ReadStatus::Eof,
                             "clean peer shutdown must deliver EOF"
                         );
                         drop(tunnel);
@@ -1150,23 +1194,23 @@ macro_rules! forwarding_upgrades_contract {
                                                     })?;
 
                                                 let mut greeting = vec![0_u8; UPSTREAM_GREETING.len()];
-                                                hyper_read_exact(&mut upstream, &mut greeting)
+                                                poll_read_exact(&mut upstream, &mut greeting)
                                                     .await?;
                                                 hyper_write_all(&mut downstream, &greeting).await?;
                                                 let mut payload = vec![0_u8; DOWNSTREAM_PAYLOAD.len()];
                                                 hyper_read_exact(&mut downstream, &mut payload)
                                                     .await?;
-                                                hyper_write_all(&mut upstream, &payload).await?;
+                                                poll_write_all(&mut upstream, &payload).await?;
                                                 let mut acknowledgement =
                                                     vec![0_u8; UPSTREAM_ACK.len()];
-                                                hyper_read_exact(
+                                                poll_read_exact(
                                                     &mut upstream,
                                                     &mut acknowledgement,
                                                 )
                                                 .await?;
                                                 hyper_write_all(&mut downstream, &acknowledgement)
                                                     .await?;
-                                                hyper_shutdown(&mut upstream).await?;
+                                                poll_shutdown(&mut upstream).await?;
                                                 hyper_shutdown(&mut downstream).await?;
                                                 Ok(payload)
                                             }
@@ -1289,9 +1333,9 @@ macro_rules! forwarding_upgrades_contract {
                                                 })?;
                                             let mut payload = vec![0_u8; DOWNSTREAM_PAYLOAD.len()];
                                             hyper_read_exact(&mut downstream, &mut payload).await?;
-                                            hyper_write_all(&mut upstream, &payload).await?;
+                                            poll_write_all(&mut upstream, &payload).await?;
                                             let mut echoed = vec![0_u8; payload.len()];
-                                            hyper_read_exact(&mut upstream, &mut echoed).await?;
+                                            poll_read_exact(&mut upstream, &mut echoed).await?;
                                             hyper_write_all(&mut downstream, &echoed).await?;
                                             let mut extra = [0_u8; 1];
                                             if hyper_read(&mut downstream, &mut extra).await? != 0 {
@@ -1300,7 +1344,7 @@ macro_rules! forwarding_upgrades_contract {
                                                         .to_owned(),
                                                 );
                                             }
-                                            hyper_shutdown(&mut upstream).await?;
+                                            poll_shutdown(&mut upstream).await?;
                                             hyper_shutdown(&mut downstream).await?;
                                             Ok(payload)
                                         }

@@ -26,6 +26,8 @@ atomic-waker = "1"
 bytes = "1"
 http = "1"
 http-body = "1"
+# TODO(#810): Remove `hyper` once native `h1_transport` replaces Hyper HTTP/1.1
+# handshakes in `fuzz_upgrade_and_websocket`.
 hyper = "1"
 libfuzzer-sys = "0.4"
 quinn-proto = { version = "0.11.19", default-features = false }

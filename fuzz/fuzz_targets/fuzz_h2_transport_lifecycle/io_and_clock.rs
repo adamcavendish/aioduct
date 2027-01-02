@@ -11,13 +11,13 @@ use std::time::Duration;
 use aioduct::MonoTime;
 use aioduct::__fuzz::pool::FuzzConnectionMetrics;
 use aioduct::error::AioductError;
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::mode::SendMode;
 use aioduct::observer::{
     ConnectionObservation, ConnectionObservationEvent, Interest, NoopRequestObservation, Observer,
     RequestInfo,
 };
 use aioduct::runtime::RuntimeCompletion;
-use hyper::rt::{Read, ReadBufCursor, Write};
 
 pub(crate) const MAX_OPS: usize = 64;
 pub(crate) const MAX_STREAMS_OPEN: usize = 16;
@@ -453,12 +453,14 @@ impl MockPeer {
     }
 }
 
-impl Read for MockClientIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for MockClientIo {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PollRead::poll_read requires a non-empty buffer",
+            )));
+        }
         let mut st = self.state.lock();
         if st.pause_reads {
             st.read_waker = Some(cx.waker().clone());
@@ -466,37 +468,36 @@ impl Read for MockClientIo {
         }
         if !st.peer_to_client.is_empty() {
             let cap = if st.read_chunk_cap == 0 {
-                buf.remaining()
+                buf.len()
             } else {
-                st.read_chunk_cap.min(buf.remaining())
+                st.read_chunk_cap.min(buf.len())
             };
             let n = st.peer_to_client.len().min(cap);
-            let mut tmp = vec![0u8; n];
-            for slot in &mut tmp {
+            for slot in &mut buf[..n] {
                 if let Some(b) = st.peer_to_client.pop_front() {
                     *slot = b;
                 }
             }
-            buf.put_slice(&tmp);
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(ReadStatus::Bytes(n)));
         }
         if let Some(kind) = st.read_error.take() {
+            st.read_waker = None;
             return Poll::Ready(Err(io::Error::new(kind, "injected read failure")));
         }
         if st.peer_eof {
-            return Poll::Ready(Ok(()));
+            st.read_waker = None;
+            return Poll::Ready(Ok(ReadStatus::Eof));
         }
         st.read_waker = Some(cx.waker().clone());
         Poll::Pending
     }
 }
 
-impl Write for MockClientIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for MockClientIo {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let mut st = self.state.lock();
         if let Some(kind) = st.write_error {
             return Poll::Ready(Err(io::Error::new(kind, "injected write failure")));
@@ -518,7 +519,7 @@ impl Write for MockClientIo {
         Poll::Ready(Ok(n))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut st = self.state.lock();
         if let Some(kind) = st.flush_error.take().or(st.write_error) {
             return Poll::Ready(Err(io::Error::new(kind, "injected flush failure")));
@@ -530,7 +531,7 @@ impl Write for MockClientIo {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }

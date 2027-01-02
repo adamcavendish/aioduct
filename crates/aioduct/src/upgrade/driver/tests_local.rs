@@ -16,25 +16,28 @@ impl MockIo {
     }
 }
 
-impl hyper::rt::Read for MockIo {
+impl PollRead for MockIo {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        &mut self,
         _cx: &mut std::task::Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if self.read_data.is_empty() {
-            return Poll::Ready(Ok(()));
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
         }
-        let to_copy = self.read_data.len().min(buf.remaining());
+        if self.read_data.is_empty() {
+            return Poll::Ready(Ok(ReadStatus::Eof));
+        }
+        let to_copy = self.read_data.len().min(buf.len());
         let data: Vec<u8> = self.read_data.drain(..to_copy).collect();
-        buf.put_slice(&data);
-        Poll::Ready(Ok(()))
+        buf[..to_copy].copy_from_slice(&data);
+        Poll::Ready(Ok(ReadStatus::Bytes(to_copy)))
     }
 }
 
-impl hyper::rt::Write for MockIo {
+impl PollWrite for MockIo {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        &mut self,
         _cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
@@ -42,22 +45,14 @@ impl hyper::rt::Write for MockIo {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
-
-impl Unpin for MockIo {}
 
 #[test]
 fn upgraded_local_drains_read_buf_first() {
@@ -69,19 +64,15 @@ fn upgraded_local_drains_read_buf_first() {
     let mut out = [0u8; 64];
     let mut total = 0;
 
-    let mut hbuf = hyper::rt::ReadBuf::new(&mut out[total..]);
-    assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, hbuf.unfilled()),
-        Poll::Ready(Ok(()))
-    ));
-    total += hbuf.filled().len();
+    match upgraded.poll_read(&mut cx, &mut out[total..]) {
+        Poll::Ready(Ok(ReadStatus::Bytes(n))) => total += n,
+        other => panic!("expected Bytes, got {other:?}"),
+    }
 
-    let mut hbuf = hyper::rt::ReadBuf::new(&mut out[total..]);
-    assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, hbuf.unfilled()),
-        Poll::Ready(Ok(()))
-    ));
-    total += hbuf.filled().len();
+    match upgraded.poll_read(&mut cx, &mut out[total..]) {
+        Poll::Ready(Ok(ReadStatus::Bytes(n))) => total += n,
+        other => panic!("expected Bytes, got {other:?}"),
+    }
 
     assert_eq!(&out[..total], b"buffered-stream");
 }
@@ -93,7 +84,7 @@ fn upgraded_local_write_delegates() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
 
     assert!(matches!(
-        hyper::rt::Write::poll_write(Pin::new(&mut upgraded), &mut cx, b"hello"),
+        upgraded.poll_write(&mut cx, b"hello"),
         Poll::Ready(Ok(5))
     ));
 }
@@ -124,12 +115,11 @@ fn local_buffered_io_normalizes_empty_slice_and_drains_across_small_reads() {
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut live_out = [0u8; 4];
-    let mut lbuf = hyper::rt::ReadBuf::new(&mut live_out);
     assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut normalized), &mut cx, lbuf.unfilled()),
-        Poll::Ready(Ok(()))
+        normalized.poll_read(&mut cx, &mut live_out),
+        Poll::Ready(Ok(ReadStatus::Bytes(4)))
     ));
-    assert_eq!(lbuf.filled(), b"live");
+    assert_eq!(&live_out, b"live");
 
     // Drain 6-byte buffered prefix 2 bytes at a time, then transition to live IO.
     let backing = bytes::Bytes::from(b"abcdef".to_vec());
@@ -138,30 +128,26 @@ fn local_buffered_io_normalizes_empty_slice_and_drains_across_small_reads() {
 
     for (expected, should_release) in [(b"ab", false), (b"cd", false), (b"ef", true)] {
         let mut small = [0u8; 2];
-        let mut hbuf = hyper::rt::ReadBuf::new(&mut small);
         assert!(matches!(
-            hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, hbuf.unfilled()),
-            Poll::Ready(Ok(()))
+            upgraded.poll_read(&mut cx, &mut small),
+            Poll::Ready(Ok(ReadStatus::Bytes(2)))
         ));
-        assert_eq!(hbuf.filled(), expected);
+        assert_eq!(&small, expected);
         assert_eq!(backing.is_unique(), should_release);
     }
 
     let mut tail = [0u8; 4];
-    let mut tbuf = hyper::rt::ReadBuf::new(&mut tail);
     assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, tbuf.unfilled()),
-        Poll::Ready(Ok(()))
+        upgraded.poll_read(&mut cx, &mut tail),
+        Poll::Ready(Ok(ReadStatus::Bytes(2)))
     ));
-    assert_eq!(tbuf.filled(), b"XY");
+    assert_eq!(&tail[..2], b"XY");
 
     let mut eof = [0u8; 4];
-    let mut ebuf = hyper::rt::ReadBuf::new(&mut eof);
     assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, ebuf.unfilled()),
-        Poll::Ready(Ok(()))
+        upgraded.poll_read(&mut cx, &mut eof),
+        Poll::Ready(Ok(ReadStatus::Eof))
     ));
-    assert!(ebuf.filled().is_empty());
 }
 
 #[test]
@@ -176,43 +162,42 @@ fn local_channel_propagates_pending_and_errors_and_suppresses_post_end_errors() 
         shutdown_steps: std::collections::VecDeque<Poll<std::io::Result<()>>>,
     }
 
-    impl hyper::rt::Read for ScriptIo {
+    impl PollRead for ScriptIo {
         fn poll_read(
-            mut self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            mut buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<std::io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<std::io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             match self.read_steps.pop_front().unwrap() {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Ready(Ok(bytes)) if bytes.is_empty() => Poll::Ready(Ok(ReadStatus::Eof)),
                 Poll::Ready(Ok(bytes)) => {
-                    buf.put_slice(&bytes);
-                    Poll::Ready(Ok(()))
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Poll::Ready(Ok(ReadStatus::Bytes(n)))
                 }
             }
         }
     }
 
-    impl hyper::rt::Write for ScriptIo {
+    impl PollWrite for ScriptIo {
         fn poll_write(
-            mut self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
             _buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
             self.write_steps.pop_front().unwrap()
         }
 
-        fn poll_flush(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             self.flush_steps.pop_front().unwrap()
         }
 
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             self.shutdown_steps.pop_front().unwrap()
         }
     }
@@ -280,91 +265,62 @@ fn local_channel_propagates_pending_and_errors_and_suppresses_post_end_errors() 
     let mut out = [0u8; 8];
 
     // Drain buffered "ab", hit Pending, hit Read Err, read "cd", hit ReadEof, then post-EOF Err.
-    {
-        let mut b = hyper::rt::ReadBuf::new(&mut out);
-        assert!(matches!(
-            hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, b.unfilled()),
-            Poll::Ready(Ok(()))
-        ));
-        assert_eq!(b.filled(), b"ab");
-    }
-    {
-        let mut b = hyper::rt::ReadBuf::new(&mut out);
-        assert!(matches!(
-            hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, b.unfilled()),
-            Poll::Pending
-        ));
-    }
-    {
-        let mut b = hyper::rt::ReadBuf::new(&mut out);
-        assert!(matches!(
-            hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, b.unfilled()),
-            Poll::Ready(Err(_))
-        ));
-    }
-    {
-        let mut b = hyper::rt::ReadBuf::new(&mut out);
-        assert!(matches!(
-            hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, b.unfilled()),
-            Poll::Ready(Ok(()))
-        ));
-        assert_eq!(b.filled(), b"cd");
-    }
-    {
-        let mut b = hyper::rt::ReadBuf::new(&mut out);
-        assert!(matches!(
-            hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, b.unfilled()),
-            Poll::Ready(Ok(()))
-        ));
-        assert!(b.filled().is_empty());
-    }
-    {
-        let mut b = hyper::rt::ReadBuf::new(&mut out);
-        assert!(matches!(
-            hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, b.unfilled()),
-            Poll::Ready(Err(_))
-        ));
-    }
+    assert!(matches!(
+        upgraded.poll_read(&mut cx, &mut out),
+        Poll::Ready(Ok(ReadStatus::Bytes(2)))
+    ));
+    assert_eq!(&out[..2], b"ab");
+
+    assert!(matches!(
+        upgraded.poll_read(&mut cx, &mut out),
+        Poll::Pending
+    ));
+    assert!(matches!(
+        upgraded.poll_read(&mut cx, &mut out),
+        Poll::Ready(Err(_))
+    ));
+    assert!(matches!(
+        upgraded.poll_read(&mut cx, &mut out),
+        Poll::Ready(Ok(ReadStatus::Bytes(2)))
+    ));
+    assert_eq!(&out[..2], b"cd");
+
+    assert!(matches!(
+        upgraded.poll_read(&mut cx, &mut out),
+        Poll::Ready(Ok(ReadStatus::Eof))
+    ));
+    assert!(matches!(
+        upgraded.poll_read(&mut cx, &mut out),
+        Poll::Ready(Err(_))
+    ));
 
     // Write/Flush/Shutdown: Pending, Err, Ok, then post-shutdown Write Err (suppressed).
     assert!(matches!(
-        hyper::rt::Write::poll_write(Pin::new(&mut upgraded), &mut cx, b"xyz"),
+        upgraded.poll_write(&mut cx, b"xyz"),
         Poll::Pending
     ));
     assert!(matches!(
-        hyper::rt::Write::poll_write(Pin::new(&mut upgraded), &mut cx, b"xyz"),
+        upgraded.poll_write(&mut cx, b"xyz"),
         Poll::Ready(Err(_))
     ));
     assert!(matches!(
-        hyper::rt::Write::poll_write(Pin::new(&mut upgraded), &mut cx, b"xyz"),
+        upgraded.poll_write(&mut cx, b"xyz"),
         Poll::Ready(Ok(3))
     ));
+    assert!(matches!(upgraded.poll_flush(&mut cx), Poll::Pending));
+    assert!(matches!(upgraded.poll_flush(&mut cx), Poll::Ready(Err(_))));
+    assert!(matches!(upgraded.poll_flush(&mut cx), Poll::Ready(Ok(()))));
+    assert!(matches!(upgraded.poll_shutdown(&mut cx), Poll::Pending));
     assert!(matches!(
-        hyper::rt::Write::poll_flush(Pin::new(&mut upgraded), &mut cx),
-        Poll::Pending
-    ));
-    assert!(matches!(
-        hyper::rt::Write::poll_flush(Pin::new(&mut upgraded), &mut cx),
+        upgraded.poll_shutdown(&mut cx),
         Poll::Ready(Err(_))
     ));
     assert!(matches!(
-        hyper::rt::Write::poll_flush(Pin::new(&mut upgraded), &mut cx),
+        upgraded.poll_shutdown(&mut cx),
         Poll::Ready(Ok(()))
     ));
     assert!(matches!(
-        hyper::rt::Write::poll_shutdown(Pin::new(&mut upgraded), &mut cx),
-        Poll::Pending
-    ));
-    assert!(matches!(
-        hyper::rt::Write::poll_shutdown(Pin::new(&mut upgraded), &mut cx),
-        Poll::Ready(Err(_))
-    ));
-    assert!(matches!(
-        hyper::rt::Write::poll_shutdown(Pin::new(&mut upgraded), &mut cx),
-        Poll::Ready(Ok(()))
-    ));
-    assert!(matches!(
-        hyper::rt::Write::poll_write(Pin::new(&mut upgraded), &mut cx, b"!"),
+        upgraded.poll_write(&mut cx, b"!"),
         Poll::Ready(Err(_))
     ));
 
@@ -389,24 +345,21 @@ fn local_io_releases_read_buf_allocation_when_drained() {
     assert!(!backing.is_unique());
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let mut zero = [];
-    let mut zero_buf = hyper::rt::ReadBuf::new(&mut zero);
-    assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, zero_buf.unfilled()),
-        Poll::Ready(Ok(()))
-    ));
+    let err = match upgraded.poll_read(&mut cx, &mut []) {
+        Poll::Ready(Err(err)) => err,
+        other => panic!("expected InvalidInput for empty read buf, got {other:?}"),
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(
         !backing.is_unique(),
-        "zero-byte read must not drop unread bytes"
+        "empty-buffer read must not drop unread bytes"
     );
 
     let mut out = [0u8; 64];
-    let mut hbuf = hyper::rt::ReadBuf::new(&mut out);
     assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, hbuf.unfilled()),
-        Poll::Ready(Ok(()))
+        upgraded.poll_read(&mut cx, &mut out),
+        Poll::Ready(Ok(ReadStatus::Bytes(64)))
     ));
-    assert_eq!(hbuf.filled().len(), 64);
     assert!(
         backing.is_unique(),
         "drained read_buf must release its backing Bytes allocation"
@@ -414,7 +367,7 @@ fn local_io_releases_read_buf_allocation_when_drained() {
 }
 
 #[test]
-fn hyper_read_write_with_active_local_channel_suppresses_detached_after_both_ends() {
+fn poll_read_write_with_active_local_channel_suppresses_detached_after_both_ends() {
     use crate::body::{BodyEnd, BodyObserver};
     use crate::observer::{ChannelIoEvent, Interest};
 
@@ -443,40 +396,37 @@ fn hyper_read_write_with_active_local_channel_suppresses_detached_after_both_end
     };
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let mut zero = [];
-    let mut zbuf = hyper::rt::ReadBuf::new(&mut zero);
-    assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, zbuf.unfilled()),
-        Poll::Ready(Ok(()))
-    ));
+    let err = match upgraded.poll_read(&mut cx, &mut []) {
+        Poll::Ready(Err(err)) => err,
+        other => panic!("expected InvalidInput for empty read buf, got {other:?}"),
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(obs.0.lock().unwrap().is_empty());
 
     let mut out = [0u8; 8];
-    let mut hbuf = hyper::rt::ReadBuf::new(&mut out);
     assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, hbuf.unfilled()),
-        Poll::Ready(Ok(()))
+        upgraded.poll_read(&mut cx, &mut out),
+        Poll::Ready(Ok(ReadStatus::Bytes(4)))
     ));
-    assert_eq!(hbuf.filled(), b"abcd");
+    assert_eq!(&out[..4], b"abcd");
 
     assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, hbuf.unfilled()),
-        Poll::Ready(Ok(()))
+        upgraded.poll_read(&mut cx, &mut out[4..]),
+        Poll::Ready(Ok(ReadStatus::Bytes(2)))
     ));
-    assert_eq!(hbuf.filled(), b"abcdef");
+    assert_eq!(&out[..6], b"abcdef");
 
     assert!(matches!(
-        hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, hbuf.unfilled()),
-        Poll::Ready(Ok(()))
+        upgraded.poll_read(&mut cx, &mut out[6..]),
+        Poll::Ready(Ok(ReadStatus::Eof))
     ));
-    assert_eq!(hbuf.filled(), b"abcdef");
 
     assert!(matches!(
-        hyper::rt::Write::poll_write(Pin::new(&mut upgraded), &mut cx, b"hi"),
+        upgraded.poll_write(&mut cx, b"hi"),
         Poll::Ready(Ok(2))
     ));
     assert!(matches!(
-        hyper::rt::Write::poll_shutdown(Pin::new(&mut upgraded), &mut cx),
+        upgraded.poll_shutdown(&mut cx),
         Poll::Ready(Ok(()))
     ));
 
@@ -491,6 +441,7 @@ fn hyper_read_write_with_active_local_channel_suppresses_detached_after_both_end
 #[test]
 fn tokio_read_buf_partial_init_with_active_channel_is_sound() {
     use std::mem::MaybeUninit;
+    use std::pin::Pin;
 
     use crate::body::{BodyEnd, BodyObserver};
     use crate::observer::{ChannelIoEvent, Interest};
@@ -557,4 +508,187 @@ fn tokio_read_buf_partial_init_with_active_channel_is_sound() {
     assert_eq!(events.len(), 2);
     assert!(events[0].contains("ReadEof") && events[0].contains("Some(6)"));
     assert!(events[1].contains("WriteShutdown") && events[1].contains("Some(0)"));
+}
+
+#[test]
+fn upgraded_short_circuits_empty_writes_and_rejects_invalid_read_status() {
+    use crate::body::BodyObserver;
+    use crate::observer::{ChannelIoEvent, Interest};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Obs(Mutex<Vec<String>>);
+    impl BodyObserver for Obs {
+        fn on_body_end(&self, _: crate::body::BodyEnd) {}
+        fn sse_interest(&self) -> Interest {
+            Interest::CHANNEL_LIFECYCLE | Interest::CHANNEL_BYTES
+        }
+        fn on_channel_io(&self, event: &ChannelIoEvent<'_>) {
+            self.0.lock().unwrap().push(format!("{event:?}"));
+        }
+    }
+
+    struct BadStream(ReadStatus);
+    impl PollRead for BadStream {
+        fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+            Poll::Ready(Ok(self.0))
+        }
+    }
+    impl PollWrite for BadStream {
+        fn poll_write(&mut self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(io::ErrorKind::NotConnected, "revoked")))
+        }
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+        fn poll_write_vectored(
+            &mut self,
+            _: &mut Context<'_>,
+            _: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(io::ErrorKind::NotConnected, "revoked")))
+        }
+    }
+
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    for bad in [ReadStatus::Bytes(0), ReadStatus::Bytes(5)] {
+        let obs = Arc::new(Obs::default());
+        let receiver: Arc<dyn BodyObserver> = obs.clone();
+        let channel = crate::upgrade::observation::Channel::new_for_test(&receiver);
+        let mut upgraded = Upgraded {
+            inner: RawUpgraded::<LocalMode>::new(BadStream(bad), bytes::Bytes::new()),
+            continuation: Some(Box::new(channel)),
+        };
+
+        // Empty writes must short-circuit with Ok(0) without emitting IoError.
+        assert!(matches!(
+            upgraded.poll_write(&mut cx, &[]),
+            Poll::Ready(Ok(0))
+        ));
+        assert!(matches!(
+            upgraded.poll_write_vectored(&mut cx, &[io::IoSlice::new(&[])]),
+            Poll::Ready(Ok(0))
+        ));
+        assert!(obs.0.lock().unwrap().is_empty());
+
+        // Invalid ReadStatus must surface InvalidData and record IoError with 0 read bytes.
+        let mut buf = [0u8; 4];
+        let Poll::Ready(Err(err)) = upgraded.poll_read(&mut cx, &mut buf) else {
+            panic!("expected InvalidData for {bad:?}");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let events = obs.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0].contains("IoError") && events[0].contains("read_bytes_so_far: Some(0)"),
+            "unexpected event: {:?}",
+            events[0]
+        );
+        drop(events);
+        let _ = upgraded.into_inner();
+    }
+}
+
+#[test]
+fn upgraded_and_raw_reject_invalid_write_lengths() {
+    use crate::body::BodyObserver;
+    use crate::observer::{ChannelIoEvent, Interest};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Obs(Mutex<Vec<String>>);
+    impl BodyObserver for Obs {
+        fn on_body_end(&self, _: crate::body::BodyEnd) {}
+        fn sse_interest(&self) -> Interest {
+            Interest::CHANNEL_LIFECYCLE | Interest::CHANNEL_BYTES
+        }
+        fn on_channel_io(&self, event: &ChannelIoEvent<'_>) {
+            self.0.lock().unwrap().push(format!("{event:?}"));
+        }
+    }
+
+    struct BadWriter(usize);
+    impl PollRead for BadWriter {
+        fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+            Poll::Ready(Ok(ReadStatus::Eof))
+        }
+    }
+    impl PollWrite for BadWriter {
+        fn poll_write(&mut self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(self.0))
+        }
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+        fn poll_write_vectored(
+            &mut self,
+            _: &mut Context<'_>,
+            _: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(self.0))
+        }
+    }
+
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let slices = [io::IoSlice::new(b"ab"), io::IoSlice::new(b"cd")];
+    for (bad, expected) in [
+        (0, io::ErrorKind::WriteZero),
+        (5, io::ErrorKind::InvalidData),
+    ] {
+        // Upgraded<LocalMode> rejects invalid write counts and reports IoError with 0 write bytes.
+        let obs = Arc::new(Obs::default());
+        let receiver: Arc<dyn BodyObserver> = obs.clone();
+        let channel = crate::upgrade::observation::Channel::new_for_test(&receiver);
+        let mut upgraded = Upgraded {
+            inner: RawUpgraded::<LocalMode>::new(BadWriter(bad), bytes::Bytes::new()),
+            continuation: Some(Box::new(channel)),
+        };
+
+        let Poll::Ready(Err(err)) = upgraded.poll_write(&mut cx, b"abcd") else {
+            panic!("expected {expected:?} for Upgraded::poll_write({bad})");
+        };
+        assert_eq!(err.kind(), expected);
+        let Poll::Ready(Err(err)) = upgraded.poll_write_vectored(&mut cx, &slices) else {
+            panic!("expected {expected:?} for Upgraded::poll_write_vectored({bad})");
+        };
+        assert_eq!(err.kind(), expected);
+
+        let events = obs.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        for ev in events.iter() {
+            assert!(
+                ev.contains("IoError") && ev.contains("write_bytes_so_far: Some(0)"),
+                "unexpected event: {ev:?}"
+            );
+        }
+        drop(events);
+
+        // RawUpgraded<LocalMode> enforces the same bounds and short-circuits empty writes.
+        let mut raw = upgraded.into_inner();
+        assert!(matches!(raw.poll_write(&mut cx, &[]), Poll::Ready(Ok(0))));
+        assert!(matches!(
+            raw.poll_write_vectored(&mut cx, &[io::IoSlice::new(&[])]),
+            Poll::Ready(Ok(0))
+        ));
+        let Poll::Ready(Err(err)) = raw.poll_write(&mut cx, b"abcd") else {
+            panic!("expected {expected:?} for RawUpgraded::poll_write({bad})");
+        };
+        assert_eq!(err.kind(), expected);
+        let Poll::Ready(Err(err)) = raw.poll_write_vectored(&mut cx, &slices) else {
+            panic!("expected {expected:?} for RawUpgraded::poll_write_vectored({bad})");
+        };
+        assert_eq!(err.kind(), expected);
+    }
 }

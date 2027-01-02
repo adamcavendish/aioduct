@@ -17,7 +17,6 @@ use http::uri::Scheme;
 use http::{Method, Request, StatusCode, Uri, Version};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, StreamBody};
-use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::body::box_send_body;
 use crate::client::connect_protocol::ConnectProtocolMode;
@@ -32,6 +31,7 @@ use crate::client::{AttemptTimeouts, BodyReplayability, HttpEngineBuilder, HttpE
 use crate::error::{AioductError, HttpProtocolError, HttpProtocolVersion};
 use crate::h2_proto::frame::{self, Reason};
 use crate::h2c_probe::H2cProbeKey;
+use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
     AttemptEvent, AttemptObserver, ConnectionAcquisitionEvent, ConnectionAcquisitionPhase,
@@ -115,12 +115,11 @@ impl ScriptedHttpStream {
     }
 }
 
-impl Read for ScriptedHttpStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for ScriptedHttpStream {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
         let mut state = self.state.lock().unwrap();
         loop {
             match state.steps.front_mut() {
@@ -144,30 +143,33 @@ impl Read for ScriptedHttpStream {
                     return Poll::Pending;
                 }
                 Some(ReadStep::Bytes(chunk)) => {
-                    let n = chunk.len().min(buf.remaining());
+                    if chunk.is_empty() {
+                        state.steps.pop_front();
+                        continue;
+                    }
+                    let n = chunk.len().min(buf.len());
                     let part = chunk.split_to(n);
-                    buf.put_slice(&part);
+                    buf[..n].copy_from_slice(&part);
                     if chunk.is_empty() {
                         state.steps.pop_front();
                     }
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(ReadStatus::Bytes(n)));
                 }
                 Some(ReadStep::Pending) => {
                     state.read_waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
-                None => return Poll::Ready(Ok(())),
+                None => return Poll::Ready(Ok(ReadStatus::Eof)),
             }
         }
     }
 }
 
-impl Write for ScriptedHttpStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for ScriptedHttpStream {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let waker = {
             let mut state = self.state.lock().unwrap();
             state.written.extend_from_slice(buf);
@@ -179,11 +181,11 @@ impl Write for ScriptedHttpStream {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -213,31 +215,35 @@ impl<S> LocalStream<S> {
     }
 }
 
-impl<S: Read + Unpin> Read for LocalStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+impl<S: PollRead> PollRead for LocalStream<S> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        self.inner.poll_read(cx, buf)
     }
 }
 
-impl<S: Write + Unpin> Write for LocalStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
+impl<S: PollWrite> PollWrite for LocalStream<S> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.inner.poll_write(cx, buf)
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_flush(cx)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        self.inner.poll_write_vectored(cx, bufs)
     }
 }
 
@@ -821,7 +827,7 @@ fn finish_response_handles_keepalive_close_no_reuse_deferred_upload_and_upgrade_
         box_stream_body: impl Fn(StreamBody<mpsc::UnboundedReceiver<BodyFrameResult>>) -> M::BoxBody,
     ) where
         R: RuntimeCompletion,
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: DispatchTransportMode<R>
             + EngineMode<R, ScriptedConnector, NoopObserver>
             + ConnectProtocolMode<R, S>,
@@ -1433,7 +1439,7 @@ fn pooled_send_clears_first_byte_on_failed_error_while_fresh_send_preserves_it_i
     fn run_mode<R, M, S>(rt: &FakeHandle, wrap_stream: impl Fn(ScriptedHttpStream) -> S)
     where
         R: RuntimeCompletion,
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: DispatchTransportMode<R>
             + EngineMode<R, ScriptedConnector, NoopObserver>
             + ConnectProtocolMode<R, S>,
@@ -1553,7 +1559,7 @@ fn send_on_connection_enforces_write_timeout_on_stalled_upload_in_both_modes() {
         box_body: impl Fn(QueueBody) -> M::BoxBody,
     ) where
         R: RuntimeCompletion,
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: DispatchTransportMode<R>
             + EngineMode<R, ScriptedConnector, NoopObserver>
             + ConnectProtocolMode<R, S>,
@@ -1670,7 +1676,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
     fn run_mode<R, M, S>(rt: &FakeHandle, wrap_stream: impl Fn(ScriptedHttpStream) -> S)
     where
         R: RuntimeCompletion,
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: DispatchTransportMode<R>
             + EngineMode<R, ScriptedConnector, RecordingObserver>
             + ConnectProtocolMode<R, S>,
@@ -2171,7 +2177,7 @@ fn dispatch_pooled_connection_tracks_coalesced_421_and_auto_h1_owner_in_both_mod
     fn run_mode<R, M, S>(rt: &FakeHandle, wrap_stream: impl Fn(ScriptedHttpStream) -> S)
     where
         R: RuntimeCompletion,
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: DispatchTransportMode<R>
             + EngineMode<R, ScriptedConnector, RecordingObserver>
             + EngineMode<R, ScriptedConnector, NoopObserver>
@@ -2816,7 +2822,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
     fn run_mode<R, M, S>(rt: &FakeHandle, wrap_stream: impl Fn(ScriptedHttpStream) -> S)
     where
         R: RuntimeCompletion,
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: DispatchTransportMode<R>
             + EngineMode<R, ScriptedConnector, RecordingObserver>
             + ConnectProtocolMode<R, S>,
@@ -3188,7 +3194,7 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
         expect_local_handoff: bool,
     ) where
         R: RuntimeCompletion,
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: DispatchTransportMode<R>
             + EngineMode<R, PendingConnector, RecordingObserver>
             + EngineMode<R, ScriptedConnector, RecordingObserver>
@@ -3596,36 +3602,36 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         }
     }
 
-    impl Read for AckFaultStream {
+    impl PollRead for AckFaultStream {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             cx: &mut Context<'_>,
-            mut buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             let mut st = self.state.lock().unwrap();
             if !st.incoming.is_empty() {
-                let n = st.incoming.len().min(buf.remaining());
-                let mut tmp = vec![0u8; n];
-                for slot in &mut tmp {
+                let n = st.incoming.len().min(buf.len());
+                for slot in &mut buf[..n] {
                     *slot = st.incoming.pop_front().unwrap();
                 }
-                buf.put_slice(&tmp);
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(ReadStatus::Bytes(n)));
             }
             if st.eof {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(ReadStatus::Eof));
             }
             st.read_waker = Some(cx.waker().clone());
             Poll::Pending
         }
     }
 
-    impl Write for AckFaultStream {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for AckFaultStream {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
             const SETTINGS_ACK: [u8; 9] = [0, 0, 0, 4, 1, 0, 0, 0, 0];
             let mut st = self.state.lock().unwrap();
             if st.fail_next_write {
@@ -3645,11 +3651,11 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -3789,7 +3795,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         box_hook_body: impl Fn(CloseOnSecondCheckBody) -> M::BoxBody,
     ) where
         R: RuntimeCompletion,
-        S: Read + Write + Unpin + 'static,
+        S: PollRead + PollWrite + Unpin + 'static,
         M: EngineMode<R, ScriptedConnector, NoopObserver>
             + EngineMode<R, ScriptedConnector, CloseDriverOnAcquired>
             + ConnectProtocolMode<R, S>

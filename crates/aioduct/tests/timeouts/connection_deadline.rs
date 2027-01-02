@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+use aioduct::io::{PollRead, PollWrite};
 #[cfg(feature = "compio")]
 use aioduct::runtime::ConnectorLocal;
 #[cfg(any(feature = "tokio", feature = "smol"))]
@@ -60,7 +62,7 @@ impl<S> PendingConnector<S> {
 #[cfg(any(feature = "tokio", feature = "smol"))]
 impl<S> ConnectorSend for PendingConnector<S>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + SocketConfig + 'static,
+    S: PollRead + PollWrite + Send + Unpin + SocketConfig + 'static,
 {
     type Stream = S;
 
@@ -82,7 +84,7 @@ where
 #[cfg(feature = "compio")]
 impl<S> ConnectorLocal for PendingConnector<S>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + SocketConfig + 'static,
+    S: PollRead + PollWrite + Unpin + SocketConfig + 'static,
 {
     type Stream = S;
 

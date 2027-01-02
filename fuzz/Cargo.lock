@@ -64,7 +64,6 @@ version = "0.2.6"
 dependencies = [
  "aioduct",
  "atomic-waker",
- "hyper",
  "parking_lot",
  "thiserror",
 ]

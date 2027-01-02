@@ -860,7 +860,6 @@ pub(crate) mod fuzz_harness {
     use std::future::Future;
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::pin::Pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
@@ -1262,37 +1261,36 @@ pub(crate) mod fuzz_harness {
 
     struct NullIo;
 
-    impl hyper::rt::Read for NullIo {
+    impl crate::io::PollRead for NullIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            _buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<crate::io::ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(crate::io::empty_read_buf_error()));
+            }
             Poll::Pending
         }
     }
 
-    impl hyper::rt::Write for NullIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl crate::io::PollWrite for NullIo {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
 
     fn make_sync_h1_conn() -> Option<PooledConnection<BoxBodySend>> {
         let mut fut = std::pin::pin!(hyper::client::conn::http1::handshake::<_, BoxBodySend>(
-            NullIo,
+            crate::runtime::hyper_io::HyperIo::new(NullIo),
         ));
         let mut cx = Context::from_waker(Waker::noop());
         if let Poll::Ready(Ok((sender, _driver))) = fut.as_mut().poll(&mut cx) {

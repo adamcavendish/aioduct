@@ -9,6 +9,7 @@ pub(crate) use std::sync::atomic::{
 pub(crate) use std::time::Duration;
 
 pub(crate) use aioduct::HttpEngine;
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 pub(crate) use aioduct::runtime::TokioRuntime;
 pub(crate) use aioduct::runtime::tokio_rt::TcpConnector;
 pub(crate) use aioduct::runtime::{ConnectorSend, SocketConfig};
@@ -90,37 +91,46 @@ impl SocketConfig for ProxyKeepaliveCountingStream {
     }
 }
 
-impl hyper::rt::Read for ProxyKeepaliveCountingStream {
+impl PollRead for ProxyKeepaliveCountingStream {
     fn poll_read(
-        self: std::pin::Pin<&mut Self>,
+        &mut self,
         cx: &mut std::task::Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        buf: &mut [u8],
+    ) -> std::task::Poll<io::Result<ReadStatus>> {
+        self.inner.poll_read(cx, buf)
     }
 }
 
-impl hyper::rt::Write for ProxyKeepaliveCountingStream {
+impl PollWrite for ProxyKeepaliveCountingStream {
     fn poll_write(
-        self: std::pin::Pin<&mut Self>,
+        &mut self,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        self.inner.poll_write(cx, buf)
     }
 
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    fn poll_flush(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        self.inner.poll_flush(cx)
     }
 
     fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
+        &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        self.inner.poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.inner.poll_write_vectored(cx, bufs)
     }
 }
 
@@ -558,7 +568,7 @@ pub(crate) async fn negotiated_tls_server() -> (
                     return;
                 };
                 let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let service = hyper::service::service_fn(
                     |request: hyper::Request<hyper::body::Incoming>| async move {
                         Ok::<_, Infallible>(hyper::Response::new(Full::new(Bytes::from(format!(

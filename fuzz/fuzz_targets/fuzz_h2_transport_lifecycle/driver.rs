@@ -18,9 +18,9 @@ use aioduct::__fuzz::h2_transport::state::{AdmissionPhase, H2OpenedResponse};
 use aioduct::__fuzz::h2_transport::upgrade::H2UpgradeIo;
 use aioduct::__fuzz::h2_transport::{H2Connection, H2SendOutcome, handshake_with_runtime_clock};
 use aioduct::error::AioductError;
+use aioduct::io::{PollRead, PollWrite};
 use http::{Method, Request, StatusCode, Uri, Version};
 use http_body::Body;
-use hyper::rt::{Read, ReadBuf, Write};
 
 use crate::io_and_clock::*;
 use crate::wire_and_bodies::*;
@@ -518,27 +518,26 @@ fn run_driver_lifecycle_generic<B, F>(
                     if !tunnels.is_empty() {
                         let idx = index % tunnels.len();
                         let mut buf = vec![0u8; usize::from(cap).min(256)];
-                        let mut rbuf = ReadBuf::new(&mut buf);
-                        let _ = Pin::new(&mut tunnels[idx]).poll_read(&mut cx, rbuf.unfilled());
+                        let _ = tunnels[idx].poll_read(&mut cx, &mut buf);
                     }
                 }
                 FuzzDriverOp::TunnelWrite { index, data } => {
                     if !tunnels.is_empty() {
                         let idx = index % tunnels.len();
                         let capped = &data[..data.len().min(MAX_DATA_CHUNK)];
-                        let _ = Pin::new(&mut tunnels[idx]).poll_write(&mut cx, capped);
+                        let _ = tunnels[idx].poll_write(&mut cx, capped);
                     }
                 }
                 FuzzDriverOp::TunnelFlush { index } => {
                     if !tunnels.is_empty() {
                         let idx = index % tunnels.len();
-                        let _ = Pin::new(&mut tunnels[idx]).poll_flush(&mut cx);
+                        let _ = tunnels[idx].poll_flush(&mut cx);
                     }
                 }
                 FuzzDriverOp::TunnelShutdown { index } => {
                     if !tunnels.is_empty() {
                         let idx = index % tunnels.len();
-                        let _ = Pin::new(&mut tunnels[idx]).poll_shutdown(&mut cx);
+                        let _ = tunnels[idx].poll_shutdown(&mut cx);
                     }
                 }
                 FuzzDriverOp::DropTunnel { index } => {

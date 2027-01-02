@@ -22,12 +22,10 @@ async fn poll_read_reports_zero_while_draining_pending_tls_write() {
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     let mut storage = [0u8; 16];
-    let mut read_buf = rt::ReadBuf::new(&mut storage);
-    match Pin::new(&mut client_tls).poll_read(&mut cx, read_buf.unfilled()) {
+    match client_tls.poll_read(&mut cx, &mut storage) {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WriteZero => {}
         result => panic!("read-side TLS write zero must fail, got {result:?}"),
     }
-    assert!(read_buf.filled().is_empty());
     assert_eq!(control.write_calls(), 3);
 }
 
@@ -48,12 +46,10 @@ async fn poll_read_returns_plaintext_while_outbound_ciphertext_is_backpressured(
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     let mut storage = [0u8; 16];
-    let mut read_buf = rt::ReadBuf::new(&mut storage);
-    match Pin::new(&mut client_tls).poll_read(&mut cx, read_buf.unfilled()) {
-        Poll::Ready(Ok(())) => {}
+    match client_tls.poll_read(&mut cx, &mut storage) {
+        Poll::Ready(Ok(ReadStatus::Bytes(n))) => assert_eq!(&storage[..n], b"incoming"),
         result => panic!("available plaintext must not wait for outbound capacity, got {result:?}"),
     }
-    assert_eq!(read_buf.filled(), b"incoming");
     assert!(client_tls.tls.wants_write());
     assert!(control.has_pending_write_waker());
     assert_eq!(control.write_calls(), 1);
@@ -67,8 +63,7 @@ async fn poll_read_propagates_transport_would_block_without_converting_it_to_pen
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     let mut storage = [0u8; 16];
-    let mut read_buf = rt::ReadBuf::new(&mut storage);
-    match Pin::new(&mut client_tls).poll_read(&mut cx, read_buf.unfilled()) {
+    match client_tls.poll_read(&mut cx, &mut storage) {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
         result => panic!("a ready WouldBlock error must remain ready, got {result:?}"),
     }
@@ -87,12 +82,10 @@ async fn poll_read_retries_transient_interrupted_operations() {
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     let mut storage = [0u8; 16];
-    let mut read_buf = rt::ReadBuf::new(&mut storage);
-    match Pin::new(&mut client_tls).poll_read(&mut cx, read_buf.unfilled()) {
-        Poll::Ready(Ok(())) => {}
+    match client_tls.poll_read(&mut cx, &mut storage) {
+        Poll::Ready(Ok(ReadStatus::Bytes(n))) => assert_eq!(&storage[..n], b"incoming"),
         result => panic!("transient read interruptions should be retried, got {result:?}"),
     }
-    assert_eq!(read_buf.filled(), b"incoming");
     assert!(control.read_calls() >= 3);
 }
 
@@ -104,15 +97,14 @@ async fn poll_read_bounds_persistent_interrupted_operations() {
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     let mut storage = [0u8; 16];
-    let mut read_buf = rt::ReadBuf::new(&mut storage);
     for remaining in [17, 1] {
-        match Pin::new(&mut client_tls).poll_read(&mut cx, read_buf.unfilled()) {
+        match client_tls.poll_read(&mut cx, &mut storage) {
             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
             result => panic!("persistent Interrupted should be surfaced, got {result:?}"),
         }
         assert_eq!(control.remaining_scripted_reads(), remaining);
     }
-    match Pin::new(&mut client_tls).poll_read(&mut cx, read_buf.unfilled()) {
+    match client_tls.poll_read(&mut cx, &mut storage) {
         Poll::Pending => {}
         result => panic!("the real transport Pending should remain Pending, got {result:?}"),
     }
@@ -138,27 +130,22 @@ async fn poll_read_delivers_buffered_plaintext_before_subsequent_transport_read_
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     let mut storage = [0u8; 64];
-    let mut read_buf = rt::ReadBuf::new(&mut storage);
-    match Pin::new(&mut client_tls).poll_read(&mut cx, read_buf.unfilled()) {
-        Poll::Ready(Ok(())) => {}
+    match client_tls.poll_read(&mut cx, &mut storage) {
+        Poll::Ready(Ok(ReadStatus::Bytes(n))) => assert_eq!(&storage[..n], b"first-record"),
         other => {
             panic!("already-decrypted plaintext must be delivered before error, got {other:?}")
         }
     }
-    assert_eq!(read_buf.filled(), b"first-record");
 
     let mut next = [0u8; 16];
-    let mut next_buf = rt::ReadBuf::new(&mut next);
-    match Pin::new(&mut client_tls).poll_read(&mut cx, next_buf.unfilled()) {
+    match client_tls.poll_read(&mut cx, &mut next) {
         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => {}
         other => panic!("deferred transport error must surface on the next poll, got {other:?}"),
     }
-    assert!(next_buf.filled().is_empty());
 
     let mut after = [0u8; 16];
-    let mut after_buf = rt::ReadBuf::new(&mut after);
     assert!(matches!(
-        Pin::new(&mut client_tls).poll_read(&mut cx, after_buf.unfilled()),
+        client_tls.poll_read(&mut cx, &mut after),
         Poll::Pending
     ));
 }
@@ -180,15 +167,13 @@ async fn poll_read_does_not_repeat_backpressured_tls_write_within_one_poll() {
 
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    let mut storage = [0u8; 64 * 1024];
-    let mut read_buf = rt::ReadBuf::new(&mut storage);
-    match Pin::new(&mut client_tls).poll_read(&mut cx, read_buf.unfilled()) {
-        Poll::Ready(Ok(())) => {}
+    let mut storage = vec![0u8; 64 * 1024];
+    match client_tls.poll_read(&mut cx, &mut storage) {
+        Poll::Ready(Ok(ReadStatus::Bytes(n))) => assert_eq!(&storage[..n], payload.as_slice()),
         other => {
             panic!("multi-record plaintext should drain despite write backpressure, got {other:?}")
         }
     }
-    assert_eq!(read_buf.filled(), payload.as_slice());
     assert!(client_tls.tls.wants_write());
     assert!(control.has_pending_write_waker());
     assert_eq!(control.write_calls(), 1);

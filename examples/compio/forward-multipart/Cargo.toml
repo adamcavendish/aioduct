@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 aioduct = { workspace = true, features = ["compio"] }
+aioduct-example-support = { workspace = true, features = ["hyper-io"] }
 bytes.workspace = true
 compio-io.workspace = true
 compio-net.workspace = true

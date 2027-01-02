@@ -1,4 +1,5 @@
 use crate::error::AioductError;
+use crate::io::{PollRead, PollWrite};
 use crate::proxy::{ProxyEstablishmentPlan, ProxyScheme};
 use crate::tls::{RustlsConnector, TlsError, TlsStream};
 
@@ -52,7 +53,7 @@ pub(super) async fn connect<S>(
     stream: S,
 ) -> Result<TlsStream<S>, AioductError>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin,
+    S: PollRead + PollWrite + Unpin,
 {
     let connector = http1_connector(connector);
     let stream = connector
@@ -70,11 +71,12 @@ mod tests {
     use std::sync::Arc;
 
     use futures_util::FutureExt as _;
-    use hyper::rt::Read as _;
     use tokio::io::AsyncWriteExt;
 
+    use crate::io::{PollRead, ReadStatus};
     use crate::pool::ProtocolHint;
     use crate::proxy::{ProxyChain, ProxyConfig, ProxyDispatchRoute};
+    use crate::runtime::test_runtime::DevTokioIo;
 
     use super::*;
 
@@ -95,19 +97,19 @@ mod tests {
 
     impl<M> Unpin for PanicOnProxyTlsIo<M> {}
 
-    impl<M> hyper::rt::Read for PanicOnProxyTlsIo<M> {
+    impl<M> PollRead for PanicOnProxyTlsIo<M> {
         fn poll_read(
-            self: std::pin::Pin<&mut Self>,
+            &mut self,
             _cx: &mut std::task::Context<'_>,
-            _buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
+            _buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<crate::io::ReadStatus>> {
             panic!("proxy TLS preflight rejection must happen before reading from the transport")
         }
     }
 
-    impl<M> hyper::rt::Write for PanicOnProxyTlsIo<M> {
+    impl<M> PollWrite for PanicOnProxyTlsIo<M> {
         fn poll_write(
-            self: std::pin::Pin<&mut Self>,
+            &mut self,
             _cx: &mut std::task::Context<'_>,
             _buf: &[u8],
         ) -> std::task::Poll<std::io::Result<usize>> {
@@ -115,14 +117,14 @@ mod tests {
         }
 
         fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
+            &mut self,
             _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
             panic!("proxy TLS preflight rejection must happen before flushing the transport")
         }
 
         fn poll_shutdown(
-            self: std::pin::Pin<&mut Self>,
+            &mut self,
             _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
             panic!("proxy TLS preflight rejection must happen before shutting down the transport")
@@ -328,7 +330,7 @@ mod tests {
             tls
         });
         let mut origin1 = connector
-            .connect_stream("localhost", aioduct_test_server::TokioIo::new(c1))
+            .connect_stream("localhost", DevTokioIo::new(c1))
             .await
             .unwrap();
         assert_eq!(
@@ -336,13 +338,11 @@ mod tests {
             Some(rustls::HandshakeKind::Full)
         );
         let mut buf = [0u8; 32];
-        let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
-        std::future::poll_fn(|cx| {
-            std::pin::Pin::new(&mut origin1).poll_read(cx, read_buf.unfilled())
-        })
-        .await
-        .unwrap();
-        assert_eq!(read_buf.filled(), b"origin-ticket");
+        let status = std::future::poll_fn(|cx| origin1.poll_read(cx, &mut buf))
+            .await
+            .unwrap();
+        assert_eq!(status, ReadStatus::Bytes(b"origin-ticket".len()));
+        assert_eq!(&buf[..b"origin-ticket".len()], b"origin-ticket");
         let _ = srv1.await.unwrap();
 
         // 2. HTTPS proxy handshake to the same ServerName ("localhost") must perform
@@ -350,13 +350,9 @@ mod tests {
         let (c2, s2) = tokio::io::duplex(16384);
         let acceptor2 = acceptor.clone();
         let srv2 = tokio::spawn(async move { acceptor2.accept(s2).await.unwrap() });
-        let proxy_stream = connect(
-            &connector,
-            "localhost",
-            aioduct_test_server::TokioIo::new(c2),
-        )
-        .await
-        .unwrap();
+        let proxy_stream = connect(&connector, "localhost", DevTokioIo::new(c2))
+            .await
+            .unwrap();
         let _ = srv2.await.unwrap();
         assert_eq!(
             proxy_stream.tls_connection().handshake_kind(),
@@ -369,7 +365,7 @@ mod tests {
         let (c3, s3) = tokio::io::duplex(16384);
         let srv3 = tokio::spawn(async move { acceptor.accept(s3).await.unwrap() });
         let origin2 = connector
-            .connect_stream("localhost", aioduct_test_server::TokioIo::new(c3))
+            .connect_stream("localhost", DevTokioIo::new(c3))
             .await
             .unwrap();
         let _ = srv3.await.unwrap();

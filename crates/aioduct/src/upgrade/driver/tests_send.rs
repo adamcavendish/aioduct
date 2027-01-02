@@ -79,23 +79,22 @@ async fn shutdown_closes_write_side() {
 }
 
 #[tokio::test]
-async fn hyper_read_write_round_trip() {
+async fn poll_read_write_round_trip() {
     use std::future::poll_fn;
-    use std::pin::Pin;
 
     let (mut upgraded, mut server) = upgraded_from_handshake().await;
 
-    let data = b"hyper-test";
-    let n = poll_fn(|cx| hyper::rt::Write::poll_write(Pin::new(&mut upgraded), cx, data))
+    let data = b"poll-test";
+    let n = poll_fn(|cx| PollWrite::poll_write(&mut upgraded, cx, data))
         .await
         .unwrap();
     assert_eq!(n, data.len());
 
-    poll_fn(|cx| hyper::rt::Write::poll_flush(Pin::new(&mut upgraded), cx))
+    poll_fn(|cx| PollWrite::poll_flush(&mut upgraded, cx))
         .await
         .unwrap();
 
-    let mut buf = [0u8; 10];
+    let mut buf = [0u8; 9];
     server.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, data);
 
@@ -103,25 +102,25 @@ async fn hyper_read_write_round_trip() {
     server.flush().await.unwrap();
 
     let mut read_buf = vec![0u8; 4];
-    poll_fn(|cx| {
-        let mut hbuf = hyper::rt::ReadBuf::new(&mut read_buf);
-        match hyper::rt::Read::poll_read(Pin::new(&mut upgraded), cx, hbuf.unfilled()) {
-            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(hbuf.filled().len())),
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-            std::task::Poll::Pending => std::task::Poll::Pending,
+    let mut filled = 0;
+    while filled < read_buf.len() {
+        match poll_fn(|cx| PollRead::poll_read(&mut upgraded, cx, &mut read_buf[filled..]))
+            .await
+            .unwrap()
+        {
+            ReadStatus::Bytes(n) => filled += n,
+            ReadStatus::Eof => panic!("unexpected EOF"),
         }
-    })
-    .await
-    .unwrap();
+    }
+    assert_eq!(&read_buf, b"back");
 }
 
 #[tokio::test]
-async fn hyper_write_shutdown() {
+async fn poll_write_shutdown() {
     use std::future::poll_fn;
-    use std::pin::Pin;
 
     let (mut upgraded, mut server) = upgraded_from_handshake().await;
-    poll_fn(|cx| hyper::rt::Write::poll_shutdown(Pin::new(&mut upgraded), cx))
+    poll_fn(|cx| PollWrite::poll_shutdown(&mut upgraded, cx))
         .await
         .unwrap();
     let mut buf = [0u8; 1];

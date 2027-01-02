@@ -3,13 +3,12 @@ use std::future::poll_fn;
 use std::io::{Read, Write};
 use std::iter::repeat_n;
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::pin::Pin;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use aioduct::HttpProtocolError;
+use aioduct::io::PollWrite;
 use futures_channel::oneshot;
-use hyper::rt::Write as HyperWrite;
 
 const CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const FRAME_DATA: u8 = 0x00;
@@ -154,14 +153,14 @@ fn spawn_peer<T: Send + 'static>(
     (url, handle)
 }
 
-async fn hyper_write_once<T: HyperWrite + Unpin>(io: &mut T, buf: &[u8]) -> usize {
-    poll_fn(|cx| HyperWrite::poll_write(Pin::new(&mut *io), cx, buf))
+async fn poll_write_once<T: PollWrite>(io: &mut T, buf: &[u8]) -> usize {
+    poll_fn(|cx| PollWrite::poll_write(io, cx, buf))
         .await
         .expect("tunnel write should succeed")
 }
 
-async fn hyper_shutdown<T: HyperWrite + Unpin>(io: &mut T) {
-    poll_fn(|cx| HyperWrite::poll_shutdown(Pin::new(&mut *io), cx))
+async fn poll_shutdown<T: PollWrite>(io: &mut T) {
+    poll_fn(|cx| PollWrite::poll_shutdown(io, cx))
         .await
         .expect("tunnel shutdown should succeed");
 }
@@ -613,8 +612,8 @@ macro_rules! http2_config_contract {
 
                 use super::super::super::{
                     LateDataExpectation, adaptive_window_bdp_peer, blackhole_keep_alive_peer,
-                    connect_tunnel_send_buf_peer, hyper_shutdown, hyper_write_once,
-                    late_data_after_reset_peer, no_ping_idle_peer, oversized_header_list_peer,
+                    connect_tunnel_send_buf_peer, late_data_after_reset_peer, no_ping_idle_peer,
+                    oversized_header_list_peer, poll_shutdown, poll_write_once,
                     wire_settings_and_large_frame_peer,
                 };
 
@@ -757,21 +756,21 @@ macro_rules! http2_config_contract {
                         assert_eq!(resp.status(), StatusCode::OK);
                         let mut upgraded = resp.upgrade().await.unwrap();
 
-                        let first_write = hyper_write_once(&mut upgraded, &payload).await;
+                        let first_write = poll_write_once(&mut upgraded, &payload).await;
                         assert_eq!(
                             first_write, 4_096,
                             "max_send_buf_size(4_096) must cap individual tunnel writes at 4,096 bytes"
                         );
                         let mut offset = first_write;
                         while offset < payload.len() {
-                            let n = hyper_write_once(&mut upgraded, &payload[offset..]).await;
+                            let n = poll_write_once(&mut upgraded, &payload[offset..]).await;
                             assert!(
                                 n > 0 && n <= 4_096,
                                 "tunnel write {n} exceeded 4,096-byte cap"
                             );
                             offset += n;
                         }
-                        hyper_shutdown(&mut upgraded).await;
+                        poll_shutdown(&mut upgraded).await;
                     })
                     .unwrap();
                     let received = tunnel_server.join().unwrap();

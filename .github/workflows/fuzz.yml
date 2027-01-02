@@ -52,6 +52,7 @@ on:
       - "crates/aioduct/src/happy_eyeballs/**"
       - "crates/aioduct/src/http_date.rs"
       - "crates/aioduct/src/http_field.rs"
+      - "crates/aioduct/src/io.rs"
       - "crates/aioduct/src/message_framing.rs"
       - "crates/aioduct/src/mode.rs"
       - "crates/aioduct/src/multipart.rs"

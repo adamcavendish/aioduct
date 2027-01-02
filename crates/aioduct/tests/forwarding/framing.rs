@@ -42,7 +42,7 @@ async fn start_h1_forwarder(
             let client = client.clone();
             let upstream = upstream.clone();
             tokio::spawn(async move {
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let _ = server_http1::Builder::new()
                     .serve_connection(
                         io,
@@ -100,7 +100,7 @@ async fn start_h2_forwarder(
             let client = client.clone();
             let upstream = upstream.clone();
             tokio::spawn(async move {
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let _ = server_http2::Builder::new(TokioExec)
                     .serve_connection(
                         io,
@@ -136,7 +136,7 @@ async fn exchange_h2(
     request: Request<Full<Bytes>>,
 ) -> Result<Response<hyper::body::Incoming>, hyper::Error> {
     let stream = TcpStream::connect(addr).await.unwrap();
-    let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+    let io = aioduct_test_server::TokioIo::new(stream);
     let (mut sender, connection) = client_http2::Builder::new(TokioExec)
         .handshake(io)
         .await
@@ -807,7 +807,7 @@ async fn start_h2_trailer_only_upstream(
             let (stream, _) = listener.accept().await.unwrap();
             let trailers = trailers.clone();
             tokio::spawn(async move {
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let _ = server_http2::Builder::new(TokioExec)
                     .serve_connection(
                         io,
@@ -1071,7 +1071,7 @@ async fn start_h2_trailer_upstream() -> SocketAddr {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             tokio::spawn(async move {
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let _ = server_http2::Builder::new(TokioExec)
                     .serve_connection(
                         io,
@@ -1099,7 +1099,7 @@ async fn start_h2_undeclared_trailer_upstream(known_length: bool) -> SocketAddr 
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             tokio::spawn(async move {
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let _ = server_http2::Builder::new(TokioExec)
                     .serve_connection(
                         io,

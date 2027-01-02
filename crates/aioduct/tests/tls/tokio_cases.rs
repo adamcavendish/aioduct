@@ -336,7 +336,7 @@ async fn custom_ca_trusts_end_to_end() {
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                    let io = aioduct_test_server::TokioIo::new(tls_stream);
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
                             io,
@@ -414,7 +414,7 @@ async fn tls13_client_rejects_tls12_server() {
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                    let io = aioduct_test_server::TokioIo::new(tls_stream);
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
                             io,
@@ -534,7 +534,7 @@ async fn mutual_tls_client_no_identity_server_requires() {
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                    let io = aioduct_test_server::TokioIo::new(tls_stream);
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
                             io,
@@ -630,7 +630,7 @@ async fn tls_sni_disabled_server_does_not_receive_sni() {
                     let sni = tls_stream.get_ref().1.server_name().map(|s| s.to_string());
                     let _ = sni_tx.send(sni);
 
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                    let io = aioduct_test_server::TokioIo::new(tls_stream);
                     let _ = hyper::server::conn::http2::Builder::new(TokioExec)
                         .serve_connection(
                             io,
@@ -751,7 +751,7 @@ async fn alpn_h2_only_client_rejects_h1_server() {
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                    let io = aioduct_test_server::TokioIo::new(tls_stream);
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
                             io,
@@ -834,7 +834,7 @@ async fn danger_accept_invalid_certs_allows_self_signed() {
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                    let io = aioduct_test_server::TokioIo::new(tls_stream);
                     let _ = hyper::server::conn::http2::Builder::new(TokioExec)
                         .serve_connection(
                             io,

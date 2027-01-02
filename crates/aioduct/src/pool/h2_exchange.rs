@@ -1679,7 +1679,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::io;
     use std::num::NonZeroUsize;
-    use std::pin::{Pin, pin};
+    use std::pin::pin;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
@@ -1688,7 +1688,6 @@ mod tests {
     use http::{Method, Request, Version};
     use http_body::Body;
     use http_body_util::Empty;
-    use hyper::rt::{Read, ReadBufCursor, Write};
     use parking_lot::Mutex as FastMutex;
 
     use super::{ExchangeBudget, H2Body};
@@ -1696,6 +1695,7 @@ mod tests {
     use crate::h2_proto::frame::{self, Reason};
     use crate::h2_proto::hpack::{Encoder, Indexing};
     use crate::h2_transport::handshake;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
     use crate::mode::SendMode;
     use crate::observer::{
         ConnectionObservation, ConnectionObservationEvent, ConnectionObservationOwner, Interest,
@@ -1789,43 +1789,44 @@ mod tests {
         }
     }
 
-    impl Read for MockClientIo {
+    impl PollRead for MockClientIo {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             cx: &mut Context<'_>,
-            mut buf: ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             let mut st = self.state.lock();
             if let Some(kind) = st.read_error.take() {
                 return Poll::Ready(Err(io::Error::new(kind, "injected peer read error")));
             }
             if !st.peer_to_client.is_empty() {
-                let max = buf.remaining().min(st.peer_to_client.len());
-                let mut tmp = vec![0u8; max];
-                for byte in &mut tmp {
-                    *byte = st.peer_to_client.pop_front().unwrap();
+                let mut copied = 0usize;
+                for slot in buf.iter_mut() {
+                    let Some(byte) = st.peer_to_client.pop_front() else {
+                        break;
+                    };
+                    *slot = byte;
+                    copied += 1;
                 }
-                buf.put_slice(&tmp);
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(ReadStatus::Bytes(copied)));
             }
             if st.peer_eof {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(ReadStatus::Eof));
             }
             st.client_read_waker = Some(cx.waker().clone());
             Poll::Pending
         }
     }
 
-    impl Write for MockClientIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for MockClientIo {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             let mut st = self.state.lock();
             if st.pause_flush {
                 st.client_write_waker = Some(cx.waker().clone());
@@ -1834,7 +1835,7 @@ mod tests {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }

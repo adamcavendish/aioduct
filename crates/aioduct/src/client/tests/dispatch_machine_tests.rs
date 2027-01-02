@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -30,6 +29,7 @@ use crate::body::BoxBodySend;
 use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeAction, H2cProbeCache, H2cProbeKey};
+use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 use crate::mode::SendMode;
 use crate::pool::{
     ConnectionPool, H2Body, PoolKey, PooledConnection, ProtocolHint, ProxyRoute, RejectedAlias,
@@ -38,6 +38,7 @@ use crate::proxy::{ProxyChain, ProxyConfig};
 use crate::redirect::RedirectPolicy;
 use crate::response::Response;
 use crate::runtime::RuntimeCompletion;
+use crate::runtime::hyper_io::HyperIo;
 use crate::runtime::task_group::TaskGroup;
 use crate::timeout::FirstByte;
 use crate::tls::TlsInfo;
@@ -115,30 +116,25 @@ fn empty_core() -> HttpEngineCore<()> {
 
 struct NullIo;
 
-impl hyper::rt::Read for NullIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        _buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for NullIo {
+    fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
         Poll::Pending
     }
 }
 
-impl hyper::rt::Write for NullIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for NullIo {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -189,10 +185,11 @@ fn make_test_response(status: StatusCode) -> Response {
 }
 
 fn sync_h1_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
-    let (sender, driver) = hyper::client::conn::http1::handshake::<_, BoxBodySend>(NullIo)
-        .now_or_never()
-        .expect("http1 handshake resolves immediately")
-        .expect("http1 handshake succeeds");
+    let (sender, driver) =
+        hyper::client::conn::http1::handshake::<_, BoxBodySend>(HyperIo::new(NullIo))
+            .now_or_never()
+            .expect("http1 handshake resolves immediately")
+            .expect("http1 handshake succeeds");
     (PooledConnection::new_h1(sender), Box::new(driver))
 }
 
@@ -1757,7 +1754,10 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
         crate::runtime::test_runtime::DevPollRuntime,
         _,
         H2Body<BoxBodySend>,
-    >(aioduct_test_server::TokioIo::new(client_io), None);
+    >(
+        crate::runtime::test_runtime::DevTokioIo::new(client_io),
+        None,
+    );
     let driver_task = tokio::spawn(driver);
     let group = TaskGroup::default();
     let mut pooled_h2 = PooledConnection::new_h2(sender);

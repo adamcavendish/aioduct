@@ -40,6 +40,7 @@ use crate::core::time::MonoTime;
 use crate::decompress::AcceptEncoding;
 use crate::error::{AioductError, HttpProtocolError, IoError, PeerOrigin};
 use crate::h2c_probe::H2cProbeCache;
+use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
     AttemptEvent, AttemptObserver, ConnectionAcquisitionEvent, ConnectionAcquisitionPhase,
@@ -50,6 +51,7 @@ use crate::observer::{
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::redirect::RedirectPolicy;
 use crate::response::{Response, ResponseBody};
+use crate::runtime::hyper_io::HyperIo;
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::FirstByte;
@@ -470,42 +472,39 @@ impl MockIo {
     }
 }
 
-impl hyper::rt::Read for MockIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
+impl PollRead for MockIo {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
+        }
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(ReadStatus::Eof));
         }
         if state.read_buf.is_empty() {
             if state.read_eof {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(ReadStatus::Eof));
             }
             state.read_waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
-        let remaining = buf.remaining();
         let mut copied = 0usize;
-        while copied < remaining {
+        for slot in buf.iter_mut() {
             let Some(byte) = state.read_buf.pop_front() else {
                 break;
             };
-            buf.put_slice(&[byte]);
+            *slot = byte;
             copied += 1;
         }
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(ReadStatus::Bytes(copied)))
     }
 }
 
-impl hyper::rt::Write for MockIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl PollWrite for MockIo {
+    fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return Poll::Ready(Err(io::Error::new(
@@ -516,11 +515,11 @@ impl hyper::rt::Write for MockIo {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -713,7 +712,9 @@ fn make_h1_conn<B: Body<Data = Bytes, Error = AioductError> + Unpin + Send + 'st
     initial_read: &[u8],
 ) -> Option<(PooledConnection<B>, MockDriver, Option<TaskGroup>, MockIo)> {
     let io = MockIo::new(initial_read);
-    let mut handshake = pin!(hyper::client::conn::http1::handshake::<_, B>(io.clone()));
+    let mut handshake = pin!(hyper::client::conn::http1::handshake::<_, B>(HyperIo::new(
+        io.clone()
+    )));
     let mut cx = Context::from_waker(Waker::noop());
     let Poll::Ready(Ok((sender, conn))) = handshake.as_mut().poll(&mut cx) else {
         return None;
@@ -771,7 +772,7 @@ fn make_h1_local_pair(
 )> {
     let io = MockIo::new(initial_read);
     let mut handshake = pin!(hyper::client::conn::http1::handshake::<_, BoxBodyLocal>(
-        io.clone()
+        HyperIo::new(io.clone())
     ));
     let mut cx = Context::from_waker(Waker::noop());
     let Poll::Ready(Ok((sender, conn))) = handshake.as_mut().poll(&mut cx) else {

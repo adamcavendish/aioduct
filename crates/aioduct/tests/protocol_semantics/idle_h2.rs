@@ -1,11 +1,12 @@
 use std::io::{self, ErrorKind};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use aioduct::body::StreamingBody;
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use aioduct::{
     AioductError, ConnectionAssociation, ConnectionObservation, ConnectionObservationEvent,
     HttpProtocolError, Interest, NoopRequestObservation, Observer, RequestInfo, RuntimeCompletion,
@@ -16,7 +17,6 @@ use futures_util::future::{Either, select};
 use futures_util::stream;
 use http_body::Frame;
 use http_body_util::StreamBody;
-use hyper::rt::{Read, ReadBufCursor, Write};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const PING_ACK_PREFIX: [u8; 9] = [0, 0, 8, 6, 1, 0, 0, 0, 0];
@@ -67,22 +67,14 @@ impl<S: SocketConfig> SocketConfig for FailFrameWrite<S> {
     }
 }
 
-impl<S: Read + Unpin> Read for FailFrameWrite<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+impl<S: PollRead> PollRead for FailFrameWrite<S> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        self.inner.poll_read(cx, buf)
     }
 }
 
-impl<S: Write + Unpin> Write for FailFrameWrite<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl<S: PollWrite> PollWrite for FailFrameWrite<S> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if let Some(prefix) = self.fail_prefix
             && buf.starts_with(&prefix)
         {
@@ -91,15 +83,15 @@ impl<S: Write + Unpin> Write for FailFrameWrite<S> {
             }
             return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
         }
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        self.inner.poll_write(cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_shutdown(cx)
     }
 }
 

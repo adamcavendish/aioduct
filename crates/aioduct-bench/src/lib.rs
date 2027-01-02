@@ -21,7 +21,7 @@ pub async fn start_http1_server(body: Bytes) -> SocketAddr {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             stream.set_nodelay(true).unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = hyper_util::rt::TokioIo::new(stream);
             let body = body.clone();
             tokio::spawn(async move {
                 let _ = server_http1::Builder::new()
@@ -59,7 +59,7 @@ pub async fn start_h2c_server(body: Bytes) -> SocketAddr {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             stream.set_nodelay(true).unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = hyper_util::rt::TokioIo::new(stream);
             let body = body.clone();
             tokio::spawn(async move {
                 let mut builder = server_http2::Builder::new(TokioExec);
@@ -88,7 +88,7 @@ pub async fn start_h2c_echo_server() -> SocketAddr {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             stream.set_nodelay(true).unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = hyper_util::rt::TokioIo::new(stream);
             tokio::spawn(async move {
                 let mut builder = server_http2::Builder::new(TokioExec);
                 builder
@@ -121,7 +121,7 @@ pub async fn start_echo_server() -> SocketAddr {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             stream.set_nodelay(true).unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = hyper_util::rt::TokioIo::new(stream);
             tokio::spawn(async move {
                 let _ = server_http1::Builder::new()
                     .serve_connection(
@@ -150,7 +150,7 @@ pub async fn start_sse_server(event_count: usize) -> SocketAddr {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             stream.set_nodelay(true).unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = hyper_util::rt::TokioIo::new(stream);
             tokio::spawn(async move {
                 let _ = server_http1::Builder::new()
                     .serve_connection(
@@ -183,7 +183,7 @@ pub async fn start_range_server(total_size: usize) -> SocketAddr {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             stream.set_nodelay(true).unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let io = hyper_util::rt::TokioIo::new(stream);
             let data = data.clone();
             tokio::spawn(async move {
                 let _ = server_http1::Builder::new()

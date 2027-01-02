@@ -15,7 +15,7 @@ use crate::observer::{
 };
 use crate::pool::{PoolKey, PooledConnection, ProtocolHint, ProxyRoute};
 use crate::runtime::executor::poll_executor;
-use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector, DevTokioIo};
 
 mod contract;
 
@@ -202,7 +202,7 @@ async fn pooled_h1_recovery_strips_synthesized_te_connection_for_h2_and_h1_retry
         DevPollRuntime,
         _,
         crate::pool::H2Body<BoxBodySend>,
-    >(TokioIo::new(client_io), None);
+    >(DevTokioIo::new(client_io), None);
     let driver_task = tokio::spawn(h2_driver);
     let mut pooled_h2 = PooledConnection::new_h2(h2_sender);
     let response = Core::try_send_on_pooled_connection::<crate::mode::SendMode>(
@@ -287,7 +287,7 @@ async fn pooled_h1_recovery_strips_synthesized_te_connection_for_h2_and_h1_retry
         DevPollRuntime,
         _,
         crate::pool::H2Body<BoxBodySend>,
-    >(TokioIo::new(client_io), None);
+    >(DevTokioIo::new(client_io), None);
     let pooled_h2 = PooledConnection::new_h2(h2_sender);
     let err = Core::finalize_deferred_request_headers(&mut request, &pooled_h2).unwrap_err();
     assert!(
@@ -316,7 +316,7 @@ async fn pooled_h2_rejection_recovers_exact_unsent_request() {
         DevPollRuntime,
         _,
         crate::pool::H2Body<BoxBodySend>,
-    >(TokioIo::new(client_io), None);
+    >(DevTokioIo::new(client_io), None);
     drop(connection);
 
     // Pre-submit rejection returns the exact untouched request without mutating
@@ -335,7 +335,7 @@ async fn pooled_h2_rejection_recovers_exact_unsent_request() {
         DevPollRuntime,
         _,
         crate::pool::H2Body<BoxBodySend>,
-    >(TokioIo::new(goaway_client_io), None);
+    >(DevTokioIo::new(goaway_client_io), None);
     goaway_sender.control().mark_goaway(
         crate::h2_transport::state::RemoteGoAwayInfo {
             last_stream_id: 1,
@@ -386,7 +386,7 @@ async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
         DevPollRuntime,
         _,
         crate::pool::H2Body<BoxBodySend>,
-    >(TokioIo::new(client_io), None);
+    >(DevTokioIo::new(client_io), None);
     let driver = tokio::spawn(connection);
     let mut conn = PooledConnection::new_h2(sender);
     let uri: http::Uri = "https://example.test/upload".parse().unwrap();
@@ -653,7 +653,7 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
             DevPollRuntime,
             _,
             crate::pool::H2Body<BoxBodySend>,
-        >(TokioIo::new(io), None);
+        >(DevTokioIo::new(io), None);
         connections.push(PooledConnection::new_h2(sender));
         drivers.push((driver, peer));
     }

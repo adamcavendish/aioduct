@@ -8,9 +8,15 @@ mod local_handoff;
 mod managed;
 mod observation;
 
+use std::io;
+#[cfg(feature = "tokio")]
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::io::{
+    PollRead, PollWrite, ReadStatus, empty_read_buf_error, total_io_slice_len,
+    validate_read_status, validate_write_len,
+};
 use crate::mode::{ExecutionMode, SendMode};
 use crate::observer::{ChannelDetachReason, ChannelIoOperation};
 
@@ -32,7 +38,7 @@ pub(crate) enum PendingUpgrade {
 ///   (`compio`).
 ///
 /// Buffered bytes are read first. The handle retains the tunnel's transport or
-/// stream lease and implements Hyper's `Read` and `Write` traits (plus Tokio's
+/// stream lease and implements [`PollRead`] and [`PollWrite`] (plus Tokio's
 /// `AsyncRead`/`AsyncWrite` when the `tokio` feature is enabled).
 pub struct RawUpgraded<M: ExecutionMode = SendMode> {
     // Field drop order is significant: drop the upgraded I/O before releasing
@@ -51,7 +57,7 @@ pub struct RawUpgraded<M: ExecutionMode = SendMode> {
 ///
 /// Obtained by calling [`Response::upgrade()`](crate::Response::upgrade) after
 /// receiving an HTTP/1 upgrade or a successful CONNECT tunnel. Implements
-/// Hyper's `Read` and `Write` traits (and Tokio's `AsyncRead`/`AsyncWrite`
+/// [`PollRead`] and [`PollWrite`] (and Tokio's `AsyncRead`/`AsyncWrite`
 /// when the `tokio` feature is enabled) for use with WebSocket libraries.
 pub struct Upgraded<M: ExecutionMode = SendMode> {
     // Drop the underlying I/O and leases before detaching channel observation.
@@ -81,54 +87,61 @@ impl<M: ExecutionMode> std::fmt::Debug for Upgraded<M> {
     }
 }
 
-impl<M: ExecutionMode> hyper::rt::Read for RawUpgraded<M> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
+impl<M: ExecutionMode> PollRead for RawUpgraded<M> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        self.io.poll_read(cx, buf)
     }
 }
 
-impl<M: ExecutionMode> hyper::rt::Write for RawUpgraded<M> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
+impl<M: ExecutionMode> PollWrite for RawUpgraded<M> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.io.poll_write(cx, buf)
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.poll_flush(cx)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.io.poll_write_vectored(cx, bufs)
     }
 }
 
 #[cfg(feature = "tokio")]
-fn poll_tokio_read<T: hyper::rt::Read>(
-    io: Pin<&mut T>,
+fn poll_tokio_read<T: PollRead>(
+    io: &mut T,
     cx: &mut Context<'_>,
     buf: &mut tokio::io::ReadBuf<'_>,
-) -> Poll<std::io::Result<()>> {
-    let n = {
-        // SAFETY: Hyper reborrows only the unfilled tail and preserves initialized bytes.
-        let unfilled = unsafe { buf.unfilled_mut() };
-        let mut hbuf = hyper::rt::ReadBuf::uninit(unfilled);
-        match io.poll_read(cx, hbuf.unfilled()) {
-            Poll::Ready(Ok(())) => hbuf.filled().len(),
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        }
-    };
-    // SAFETY: Hyper initialized and filled exactly `n` bytes in the borrowed Tokio tail.
-    unsafe { buf.assume_init(n) };
-    buf.advance(n);
-    Poll::Ready(Ok(()))
+) -> Poll<io::Result<()>> {
+    if buf.remaining() == 0 {
+        return Poll::Ready(Ok(()));
+    }
+    let dst = buf.initialize_unfilled();
+    let cap = dst.len();
+    match io.poll_read(cx, dst) {
+        Poll::Ready(Ok(status)) => match validate_read_status(status, cap) {
+            Ok(ReadStatus::Eof) => Poll::Ready(Ok(())),
+            Ok(ReadStatus::Bytes(n)) => {
+                buf.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            Err(error) => Poll::Ready(Err(error)),
+        },
+        Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        Poll::Pending => Poll::Pending,
+    }
 }
 
 #[cfg(feature = "tokio")]
@@ -137,8 +150,8 @@ impl<M: ExecutionMode> tokio::io::AsyncRead for RawUpgraded<M> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        poll_tokio_read(self, cx, buf)
+    ) -> Poll<io::Result<()>> {
+        poll_tokio_read(self.get_mut(), cx, buf)
     }
 }
 
@@ -148,50 +161,51 @@ impl<M: ExecutionMode> tokio::io::AsyncWrite for RawUpgraded<M> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        hyper::rt::Write::poll_write(self, cx, buf)
+    ) -> Poll<io::Result<usize>> {
+        PollWrite::poll_write(self.get_mut(), cx, buf)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        hyper::rt::Write::poll_flush(self, cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        PollWrite::poll_flush(self.get_mut(), cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        hyper::rt::Write::poll_shutdown(self, cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        PollWrite::poll_shutdown(self.get_mut(), cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        PollWrite::is_write_vectored(self)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        PollWrite::poll_write_vectored(self.get_mut(), cx, bufs)
     }
 }
 
-impl<M: ExecutionMode> hyper::rt::Read for Upgraded<M> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if self.continuation.is_none() {
-            return Pin::new(&mut self.inner).poll_read(cx, buf);
+impl<M: ExecutionMode> PollRead for Upgraded<M> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<ReadStatus>> {
+        if buf.is_empty() {
+            return Poll::Ready(Err(empty_read_buf_error()));
         }
-        let available = buf.remaining();
-        let result = {
-            // SAFETY: the child cursor borrows the caller's unfilled memory without
-            // de-initializing bytes; only a successful read's filled extent is committed.
-            let mut child = hyper::rt::ReadBuf::uninit(unsafe { buf.as_mut() });
-            match Pin::new(&mut self.inner).poll_read(cx, child.unfilled()) {
-                Poll::Ready(Ok(())) => Poll::Ready(Ok(child.filled().len())),
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                Poll::Pending => Poll::Pending,
-            }
-        };
-        match result {
-            Poll::Ready(Ok(delivered)) => {
-                // SAFETY: delivered is the filled length of this cursor's child buffer.
-                unsafe {
-                    buf.advance(delivered);
+        let cap = buf.len();
+        match self.inner.poll_read(cx, buf) {
+            Poll::Ready(Ok(status)) => match validate_read_status(status, cap) {
+                Ok(valid) => {
+                    if let Some(channel) = &mut self.continuation {
+                        channel.read(valid);
+                    }
+                    Poll::Ready(Ok(valid))
                 }
-                if let Some(channel) = &mut self.continuation {
-                    channel.read(available, delivered);
-                }
-                Poll::Ready(Ok(()))
-            }
+                Err(error) => Poll::Ready(observation::io_error(
+                    &self.continuation,
+                    ChannelIoOperation::Read,
+                    error,
+                )),
+            },
             Poll::Ready(Err(error)) => Poll::Ready(observation::io_error(
                 &self.continuation,
                 ChannelIoOperation::Read,
@@ -202,19 +216,25 @@ impl<M: ExecutionMode> hyper::rt::Read for Upgraded<M> {
     }
 }
 
-impl<M: ExecutionMode> hyper::rt::Write for Upgraded<M> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match Pin::new(&mut self.inner).poll_write(cx, buf) {
-            Poll::Ready(Ok(accepted)) => {
-                if let Some(channel) = &mut self.continuation {
-                    channel.written(accepted);
+impl<M: ExecutionMode> PollWrite for Upgraded<M> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match self.inner.poll_write(cx, buf) {
+            Poll::Ready(Ok(accepted)) => match validate_write_len(accepted, buf.len()) {
+                Ok(valid) => {
+                    if let Some(channel) = &mut self.continuation {
+                        channel.written(valid);
+                    }
+                    Poll::Ready(Ok(valid))
                 }
-                Poll::Ready(Ok(accepted))
-            }
+                Err(error) => Poll::Ready(observation::io_error(
+                    &self.continuation,
+                    ChannelIoOperation::Write,
+                    error,
+                )),
+            },
             Poll::Ready(Err(error)) => Poll::Ready(observation::io_error(
                 &self.continuation,
                 ChannelIoOperation::Write,
@@ -224,8 +244,8 @@ impl<M: ExecutionMode> hyper::rt::Write for Upgraded<M> {
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match Pin::new(&mut self.inner).poll_flush(cx) {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.inner.poll_flush(cx) {
             Poll::Ready(Err(error)) => Poll::Ready(observation::io_error(
                 &self.continuation,
                 ChannelIoOperation::Flush,
@@ -235,8 +255,8 @@ impl<M: ExecutionMode> hyper::rt::Write for Upgraded<M> {
         }
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.inner.poll_shutdown(cx) {
             Poll::Ready(Ok(())) => {
                 if let Some(channel) = &mut self.continuation {
                     channel.shutdown();
@@ -251,6 +271,42 @@ impl<M: ExecutionMode> hyper::rt::Write for Upgraded<M> {
             Poll::Pending => Poll::Pending,
         }
     }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let offered = total_io_slice_len(bufs);
+        if offered == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        match self.inner.poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(accepted)) => match validate_write_len(accepted, offered) {
+                Ok(valid) => {
+                    if let Some(channel) = &mut self.continuation {
+                        channel.written(valid);
+                    }
+                    Poll::Ready(Ok(valid))
+                }
+                Err(error) => Poll::Ready(observation::io_error(
+                    &self.continuation,
+                    ChannelIoOperation::Write,
+                    error,
+                )),
+            },
+            Poll::Ready(Err(error)) => Poll::Ready(observation::io_error(
+                &self.continuation,
+                ChannelIoOperation::Write,
+                error,
+            )),
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 #[cfg(feature = "tokio")]
@@ -259,8 +315,8 @@ impl<M: ExecutionMode> tokio::io::AsyncRead for Upgraded<M> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        poll_tokio_read(self, cx, buf)
+    ) -> Poll<io::Result<()>> {
+        poll_tokio_read(self.get_mut(), cx, buf)
     }
 }
 
@@ -270,16 +326,28 @@ impl<M: ExecutionMode> tokio::io::AsyncWrite for Upgraded<M> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        hyper::rt::Write::poll_write(self, cx, buf)
+    ) -> Poll<io::Result<usize>> {
+        PollWrite::poll_write(self.get_mut(), cx, buf)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        hyper::rt::Write::poll_flush(self, cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        PollWrite::poll_flush(self.get_mut(), cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        hyper::rt::Write::poll_shutdown(self, cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        PollWrite::poll_shutdown(self.get_mut(), cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        PollWrite::is_write_vectored(self)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        PollWrite::poll_write_vectored(self.get_mut(), cx, bufs)
     }
 }
 

@@ -161,9 +161,13 @@ impl LocalUpgrade {
 }
 
 impl LocalH1Handoff {
-    pub async fn deliver<I>(self, parts: hyper::client::conn::http1::Parts<I>)
-    where
-        I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    // TODO(#810): Replace `hyper::client::conn::http1::Parts<HyperIo<I>>` with
+    // native `h1_transport` upgrade parts once Hyper HTTP/1.1 is removed.
+    pub async fn deliver<I>(
+        self,
+        parts: hyper::client::conn::http1::Parts<crate::runtime::hyper_io::HyperIo<I>>,
+    ) where
+        I: crate::io::PollRead + crate::io::PollWrite + Unpin + 'static,
     {
         let Some(claims) = self.driver_finished() else {
             return;
@@ -175,7 +179,8 @@ impl LocalH1Handoff {
         let Some(slot) = slot else {
             return;
         };
-        let (io, owner) = ManagedIo::new(LocalBufferedIo::new(parts.io, parts.read_buf));
+        let (io, owner) =
+            ManagedIo::new(LocalBufferedIo::new(parts.io.into_inner(), parts.read_buf));
         slot.replace(Some(RawUpgraded::<LocalMode>::from_managed(io)));
         drop(slot);
         if claim.ready.send(()).is_ok() {

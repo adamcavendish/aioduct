@@ -376,7 +376,7 @@ fn normalize_san_dns_name(dns: &str) -> Option<String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub trait TlsConnect<S>: Send + Sync + 'static {
     /// The TLS-wrapped stream type returned after handshake.
-    type Stream: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static;
+    type Stream: crate::io::PollRead + crate::io::PollWrite + Send + Unpin + 'static;
 
     /// Perform a TLS handshake over the given TCP stream.
     fn connect(

@@ -227,6 +227,7 @@ use crate::dns::proto::pool::{
     FramedAttemptPolicy, FramedFailureAction, MuxAcquireDecision, MuxPoolBucket,
 };
 use crate::dns::proto::pool::{IdlePoolBucket, InlineKeepAliveAttemptPolicy, RetryAction};
+use crate::io::{PollRead, PollWrite};
 use crate::runtime::RuntimeCompletion;
 #[cfg(feature = "compio")]
 use crate::runtime::compio_rt::CompioRuntimeScope;
@@ -358,7 +359,7 @@ impl QuicMuxHandle for Doh3MuxHandle {
 ))]
 trait QuicPoolKey<S>: Eq + Hash + Clone + 'static
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     type Handle: QuicMuxHandle;
 
@@ -373,7 +374,7 @@ where
 ))]
 impl<S> QuicPoolKey<S> for DoqServerKey
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     type Handle = DoqMuxHandle;
 
@@ -390,7 +391,7 @@ where
 ))]
 impl<S> QuicPoolKey<S> for Doh3ServerKey
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     type Handle = Doh3MuxHandle;
 
@@ -404,7 +405,7 @@ where
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 pub(super) struct RuntimeBucket<S>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     framed: MuxPoolBucket<FramedServerKey, FramedMuxHandle, Arc<DialSlot>>,
     #[cfg(feature = "doh")]
@@ -420,7 +421,7 @@ where
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 impl<S> RuntimeBucket<S>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     pub(super) fn new() -> Self {
         Self {
@@ -442,7 +443,7 @@ where
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 pub(super) trait BucketAccess<S>: 'static
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     fn with_bucket<R>(&self, f: impl FnOnce(&mut RuntimeBucket<S>) -> R) -> R;
     fn clone_access(&self) -> Self;
@@ -451,7 +452,7 @@ where
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 impl<S> BucketAccess<S> for Arc<Mutex<RuntimeBucket<S>>>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     fn with_bucket<R>(&self, f: impl FnOnce(&mut RuntimeBucket<S>) -> R) -> R {
         let mut guard = self.lock();
@@ -466,7 +467,7 @@ where
 #[cfg(any(feature = "compio", test))]
 impl<S> BucketAccess<S> for std::rc::Rc<std::cell::RefCell<RuntimeBucket<S>>>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     fn with_bucket<R>(&self, f: impl FnOnce(&mut RuntimeBucket<S>) -> R) -> R {
         let mut guard = self.borrow_mut();
@@ -488,7 +489,7 @@ where
 ))]
 trait QuicMuxSpawner<BucketStream, T, K>
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     K: QuicPoolKey<BucketStream>,
 {
@@ -538,7 +539,7 @@ fn acquire_quic_from_bucket<BucketStream, B, K>(
     config: DnsPoolConfig,
 ) -> MuxAcquireDecision<K::Handle, Arc<DialSlot>>
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     B: BucketAccess<BucketStream>,
     K: QuicPoolKey<BucketStream>,
 {
@@ -561,7 +562,7 @@ where
 ))]
 fn clear_quic_dial<BucketStream, B, K>(bucket: &B, key: &K, slot_id: u64)
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     B: BucketAccess<BucketStream>,
     K: QuicPoolKey<BucketStream>,
 {
@@ -576,7 +577,7 @@ where
 ))]
 fn evict_quic_id<BucketStream, B, K>(bucket: &B, key: &K, conn_id: u64)
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     B: BucketAccess<BucketStream>,
     K: QuicPoolKey<BucketStream>,
 {
@@ -596,7 +597,7 @@ fn install_quic_handle<BucketStream, B, K>(
     now: MonoTime,
     config: DnsPoolConfig,
 ) where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     B: BucketAccess<BucketStream>,
     K: QuicPoolKey<BucketStream>,
 {
@@ -621,7 +622,7 @@ fn create_and_install_doq_mux<BucketStream, T, B>(
     shutdown: Arc<ShutdownSignal>,
 ) -> (DoqMuxHandle, DoqMuxDriver<T, impl FnOnce(u64) + 'static>)
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     B: BucketAccess<BucketStream>,
 {
@@ -673,7 +674,7 @@ async fn execute_pooled_doq<BucketStream, T, Spawner>(
     mut spawner: Spawner,
 ) -> Result<Vec<u8>, DnsError>
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     Spawner: QuicMuxSpawner<BucketStream, T, DoqServerKey>,
 {
@@ -757,7 +758,7 @@ fn create_and_install_doh3_mux<BucketStream, T, B>(
     shutdown: Arc<ShutdownSignal>,
 ) -> (Doh3MuxHandle, Doh3MuxDriver<T, impl FnOnce(u64) + 'static>)
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     B: BucketAccess<BucketStream>,
 {
@@ -803,7 +804,7 @@ async fn execute_pooled_doh3<BucketStream, T, Spawner>(
     mut spawner: Spawner,
 ) -> Result<DohExchangeReply, DnsError>
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     Spawner: QuicMuxSpawner<BucketStream, T, Doh3ServerKey>,
 {
@@ -880,8 +881,8 @@ where
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 trait FramedMuxSpawner<BucketStream, S, T>
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
 {
     type Bucket: BucketAccess<BucketStream>;
@@ -901,7 +902,7 @@ where
 
 struct InlineKeepAliveBucket<S>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    S: PollRead + PollWrite + Unpin + Send + 'static,
 {
     tcp_idle: IdlePoolBucket<SocketAddr, S>,
     #[cfg(feature = "dot")]
@@ -914,7 +915,7 @@ where
 
 impl<S> InlineKeepAliveBucket<S>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    S: PollRead + PollWrite + Unpin + Send + 'static,
 {
     fn new() -> Self {
         Self {
@@ -1167,7 +1168,7 @@ fn acquire_framed_from_bucket<BucketStream, B>(
     config: DnsPoolConfig,
 ) -> MuxAcquireDecision<FramedMuxHandle, Arc<DialSlot>>
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     B: BucketAccess<BucketStream>,
 {
     let outcome = bucket.with_bucket(|b| {
@@ -1186,7 +1187,7 @@ where
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 fn clear_framed_dial<BucketStream, B>(bucket: &B, key: &FramedServerKey, slot_id: u64)
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     B: BucketAccess<BucketStream>,
 {
     let cleared = bucket.with_bucket(|b| b.framed.clear_dial_if(key, |d| d.id() == slot_id));
@@ -1196,7 +1197,7 @@ where
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 fn evict_framed_id<BucketStream, B>(bucket: &B, key: &FramedServerKey, conn_id: u64)
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     B: BucketAccess<BucketStream>,
 {
     let evicted = bucket.with_bucket(|b| b.framed.evict_conn_if(key, |c| c.id() == conn_id));
@@ -1210,7 +1211,7 @@ fn install_framed_handle<BucketStream, B>(
     handle: FramedMuxHandle,
     config: DnsPoolConfig,
 ) where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
     B: BucketAccess<BucketStream>,
 {
     let outcome = bucket.with_bucket(|b| {
@@ -1241,8 +1242,8 @@ async fn execute_pooled_framed<BucketStream, S, T, DialFn, DialFut, Spawner>(
     mut spawner: Spawner,
 ) -> Result<Vec<u8>, DnsError>
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     DialFn: FnMut() -> DialFut,
     DialFut: Future<Output = Result<S, DnsError>>,
@@ -1328,7 +1329,7 @@ fn acquire_doh_from_bucket<S, T, B>(
     policy: DohAcquirePolicy,
 ) -> DohAcquire<S, T>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     B: BucketAccess<S>,
 {
@@ -1382,7 +1383,7 @@ fn park_idle_h1<S, T, B>(
     mut h1: IdleH1Conn<TlsStream<S>>,
     config: DnsPoolConfig,
 ) where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     B: BucketAccess<S>,
 {
@@ -1411,7 +1412,7 @@ fn park_idle_h1<S, T, B>(
 ))]
 fn evict_h2_id<S, B>(bucket: &B, key: &DohServerKey, conn_id: u64)
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     B: BucketAccess<S>,
 {
     let evicted_h2 = bucket.with_bucket(|b| b.doh.evict_h2_if(key, |h| h.id() == conn_id));
@@ -1428,7 +1429,7 @@ fn install_h2_handle<S, T, B>(
     h2: PooledH2Handle,
     config: DnsPoolConfig,
 ) where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     B: BucketAccess<S>,
 {
@@ -1452,7 +1453,7 @@ fn install_h2_handle<S, T, B>(
 ))]
 fn clear_doh_dial<S, B>(bucket: &B, key: &DohServerKey, slot_id: u64)
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     B: BucketAccess<S>,
 {
     let cleared = bucket.with_bucket(|b| b.doh.clear_dial_if(key, |d| d.id() == slot_id));
@@ -1655,8 +1656,8 @@ fn create_and_install_framed_mux<BucketStream, S, T, B>(
     FramedMuxDriver<S, T, impl FnOnce(u64) + 'static>,
 )
 where
-    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    BucketStream: PollRead + PollWrite + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
     T: DnsTransport,
     B: BucketAccess<BucketStream>,
 {
@@ -1750,7 +1751,7 @@ struct SendPoolSpawner<Sp: SendRuntimeSpawner>(Sp);
 impl<Sp, S> FramedMuxSpawner<SendStream<Sp>, S, Sp::Transport> for SendPoolSpawner<Sp>
 where
     Sp: SendRuntimeSpawner,
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    S: PollRead + PollWrite + Unpin + Send + 'static,
 {
     type Bucket = SendBucket<Sp>;
 
@@ -1851,7 +1852,7 @@ struct CompioPoolSpawner(CompioRuntimeScope);
 #[cfg(feature = "compio")]
 impl<S> FramedMuxSpawner<CompioStream, S, super::transport::CompioTransport> for CompioPoolSpawner
 where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: PollRead + PollWrite + Unpin + 'static,
 {
     type Bucket = CompioBucket;
 
@@ -2430,7 +2431,7 @@ async fn execute_inline_framed<R, K, S, DialFut>(
 where
     R: RuntimeCompletion,
     K: Eq + Hash + Clone,
-    S: hyper::rt::Read + hyper::rt::Write + Unpin,
+    S: PollRead + PollWrite + Unpin,
     DialFut: Future<Output = Result<S, DnsError>>,
 {
     let mut policy = InlineKeepAliveAttemptPolicy::new();
@@ -2758,6 +2759,7 @@ pub(crate) mod fuzz_harness {
     use crate::dns::DnsError;
     use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
     use crate::dns::proto::pool::IdlePoolLimits;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
 
     thread_local! {
         static DNS_POOL_CLOCK: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
@@ -2850,12 +2852,15 @@ pub(crate) mod fuzz_harness {
         }
     }
 
-    impl hyper::rt::Read for FuzzMemoryDuplex {
+    impl PollRead for FuzzMemoryDuplex {
         fn poll_read(
-            self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            mut buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             let mut pipe = self.inner.s2c.lock();
             if pipe.read_interrupted_once {
                 pipe.read_interrupted_once = false;
@@ -2865,29 +2870,25 @@ pub(crate) mod fuzz_harness {
                 return Poll::Ready(Err(io::Error::new(kind, "fuzz read err")));
             }
             if !pipe.buf.is_empty() {
-                let max = buf.remaining().min(pipe.buf.len()).min(pipe.max_read_chunk);
-                let mut tmp = vec![0u8; max];
-                for slot in &mut tmp {
-                    if let Some(b) = pipe.buf.pop_front() {
-                        *slot = b;
-                    }
+                let cap = pipe.max_read_chunk.max(1).min(buf.len());
+                let max = pipe.buf.len().min(cap);
+                for (slot, b) in buf[..max].iter_mut().zip(pipe.buf.drain(..max)) {
+                    *slot = b;
                 }
-                buf.put_slice(&tmp);
-                return Poll::Ready(Ok(()));
+                Poll::Ready(Ok(ReadStatus::Bytes(max)))
+            } else if pipe.closed {
+                Poll::Ready(Ok(ReadStatus::Eof))
+            } else {
+                Poll::Pending
             }
-            if pipe.closed {
-                return Poll::Ready(Ok(()));
-            }
-            Poll::Pending
         }
     }
 
-    impl hyper::rt::Write for FuzzMemoryDuplex {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for FuzzMemoryDuplex {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
             let mut pipe = self.inner.c2s.lock();
             if pipe.write_pending_once {
                 pipe.write_pending_once = false;
@@ -2912,7 +2913,7 @@ pub(crate) mod fuzz_harness {
             Poll::Ready(Ok(n))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             let pipe = self.inner.c2s.lock();
             if let Some(kind) = pipe.write_error {
                 return Poll::Ready(Err(io::Error::new(kind, "fuzz flush err")));
@@ -2920,7 +2921,7 @@ pub(crate) mod fuzz_harness {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.inner.c2s.lock().closed = true;
             Poll::Ready(Ok(()))
         }

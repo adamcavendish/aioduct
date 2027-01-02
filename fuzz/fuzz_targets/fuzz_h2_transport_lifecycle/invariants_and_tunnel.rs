@@ -16,10 +16,10 @@ use aioduct::__fuzz::h2_transport::shim::attach_fuzz_h2_permit;
 use aioduct::__fuzz::h2_transport::state::AdmissionPhase;
 use aioduct::__fuzz::h2_transport::{H2SendOutcome, handshake_with_runtime_clock};
 use aioduct::error::{AioductError, HttpProtocolError};
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use bytes::Bytes;
 use http::StatusCode;
 use http_body::Body;
-use hyper::rt::{Read, ReadBuf, Write};
 
 use crate::driver::{FuzzMethod, build_request};
 use crate::io_and_clock::*;
@@ -428,7 +428,7 @@ where
 #[derive(Clone, Debug)]
 pub(crate) enum FuzzTunnelOp {
     /// Call `poll_read` with the specified buffer capacity (`0` exercises the
-    /// zero-remaining early return; small caps split chunks into `read_buf`).
+    /// empty-buffer `InvalidInput` error; small caps split chunks into `read_buf`).
     Read {
         /// Read buffer capacity (clamped to `512`).
         cap: u16,
@@ -711,19 +711,38 @@ fn run_tunnel_io_generic<B, F>(
                     if let Some(t) = tunnel_slot.as_mut() {
                         let clamped = usize::from(cap).min(512);
                         let mut buf = vec![0u8; clamped];
-                        let mut rbuf = ReadBuf::new(&mut buf);
-                        let poll = Pin::new(t).poll_read(&mut cx, rbuf.unfilled());
-                        if let Poll::Ready(Ok(())) = poll {
-                            let filled = rbuf.filled();
-                            if clamped == 0 {
-                                assert!(filled.is_empty(), "zero-cap read must leave buffer empty");
-                            } else if filled.is_empty() {
-                                saw_read_eof = true;
-                            } else {
-                                tunnel_read_bytes.extend_from_slice(filled);
+                        match t.poll_read(&mut cx, &mut buf) {
+                            Poll::Ready(Ok(ReadStatus::Bytes(n))) => {
+                                assert!(
+                                    clamped > 0 && n > 0 && n <= clamped,
+                                    "invalid tunnel poll_read byte count {n} for buf len {clamped}"
+                                );
+                                tunnel_read_bytes.extend_from_slice(&buf[..n]);
                                 assert!(
                                     peer_sent_bytes.starts_with(&tunnel_read_bytes),
                                     "tunnel read bytes diverged from peer stream 1 FIFO order"
+                                );
+                            }
+                            Poll::Ready(Ok(ReadStatus::Eof)) => {
+                                assert!(
+                                    clamped > 0,
+                                    "zero-cap poll_read must return InvalidInput, not Eof"
+                                );
+                                saw_read_eof = true;
+                            }
+                            Poll::Ready(Err(err)) => {
+                                if clamped == 0 {
+                                    assert_eq!(
+                                        err.kind(),
+                                        io::ErrorKind::InvalidInput,
+                                        "zero-cap poll_read must return InvalidInput"
+                                    );
+                                }
+                            }
+                            Poll::Pending => {
+                                assert!(
+                                    clamped > 0,
+                                    "zero-cap poll_read must return InvalidInput, not Pending"
                                 );
                             }
                         }
@@ -732,7 +751,7 @@ fn run_tunnel_io_generic<B, F>(
                 FuzzTunnelOp::Write { data } => {
                     if let Some(t) = tunnel_slot.as_mut() {
                         let capped = &data[..data.len().min(MAX_DATA_CHUNK)];
-                        match Pin::new(t).poll_write(&mut cx, capped) {
+                        match t.poll_write(&mut cx, capped) {
                             Poll::Ready(Ok(n)) => {
                                 if capped.is_empty() {
                                     assert_eq!(n, 0, "empty tunnel write must report 0 bytes");
@@ -752,14 +771,14 @@ fn run_tunnel_io_generic<B, F>(
                 }
                 FuzzTunnelOp::Flush => {
                     if let Some(t) = tunnel_slot.as_mut()
-                        && matches!(Pin::new(t).poll_flush(&mut cx), Poll::Ready(Err(_)))
+                        && matches!(t.poll_flush(&mut cx), Poll::Ready(Err(_)))
                     {
                         saw_write_fault = true;
                     }
                 }
                 FuzzTunnelOp::Shutdown => {
                     if let Some(t) = tunnel_slot.as_mut() {
-                        match Pin::new(t).poll_shutdown(&mut cx) {
+                        match t.poll_shutdown(&mut cx) {
                             Poll::Ready(Ok(())) => saw_shutdown_ok = true,
                             Poll::Ready(Err(_)) => saw_write_fault = true,
                             Poll::Pending => {}

@@ -213,7 +213,7 @@ pub(crate) fn io_error_embeds_protocol_error(error: &io::Error) -> bool {
 }
 
 /// Convert an [`AioductError`] into a [`std::io::Error`] suitable for returning
-/// from [`super::H3UpgradeIo`]'s `Read`/`Write` methods.
+/// from [`super::H3UpgradeIo`]'s [`crate::io::PollRead`] and [`crate::io::PollWrite`] methods.
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) fn h3_error_to_io(error: &AioductError) -> io::Error {
     match error.unwrap_context() {

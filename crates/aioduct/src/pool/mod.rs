@@ -1946,43 +1946,46 @@ pub(super) mod fuzz_mock {
     use super::{H2Body, PooledConnection};
     use crate::body::BoxBodySend;
     use crate::core::time::MonoTime;
+    use crate::io::{PollRead, PollWrite, ReadStatus, empty_read_buf_error};
+    use crate::runtime::hyper_io::HyperIo;
 
     struct MockIo {
         read_buf: VecDeque<u8>,
         closed: Arc<AtomicBool>,
     }
 
-    impl hyper::rt::Read for MockIo {
+    impl PollRead for MockIo {
         fn poll_read(
-            mut self: Pin<&mut Self>,
+            &mut self,
             _cx: &mut Context<'_>,
-            mut buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
+            buf: &mut [u8],
+        ) -> Poll<io::Result<ReadStatus>> {
+            if buf.is_empty() {
+                return Poll::Ready(Err(empty_read_buf_error()));
+            }
             if self.closed.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(ReadStatus::Eof));
             }
             if self.read_buf.is_empty() {
                 return Poll::Pending;
             }
-            let remaining = buf.remaining();
             let mut copied = 0usize;
-            while copied < remaining {
+            for slot in buf.iter_mut() {
                 let Some(byte) = self.read_buf.pop_front() else {
                     break;
                 };
-                buf.put_slice(&[byte]);
+                *slot = byte;
                 copied += 1;
             }
-            Poll::Ready(Ok(()))
+            Poll::Ready(Ok(ReadStatus::Bytes(copied)))
         }
     }
 
-    impl hyper::rt::Write for MockIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+    impl PollWrite for MockIo {
+        fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
             if self.closed.load(Ordering::Acquire) {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -1992,11 +1995,11 @@ pub(super) mod fuzz_mock {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -2031,7 +2034,9 @@ pub(super) mod fuzz_mock {
             read_buf: VecDeque::new(),
             closed: Arc::clone(&closed),
         };
-        let mut handshake = pin!(hyper::client::conn::http1::handshake::<_, BoxBodySend>(io));
+        let mut handshake = pin!(hyper::client::conn::http1::handshake::<_, BoxBodySend>(
+            HyperIo::new(io)
+        ));
         let mut cx = Context::from_waker(Waker::noop());
         let Poll::Ready(Ok((sender, conn))) = handshake.as_mut().poll(&mut cx) else {
             return None;

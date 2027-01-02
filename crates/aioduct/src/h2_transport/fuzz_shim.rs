@@ -13,7 +13,6 @@ use std::task::{Context, Poll};
 
 use bytes::Buf;
 use http_body::Body;
-use hyper::rt::{Read, Write};
 
 use crate::clock::fuzz_shim::FuzzMonoClock;
 use crate::core::time::MonoTime;
@@ -21,6 +20,7 @@ use crate::error::AioductError;
 use crate::h2_proto::client::PrefaceState;
 use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
 use crate::http2::Protocol;
+use crate::io::{PollRead, PollWrite};
 use crate::pool::fuzz_h2_permit;
 use crate::pool::fuzz_shim::{FuzzConnectionMetrics, FuzzH2PermitProbe};
 use crate::runtime::RuntimeCompletion;
@@ -64,7 +64,7 @@ pub mod upgrade {
 pub struct FuzzH2Driver<R, S, B>(H2Driver<RuntimeH2Clock<R>, S, B>)
 where
     R: RuntimeCompletion,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError;
@@ -72,7 +72,7 @@ where
 impl<R, S, B> Unpin for FuzzH2Driver<R, S, B>
 where
     R: RuntimeCompletion,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,
@@ -82,7 +82,7 @@ where
 impl<R, S, B> Future for FuzzH2Driver<R, S, B>
 where
     R: RuntimeCompletion,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,
@@ -98,7 +98,7 @@ where
 impl<R, S, B> FuzzH2Driver<R, S, B>
 where
     R: RuntimeCompletion,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,
@@ -189,7 +189,7 @@ pub fn handshake_with_runtime_clock<R, S, B>(
 ) -> (H2Connection<B>, FuzzH2Driver<R, S, B>)
 where
     R: RuntimeCompletion,
-    S: Read + Write + Unpin,
+    S: PollRead + PollWrite,
     B: Body + Unpin,
     B::Data: Buf,
     B::Error: IntoH2BodyError,

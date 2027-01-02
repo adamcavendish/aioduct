@@ -294,17 +294,107 @@ fn spawn_dpdk_pod(
                     PodProto::Http1 => {
                         let mut builder = hyper::server::conn::http1::Builder::new();
                         builder.keep_alive(true);
-                        let _ = builder.serve_connection(stream, svc).await;
+                        let _ = builder.serve_connection(PollHyperIo(stream), svc).await;
                     }
                     PodProto::H2c => {
                         let _ = hyper::server::conn::http2::Builder::new(TokioHyperExecutor)
-                            .serve_connection(stream, svc)
+                            .serve_connection(PollHyperIo(stream), svc)
                             .await;
                     }
                 }
             });
         }
     })
+}
+
+struct PollHyperIo<T>(T);
+
+impl<T: aioduct::io::PollRead + Unpin> hyper::rt::Read for PollHyperIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut scratch = [0u8; 16 * 1024];
+        let cap = buf.remaining().min(scratch.len());
+        if cap == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        match self.0.poll_read(cx, &mut scratch[..cap]) {
+            Poll::Ready(Ok(aioduct::io::ReadStatus::Bytes(n))) => {
+                if n == 0 || n > cap {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "PollRead returned an out-of-range byte count",
+                    )));
+                }
+                buf.put_slice(&scratch[..n]);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Ok(aioduct::io::ReadStatus::Eof)) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T: aioduct::io::PollWrite + Unpin> hyper::rt::Write for PollHyperIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match self.0.poll_write(cx, buf) {
+            Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "PollWrite accepted zero bytes for a non-empty buffer",
+            ))),
+            Poll::Ready(Ok(n)) if n > buf.len() => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PollWrite reported more bytes written than offered",
+            ))),
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let offered = bufs
+            .iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+        if offered == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        match self.0.poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "PollWrite accepted zero bytes for a non-empty buffer",
+            ))),
+            Poll::Ready(Ok(n)) if n > offered => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PollWrite reported more bytes written than offered",
+            ))),
+            other => other,
+        }
+    }
 }
 
 struct TokioStreamAdapter(tokio::net::TcpStream);

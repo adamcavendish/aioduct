@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use aioduct::io::{PollRead, PollWrite, ReadStatus};
 use atomic_waker::AtomicWaker;
-use hyper::rt::{Read, ReadBuf, Write};
 use parking_lot::Mutex;
 
 use crate::checksum::ipv4_header_checksum;
@@ -37,7 +37,7 @@ fn noop_cx() -> Context<'static> {
 
 fn poll_stream_write(stream: &mut DpdkTcpStream, data: &[u8]) -> io::Result<Option<usize>> {
     let mut cx = noop_cx();
-    match Pin::new(stream).poll_write(&mut cx, data) {
+    match stream.poll_write(&mut cx, data) {
         Poll::Ready(Ok(n)) => Ok(Some(n)),
         Poll::Ready(Err(e)) => Err(e),
         Poll::Pending => Ok(None),
@@ -46,7 +46,7 @@ fn poll_stream_write(stream: &mut DpdkTcpStream, data: &[u8]) -> io::Result<Opti
 
 fn poll_stream_shutdown(stream: &mut DpdkTcpStream) -> io::Result<bool> {
     let mut cx = noop_cx();
-    match Pin::new(stream).poll_shutdown(&mut cx) {
+    match stream.poll_shutdown(&mut cx) {
         Poll::Ready(Ok(())) => Ok(true),
         Poll::Ready(Err(e)) => Err(e),
         Poll::Pending => Ok(false),
@@ -56,13 +56,12 @@ fn poll_stream_shutdown(stream: &mut DpdkTcpStream) -> io::Result<bool> {
 fn poll_stream_read(stream: &mut DpdkTcpStream, out: &mut Vec<u8>) -> io::Result<Option<usize>> {
     let mut cx = noop_cx();
     let mut tmp = [0u8; 4096];
-    let mut buf = ReadBuf::new(&mut tmp);
-    match Pin::new(stream).poll_read(&mut cx, buf.unfilled()) {
-        Poll::Ready(Ok(())) => {
-            let filled = buf.filled();
-            out.extend_from_slice(filled);
-            Ok(Some(filled.len()))
+    match stream.poll_read(&mut cx, &mut tmp) {
+        Poll::Ready(Ok(ReadStatus::Bytes(n))) => {
+            out.extend_from_slice(&tmp[..n]);
+            Ok(Some(n))
         }
+        Poll::Ready(Ok(ReadStatus::Eof)) => Ok(Some(0)),
         Poll::Ready(Err(e)) => Err(e),
         Poll::Pending => Ok(None),
     }
@@ -1600,12 +1599,8 @@ fn tcp_rx_batch_flushes_staged_data_before_completing_parked_fin() {
         let waker = Waker::from(Arc::clone(&reader));
         let mut cx = Context::from_waker(&waker);
         let mut tmp = [0u8; 64];
-        let mut rbuf = ReadBuf::new(&mut tmp);
         let mut stream = reader.stream.lock();
-        assert!(matches!(
-            Pin::new(&mut *stream).poll_read(&mut cx, rbuf.unfilled()),
-            Poll::Pending
-        ));
+        assert!(matches!(stream.poll_read(&mut cx, &mut tmp), Poll::Pending));
     }
 
     // Feed OOO empty FIN first, then the missing in-order data frame through the virtual wire
@@ -3201,7 +3196,7 @@ fn tcp_conn_and_worker_stats_track_rtt_bytes_retransmits_and_ecn() {
     // verify `in_flight_bytes` and `rto_timeouts`, then shut down and confirm `worker_stats()`
     // counters remain strictly monotonic.
     let mut noop_cx = Context::from_waker(Waker::noop());
-    let _ = Pin::new(&mut c_stream).poll_write(&mut noop_cx, &[0xAB; 2048]);
+    let _ = c_stream.poll_write(&mut noop_cx, &[0xAB; 2048]);
     now_ns += 500_000;
     client_stack.poll_once(now_ns);
     assert!(
