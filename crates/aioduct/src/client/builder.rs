@@ -505,7 +505,8 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
             });
         }
 
-        let mut connector = if self.tls.is_some() {
+        let custom_tls_supplied = self.tls.is_some();
+        let mut connector = if custom_tls_supplied {
             self.tls.take()
         } else if has_tls_modifiers {
             let versions: Vec<&'static rustls::SupportedProtocolVersion> =
@@ -555,7 +556,17 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
 
         if let Some(enable_sni) = self.tls_sni {
             let c = connector.get_or_insert_with(crate::tls::RustlsConnector::with_webpki_roots);
-            c.config_mut().enable_sni = enable_sni;
+            if c.config().enable_sni != enable_sni {
+                let cfg = c.config_mut();
+                cfg.enable_sni = enable_sni;
+                // A caller-supplied connector may already hold cached tickets
+                // minted under the previous SNI setting; isolate resumption so
+                // RFC 6066 §3 SNI-matching is never violated on reuse.
+                if custom_tls_supplied {
+                    cfg.enable_early_data = false;
+                    cfg.resumption = rustls::client::Resumption::disabled();
+                }
+            }
         }
 
         Ok(connector)

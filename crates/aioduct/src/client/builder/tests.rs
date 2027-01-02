@@ -2429,8 +2429,23 @@ fn build_tls_rejects_combining_custom_tls_with_builder_modifiers() {
         );
     }
 
-    // `.tls(custom)` + `.tls_sni(false)` / `.tls_sni(true)` mutates the custom
-    // connector in place without discarding its roots/verifier.
+    // `.tls(custom)` + `.tls_sni(true)` when SNI is already enabled is a no-op
+    // and preserves the shared Arc and resumption store without forking.
+    let noop_sni =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .tls(custom.clone())
+        .tls_sni(true)
+        .build()
+        .expect(".tls(custom).tls_sni(true) no-op must succeed");
+    assert!(Arc::ptr_eq(
+        noop_sni.inner.core.tls.as_ref().expect("tls").config(),
+        custom.config(),
+    ));
+
+    // `.tls(custom)` + `.tls_sni(false)` flips SNI on a forked config and
+    // disables resumption/early_data so cached tickets are not reused cross-SNI.
     let engine = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
         NoopSendConnector,
     )
@@ -2438,20 +2453,22 @@ fn build_tls_rejects_combining_custom_tls_with_builder_modifiers() {
     .tls_sni(false)
     .build()
     .expect(".tls(custom).tls_sni(false) must succeed");
+    let sni_off_tls = engine.inner.core.tls.as_ref().expect("tls");
     assert!(
-        !engine
-            .inner
-            .core
-            .tls
-            .as_ref()
-            .expect("tls")
-            .config()
-            .enable_sni,
+        !sni_off_tls.config().enable_sni,
         "tls_sni(false) must disable SNI on the custom connector"
     );
+    assert!(!sni_off_tls.config().enable_early_data);
+    assert_eq!(
+        format!("{:?}", sni_off_tls.config().resumption),
+        format!("{:?}", rustls::client::Resumption::disabled())
+    );
 
+    // Even a uniquely owned caller-supplied connector isolates resumption when
+    // `.tls_sni(...)` changes `enable_sni` (RFC 6066 §3).
     let mut no_sni = custom;
     no_sni.config_mut().enable_sni = false;
+    no_sni.config_mut().resumption = rustls::client::Resumption::default();
     let reenabled =
         HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
             NoopSendConnector,
@@ -2460,16 +2477,14 @@ fn build_tls_rejects_combining_custom_tls_with_builder_modifiers() {
         .tls_sni(true)
         .build()
         .expect(".tls(custom_no_sni).tls_sni(true) must succeed");
+    let reenabled_tls = reenabled.inner.core.tls.as_ref().expect("tls");
     assert!(
-        reenabled
-            .inner
-            .core
-            .tls
-            .as_ref()
-            .expect("tls")
-            .config()
-            .enable_sni,
+        reenabled_tls.config().enable_sni,
         "tls_sni(true) must re-enable SNI on a custom connector that had it disabled"
+    );
+    assert_eq!(
+        format!("{:?}", reenabled_tls.config().resumption),
+        format!("{:?}", rustls::client::Resumption::disabled())
     );
 }
 

@@ -6,6 +6,10 @@ fn http1_connector(connector: &RustlsConnector) -> RustlsConnector {
     let mut connector = connector.clone();
     let config = connector.config_mut();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.enable_early_data = false;
+    // Isolate HTTPS proxy TLS from origin session caches so proxy handshakes
+    // neither resume origin sessions nor evict cached origin TLS 1.3 tickets.
+    config.resumption = rustls::client::Resumption::disabled();
     connector
 }
 
@@ -66,6 +70,8 @@ mod tests {
     use std::sync::Arc;
 
     use futures_util::FutureExt as _;
+    use hyper::rt::Read as _;
+    use tokio::io::AsyncWriteExt;
 
     use crate::pool::ProtocolHint;
     use crate::proxy::{ProxyChain, ProxyConfig, ProxyDispatchRoute};
@@ -276,6 +282,101 @@ mod tests {
         assert_eq!(
             connector.config().alpn_protocols,
             vec![b"http/1.1".to_vec()]
+        );
+        assert!(!connector.config().enable_early_data);
+        assert_eq!(
+            format!("{:?}", connector.config().resumption),
+            format!("{:?}", rustls::client::Resumption::disabled())
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_tls_connect_disables_resumption_without_evicting_origin_tickets() {
+        crate::tls::install_default_crypto_provider();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+
+        let mut srv_cfg =
+            rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap();
+        srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // Issue exactly one TLS 1.3 ticket per handshake so any accidental ticket
+        // consumption by the proxy handshake would prevent origin resumption.
+        srv_cfg.send_tls13_tickets = 1;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let mut connector = RustlsConnector::with_extra_roots_versioned(
+            &[crate::tls::Certificate::from_der(cert_der.to_vec())],
+            &[&rustls::version::TLS13],
+        );
+        connector.config_mut().alpn_protocols = vec![b"http/1.1".to_vec()];
+        connector.config_mut().enable_early_data = true;
+
+        // 1. Origin handshake establishes a single cached TLS 1.3 ticket for "localhost".
+        let (c1, s1) = tokio::io::duplex(16384);
+        let acceptor1 = acceptor.clone();
+        let srv1 = tokio::spawn(async move {
+            let mut tls = acceptor1.accept(s1).await.unwrap();
+            tls.write_all(b"origin-ticket").await.unwrap();
+            tls.flush().await.unwrap();
+            tls
+        });
+        let mut origin1 = connector
+            .connect_stream("localhost", aioduct_test_server::TokioIo::new(c1))
+            .await
+            .unwrap();
+        assert_eq!(
+            origin1.tls_connection().handshake_kind(),
+            Some(rustls::HandshakeKind::Full)
+        );
+        let mut buf = [0u8; 32];
+        let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
+        std::future::poll_fn(|cx| {
+            std::pin::Pin::new(&mut origin1).poll_read(cx, read_buf.unfilled())
+        })
+        .await
+        .unwrap();
+        assert_eq!(read_buf.filled(), b"origin-ticket");
+        let _ = srv1.await.unwrap();
+
+        // 2. HTTPS proxy handshake to the same ServerName ("localhost") must perform
+        //    a full handshake and must NOT consume or evict the origin's ticket.
+        let (c2, s2) = tokio::io::duplex(16384);
+        let acceptor2 = acceptor.clone();
+        let srv2 = tokio::spawn(async move { acceptor2.accept(s2).await.unwrap() });
+        let proxy_stream = connect(
+            &connector,
+            "localhost",
+            aioduct_test_server::TokioIo::new(c2),
+        )
+        .await
+        .unwrap();
+        let _ = srv2.await.unwrap();
+        assert_eq!(
+            proxy_stream.tls_connection().handshake_kind(),
+            Some(rustls::HandshakeKind::Full),
+            "HTTPS proxy TLS must not resume an origin TLS session"
+        );
+        drop(proxy_stream);
+
+        // 3. Second origin handshake still resumes using the untouched cached ticket.
+        let (c3, s3) = tokio::io::duplex(16384);
+        let srv3 = tokio::spawn(async move { acceptor.accept(s3).await.unwrap() });
+        let origin2 = connector
+            .connect_stream("localhost", aioduct_test_server::TokioIo::new(c3))
+            .await
+            .unwrap();
+        let _ = srv3.await.unwrap();
+        assert_eq!(
+            origin2.tls_connection().handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed),
+            "HTTPS proxy handshake must not evict cached origin TLS 1.3 tickets"
         );
     }
 

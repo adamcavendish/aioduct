@@ -2035,6 +2035,10 @@ mod transport_impl {
                 let result = ensure_h3_alpn(config);
                 assert_eq!(result.alpn_protocols, vec![b"h3".to_vec()]);
                 assert!(!result.enable_early_data);
+                assert_eq!(
+                    format!("{:?}", result.resumption),
+                    format!("{:?}", rustls::client::Resumption::disabled())
+                );
             }
         }
 
@@ -2048,6 +2052,10 @@ mod transport_impl {
             assert_ne!(Arc::as_ptr(&result), original_ptr);
             assert_eq!(result.alpn_protocols, vec![b"h3".to_vec()]);
             assert!(!result.enable_early_data);
+            assert_eq!(
+                format!("{:?}", result.resumption),
+                format!("{:?}", rustls::client::Resumption::disabled())
+            );
         }
 
         #[test]
@@ -2060,6 +2068,10 @@ mod transport_impl {
             assert_ne!(Arc::as_ptr(&result), original_ptr);
             assert_eq!(result.alpn_protocols, vec![b"h3".to_vec()]);
             assert!(!result.enable_early_data);
+            assert_eq!(
+                format!("{:?}", result.resumption),
+                format!("{:?}", rustls::client::Resumption::disabled())
+            );
         }
 
         #[test]

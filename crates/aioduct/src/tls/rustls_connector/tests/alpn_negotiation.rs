@@ -3,8 +3,8 @@ use crate::tls::rustls_connector::config::validate_alpn_protocols;
 
 // ---- Wire-level ClientHello / ServerHello helpers ----
 
-struct CapturedClientHello {
-    sni_entries: Option<Vec<(u8, Vec<u8>)>>,
+pub(super) struct CapturedClientHello {
+    pub(super) sni_entries: Option<Vec<(u8, Vec<u8>)>>,
     alpn_protocols: Option<Vec<Vec<u8>>>,
 }
 
@@ -77,7 +77,7 @@ fn parse_client_hello_extensions(record: &[u8]) -> CapturedClientHello {
     }
 }
 
-fn capture_client_hello(
+pub(super) fn capture_client_hello(
     config: Arc<rustls::ClientConfig>,
     server_name: &str,
 ) -> CapturedClientHello {
@@ -88,7 +88,7 @@ fn capture_client_hello(
     parse_client_hello_extensions(&wire)
 }
 
-fn signed_cert_for_names(
+pub(super) fn signed_cert_for_names(
     ca_params: &rcgen::CertificateParams,
     ca_key: &rcgen::KeyPair,
     names: Vec<String>,

@@ -113,10 +113,38 @@ impl RustlsConnector {
     /// Get a mutable reference to the underlying rustls config (clones if shared).
     ///
     /// Calling this switches the connector to exact-origin pooling because the
-    /// verifier may be replaced through the returned reference.
+    /// verifier may be replaced through the returned reference. When the
+    /// underlying [`rustls::ClientConfig`] is shared with any other strong or
+    /// weak owner, the forked copy disables TLS session resumption and clears
+    /// `enable_early_data` so it cannot reuse or evict tickets cached by the
+    /// original connector; callers that want a fresh resumption cache on the
+    /// forked copy may assign `rustls::client::Resumption::default()` (or a
+    /// custom store via [`rustls::client::Resumption::store`]) on the returned
+    /// reference.
     pub fn config_mut(&mut self) -> &mut rustls::ClientConfig {
         self.coalescing_verifier = None;
+        if Arc::get_mut(&mut self.config).is_none() {
+            let mut cloned = self.config.as_ref().clone();
+            cloned.enable_early_data = false;
+            cloned.resumption = rustls::client::Resumption::disabled();
+            self.config = Arc::new(cloned);
+        }
         Arc::make_mut(&mut self.config)
+    }
+
+    /// Return a connector with the given ALPN protocol list while preserving
+    /// verifier, client identity, SNI, and session resumption settings for the
+    /// same origin engine (RFC 7301 §3.1).
+    pub(crate) fn with_alpn_override(&self, alpn_protocols: Vec<Vec<u8>>) -> Self {
+        if self.config.alpn_protocols == alpn_protocols {
+            return self.clone();
+        }
+        let mut config = self.config.as_ref().clone();
+        config.alpn_protocols = alpn_protocols;
+        Self {
+            config: Arc::new(config),
+            coalescing_verifier: self.coalescing_verifier.clone(),
+        }
     }
 
     pub(crate) fn can_verify_coalesced(&self) -> bool {

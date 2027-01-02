@@ -65,6 +65,25 @@ After the TLS handshake, the negotiated protocol is inspected:
 
 This happens transparently — the client automatically selects the best protocol for each connection.
 
+### Session Resumption Isolation
+
+`RustlsConnector` keeps TLS session resumption stores isolated across security
+and protocol boundaries:
+
+- Each freshly constructed `RustlsConnector` allocates its own in-memory session
+  cache; cloning a connector and mutating it via `config_mut()` (or changing
+  `enable_sni` on a custom connector via `.tls_sni(...)`) disables resumption
+  and clears `enable_early_data` on the forked copy by default so it cannot
+  resume sessions or evict single-use TLS 1.3 tickets belonging to the original
+  connector.
+- HTTPS proxy TLS handshakes disable session resumption and early data so proxy
+  hops never share or evict origin TLS tickets.
+- Baseline HTTP/3 (QUIC) and encrypted DNS (`dot`, `doh`, `doq`, `doh3`)
+  disable cross-protocol TCP session resumption; opt-in HTTP/3 0-RTT uses a
+  dedicated QUIC-only session store.
+- rustls refuses resumption across differing certificate verifiers or mTLS
+  client identities even when configs share an explicit session store.
+
 ### Root Certificates
 
 `TokioClient::with_rustls()` uses [webpki-roots](https://crates.io/crates/webpki-roots), which bundles Mozilla's root certificate store directly in the binary. No system certificate store access is needed.

@@ -577,6 +577,7 @@ fn alpn_protocol_json_roundtrip() {
 mod tls_connect_trait;
 
 mod identity_config;
+mod session_resumption;
 mod verifier_handshake;
 // ---- TlsStream accessors ----
 

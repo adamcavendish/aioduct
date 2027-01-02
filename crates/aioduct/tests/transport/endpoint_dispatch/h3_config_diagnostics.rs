@@ -13,11 +13,14 @@ use aioduct::tls::RustlsConnector;
 use aioduct::{
     AioductError, BlockingRuntime, Certificate, ClientSideLoadBalancingConfig, EngineMode,
     H3UdpSocket, H3UdpSocketFactory, Http3Config, Http3CongestionControl, Http3Mode, HttpEngine,
-    NoopObserver, QuicConnectionStats, Resolve, ResolvePlan, ResolveRequest, RuntimeCompletion,
-    ServiceBindingAnswer, ServiceBindingPlan, ServiceBindingQuery, ServiceEndpoint,
+    HttpProtocolError, NoopObserver, QuicConnectionStats, Resolve, ResolvePlan, ResolveRequest,
+    RuntimeCompletion, ServiceBindingAnswer, ServiceBindingPlan, ServiceBindingQuery,
+    ServiceEndpoint,
 };
 use aioduct_test_server::h3::{
-    Code, ServerConnection, TransportConfig, bind_tcp_and_udp, h3_server_on_socket, server_endpoint,
+    Code, Endpoint, EndpointConfig, HandshakeData, ServerConnection, TokioServerRuntime,
+    TransportConfig, bind_tcp_and_udp, h3_server_on_socket, server_config_with_cert,
+    server_endpoint,
 };
 use aioduct_test_server::tls::{install_crypto_provider, tls_server_on_listener};
 use bytes::Bytes;
@@ -74,6 +77,15 @@ mod contract {
                     #[test]
                     fn https_service_binding_strict_and_prefer_invariants() {
                         super::super::super::check_https_service_binding_strict_and_prefer::<
+                            $runtime,
+                            $module::TcpConnector,
+                            $mode,
+                        >();
+                    }
+
+                    #[test]
+                    fn http3_ip_literal_rejects_wrong_ip_san_and_dns_only_san() {
+                        super::super::super::check_http3_ip_literal_san_verification::<
                             $runtime,
                             $module::TcpConnector,
                             $mode,
@@ -1214,6 +1226,248 @@ where
         assert!(second.quic_stats().is_none());
         assert_eq!(second.text().await.unwrap(), "pooled-tcp-recovery");
         assert_eq!(pool_tcp_count.requests(), 1);
+    })
+    .unwrap();
+}
+
+// ── 6. Strict IPv4/IPv6 IP-literal certificate verification over HTTP/3 ──────
+
+struct CustomSanH3Server {
+    addr: SocketAddr,
+    ca: Certificate,
+    observed_sni: Arc<Mutex<Vec<Option<String>>>>,
+    endpoint: Endpoint,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for CustomSanH3Server {
+    fn drop(&mut self) {
+        self.endpoint.close(Code::H3_NO_ERROR.into(), b"done");
+        self.task.abort();
+    }
+}
+
+impl CustomSanH3Server {
+    fn spawn(
+        server_rt: &tokio::runtime::Runtime,
+        bind_addr: &str,
+        sans: Vec<rcgen::SanType>,
+    ) -> Option<Self> {
+        let udp = UdpSocket::bind(bind_addr).ok()?;
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .key_usages
+            .push(rcgen::KeyUsagePurpose::KeyCertSign);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca = Certificate::from_der(ca_cert.der().to_vec());
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+        let mut leaf_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf_params.is_ca = rcgen::IsCa::NoCa;
+        leaf_params.subject_alt_names = sans;
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_der = rustls::pki_types::CertificateDer::from(leaf_cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
+
+        let observed_sni = Arc::new(Mutex::new(Vec::new()));
+        let server_sni = Arc::clone(&observed_sni);
+
+        let (addr, endpoint, task) = server_rt.block_on(async move {
+            let server_cfg =
+                server_config_with_cert(leaf_der, key_der, loopback_server_transport(), 0);
+            let endpoint = Endpoint::new(
+                EndpointConfig::default(),
+                Some(server_cfg),
+                udp,
+                Arc::new(TokioServerRuntime),
+            )
+            .unwrap();
+            let addr = endpoint.local_addr().unwrap();
+            let accept_ep = endpoint.clone();
+            let task = tokio::spawn(async move {
+                while let Some(incoming) = accept_ep.accept().await {
+                    let sni_log = Arc::clone(&server_sni);
+                    tokio::spawn(async move {
+                        let Ok(mut connecting) = incoming.accept() else {
+                            return;
+                        };
+                        if let Ok(hs_any) = connecting.handshake_data().await
+                            && let Ok(hs) = hs_any.downcast::<HandshakeData>()
+                        {
+                            sni_log.lock().unwrap().push(hs.server_name);
+                        }
+                        let Ok(conn) = connecting.await else {
+                            return;
+                        };
+                        let Ok(mut h3) = ServerConnection::new(conn).await else {
+                            return;
+                        };
+                        while let Ok(Some(resolver)) = h3.accept().await {
+                            tokio::spawn(async move {
+                                let Ok((_req, mut stream)) = resolver.resolve_request().await
+                                else {
+                                    return;
+                                };
+                                let response =
+                                    Response::builder().status(StatusCode::OK).body(()).unwrap();
+                                let _ = stream.send_response(response).await;
+                                let _ = stream.send_data(Bytes::from_static(b"h3-ip-ok")).await;
+                                let _ = stream.finish().await;
+                            });
+                        }
+                    });
+                }
+            });
+            (addr, endpoint, task)
+        });
+        Some(Self {
+            addr,
+            ca,
+            observed_sni,
+            endpoint,
+            task,
+        })
+    }
+
+    fn url(&self, host: &str, path: &str) -> String {
+        format!("https://{host}:{}{path}", self.addr.port())
+    }
+}
+
+fn assert_h3_tls_cert_rejection(err: &AioductError, label: &str) {
+    assert!(
+        err.is_tls(),
+        "{label}: expected is_tls() error, got {err:?}"
+    );
+    let is_cert_alert = matches!(
+        err.http_protocol(),
+        Some(HttpProtocolError::QuicTransport { error_code, .. })
+            if (0x012a..=0x0133).contains(error_code)
+    );
+    assert!(
+        is_cert_alert,
+        "{label}: expected QUIC TLS certificate alert (0x012a..=0x0133), got {err:?}"
+    );
+}
+
+fn check_http3_ip_literal_san_verification<R, C, M>()
+where
+    R: RuntimeCompletion + BlockingRuntime,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
+    install_crypto_provider();
+    let server_rt = peers();
+
+    let ok_v4 = CustomSanH3Server::spawn(
+        server_rt,
+        "127.0.0.1:0",
+        vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())],
+    )
+    .expect("127.0.0.1 UDP bind must succeed");
+    let wrong_v4 = CustomSanH3Server::spawn(
+        server_rt,
+        "127.0.0.1:0",
+        vec![rcgen::SanType::IpAddress("127.0.0.2".parse().unwrap())],
+    )
+    .expect("127.0.0.1 UDP bind must succeed");
+    let dns_v4 = CustomSanH3Server::spawn(
+        server_rt,
+        "127.0.0.1:0",
+        vec![
+            rcgen::SanType::DnsName("localhost".try_into().unwrap()),
+            rcgen::SanType::DnsName("127.0.0.1".try_into().unwrap()),
+        ],
+    )
+    .expect("127.0.0.1 UDP bind must succeed");
+
+    let v6_ok = CustomSanH3Server::spawn(
+        server_rt,
+        "[::1]:0",
+        vec![rcgen::SanType::IpAddress("::1".parse().unwrap())],
+    );
+    let v6_wrong = v6_ok.as_ref().and_then(|_| {
+        CustomSanH3Server::spawn(
+            server_rt,
+            "[::1]:0",
+            vec![rcgen::SanType::IpAddress("::2".parse().unwrap())],
+        )
+    });
+    let v6_dns = v6_ok.as_ref().and_then(|_| {
+        CustomSanH3Server::spawn(
+            server_rt,
+            "[::1]:0",
+            vec![rcgen::SanType::DnsName("localhost".try_into().unwrap())],
+        )
+    });
+
+    R::block_on(async {
+        let mut suites: Vec<(
+            &str,
+            &CustomSanH3Server,
+            &CustomSanH3Server,
+            &CustomSanH3Server,
+        )> = vec![("127.0.0.1", &ok_v4, &wrong_v4, &dns_v4)];
+        if let (Some(ok), Some(wrong), Some(dns)) =
+            (v6_ok.as_ref(), v6_wrong.as_ref(), v6_dns.as_ref())
+        {
+            suites.push(("[::1]", ok, wrong, dns));
+        }
+
+        for (host, ok_srv, wrong_srv, dns_srv) in suites {
+            let ok_client = HttpEngine::<R, C, NoopObserver, M>::builder()
+                .tls(RustlsConnector::with_extra_roots(std::slice::from_ref(
+                    &ok_srv.ca,
+                )))
+                .http3(Http3Mode::Strict)
+                .http3_config(loopback_quic_config())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let resp = ok_client
+                .get(&ok_srv.url(host, "/ok"))
+                .unwrap()
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.version(), Version::HTTP_3);
+            assert_eq!(resp.text().await.unwrap(), "h3-ip-ok");
+            assert_eq!(
+                ok_srv.observed_sni.lock().unwrap().as_slice(),
+                &[None],
+                "H3 IP literal `{host}` must omit SNI per RFC 6066 §3"
+            );
+
+            for (label, srv) in [
+                (format!("H3 wrong IP SAN for {host}"), wrong_srv),
+                (format!("H3 DNS-only SAN for {host}"), dns_srv),
+            ] {
+                let client = HttpEngine::<R, C, NoopObserver, M>::builder()
+                    .tls(RustlsConnector::with_extra_roots(std::slice::from_ref(
+                        &srv.ca,
+                    )))
+                    .http3(Http3Mode::Strict)
+                    .http3_config(loopback_quic_config())
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap();
+                let err = client
+                    .get(&srv.url(host, "/bad"))
+                    .unwrap()
+                    .send()
+                    .await
+                    .unwrap_err();
+                assert_h3_tls_cert_rejection(&err, &label);
+                assert_eq!(
+                    srv.observed_sni.lock().unwrap().as_slice(),
+                    &[None],
+                    "{label}: IP literal must omit SNI per RFC 6066 §3"
+                );
+            }
+        }
     })
     .unwrap();
 }

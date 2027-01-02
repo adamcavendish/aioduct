@@ -249,10 +249,20 @@ pub(super) mod tls {
         for hint in [ProtocolHint::AutoHttp1, ProtocolHint::Http1] {
             let h1 = prepare_tls_connector(Some(&base), hint).unwrap();
             assert_eq!(h1.config().alpn_protocols, vec![b"http/1.1".to_vec()]);
+            assert_eq!(
+                format!("{:?}", h1.config().resumption),
+                format!("{:?}", base.config().resumption)
+            );
+            assert_eq!(h1.can_verify_coalesced(), default_coalesce);
         }
 
         let h2 = prepare_tls_connector(Some(&base), ProtocolHint::Http2).unwrap();
         assert_eq!(h2.config().alpn_protocols, vec![b"h2".to_vec()]);
+        assert_eq!(
+            format!("{:?}", h2.config().resumption),
+            format!("{:?}", base.config().resumption)
+        );
+        assert_eq!(h2.can_verify_coalesced(), default_coalesce);
 
         let h2c = prepare_tls_connector(Some(&base), ProtocolHint::H2c).unwrap();
         assert_eq!(h2c.config().alpn_protocols, vec![b"h2".to_vec()]);
