@@ -3848,3 +3848,202 @@ fn runtime_local_quic_with_clock_rejects_mismatched_runtime_in_debug() {
     let mismatched = MonoClock::for_runtime::<FakeRuntime>();
     let _ = super::RuntimeLocalQuic::<FakeLocalRuntime>::with_clock(mismatched);
 }
+
+#[test]
+fn poll_driver_defers_attached_pool_retirement_until_tx_flush_completes() {
+    use crate::runtime::task_group::TaskGroup;
+
+    let (mut client_cfg, mut server_cfg) = make_tls_pair();
+    let mut transport = TransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(10));
+    let mut cubic = quinn_proto::congestion::CubicConfig::default();
+    cubic.initial_window(128 * 1024);
+    transport.congestion_controller_factory(Arc::new(cubic));
+    let transport = Arc::new(transport);
+    client_cfg.transport_config(Arc::clone(&transport));
+    server_cfg.transport_config(transport);
+
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43601).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43643).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([121u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([123u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+
+    // Open a bidirectional stream and send headers-like bytes so the server
+    // observes the stream before the client resets and retires.
+    let mut open_bi = std::pin::pin!(client_conn.open_bi());
+    let (mut send, _recv) = match open_bi.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(pair)) => pair,
+        other => panic!("expected open_bi Ready(Ok), got {other:?}"),
+    };
+    {
+        let mut write_fut = std::pin::pin!(send.write_all(b"connect-head"));
+        assert!(matches!(
+            write_fut.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    pump_client_and_proto_server(
+        &rt_inner,
+        &client_sock,
+        server_addr,
+        &mut server_ep,
+        &mut server_conn,
+    );
+    let server_stream = server_conn
+        .as_mut()
+        .and_then(|(_, sc)| sc.streams().accept(quinn_proto::Dir::Bi))
+        .expect("server must accept bi stream");
+
+    // Verify attached retirement is deferred while the atomic TX-flush flag is
+    // held (matching an in-progress burst or completion-I/O send).
+    let group = TaskGroup::default();
+    let attached_dropped = Arc::new(AtomicBool::new(false));
+    let dropped_flag = Arc::clone(&attached_dropped);
+    let close_conn = client_conn.clone();
+    let flush_conn = client_conn.clone();
+    let task = group
+        .track_with_retirement_deferral(
+            move || {
+                struct CloseOnDrop {
+                    conn: super::QuicConnection,
+                    dropped: Arc<AtomicBool>,
+                }
+                impl Drop for CloseOnDrop {
+                    fn drop(&mut self) {
+                        self.dropped.store(true, Ordering::Release);
+                        self.conn.close(VarInt::from_u32(0x100), b"H3 driver ended");
+                    }
+                }
+                let guard = CloseOnDrop {
+                    conn: close_conn,
+                    dropped: dropped_flag,
+                };
+                async move {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                }
+            },
+            move || flush_conn.tx_flush_in_progress(),
+        )
+        .expect("task group must accept supervisor task");
+    client_conn.attach_driver_task(Box::pin(task));
+    rt_inner.poll_all();
+    assert!(!attached_dropped.load(Ordering::Acquire));
+
+    // Queue a real multi-datagram burst (> MAX_TRANSMIT_DATAGRAMS = 20) on a
+    // sibling stream alongside RESET_STREAM (0x10c = H3_REQUEST_CANCELLED) on
+    // the target stream, then retire the group before polling the driver.
+    let mut open_burst = std::pin::pin!(client_conn.open_bi());
+    let (mut burst_send, _burst_recv) = match open_burst.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(pair)) => pair,
+        other => panic!("expected sibling open_bi Ready(Ok), got {other:?}"),
+    };
+    let burst = vec![0x33u8; 64 * 1024];
+    let _ = Pin::new(&mut burst_send).poll_write(&mut cx, &burst);
+    send.reset(VarInt::from_u32(0x10c));
+    assert!(
+        client_conn.tx_flush_in_progress(),
+        "queued local RESET_STREAM (needs_drive) must keep tx_flush_in_progress true"
+    );
+    group.retire();
+
+    // First single poll of the connection task (index 1) hits the per-poll
+    // datagram budget (`more_possible: true`, `tx_flush_in_progress == true`)
+    // and polls the attached GroupTask; retirement MUST stay deferred so the
+    // connection does not close before the burst + RESET_STREAM flush.
+    let mut conn_task = rt_inner.tasks.lock()[1]
+        .take()
+        .expect("connection driver task");
+    assert!(conn_task.as_mut().poll(&mut cx).is_pending());
+    rt_inner.tasks.lock()[1] = Some(conn_task);
+    assert!(
+        !attached_dropped.load(Ordering::Acquire),
+        "pool retirement must stay deferred while PollConnectionDriver is flushing a TX burst"
+    );
+    assert!(
+        client_conn.close_reason().is_none(),
+        "connection must not close while PollConnectionDriver is flushing a TX burst"
+    );
+
+    // Flush the remaining datagrams and deliver them to the server.
+    pump_client_and_proto_server(
+        &rt_inner,
+        &client_sock,
+        server_addr,
+        &mut server_ep,
+        &mut server_conn,
+    );
+    let mut drained = std::pin::pin!(group.drained());
+    // Trigger one more driver poll if needed so the cleared guard drops the task.
+    client_conn.shared().notify_driver_waker();
+    rt_inner.poll_all();
+    assert!(
+        drained.as_mut().poll(&mut cx).is_ready(),
+        "deferred pool retirement must drain after TX flush completes"
+    );
+    assert!(attached_dropped.load(Ordering::Acquire));
+
+    // Server must observe RESET_STREAM(0x10c), not just CONNECTION_CLOSE(0x100).
+    let (_, sc) = server_conn.as_mut().expect("server connection");
+    let mut got_reset = None;
+    loop {
+        match sc.recv_stream(server_stream).read(true) {
+            Ok(mut chunks) => match chunks.next(1024) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(quinn_proto::ReadError::Reset(code)) => {
+                    got_reset = Some(code);
+                    break;
+                }
+                Err(other) => panic!("unexpected server read error: {other:?}"),
+            },
+            Err(other) => panic!("unexpected server readable error: {other:?}"),
+        }
+    }
+    assert_eq!(
+        got_reset,
+        Some(VarInt::from_u32(0x10c)),
+        "server must observe H3_REQUEST_CANCELLED reset before H3 driver ended close"
+    );
+
+    // Calling close() overrides needs_drive so tx_flush_in_progress() clears.
+    client_conn.close(VarInt::from_u32(0x100), b"done");
+    assert!(
+        !client_conn.tx_flush_in_progress(),
+        "pending local close must not keep tx_flush_in_progress true"
+    );
+}

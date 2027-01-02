@@ -247,3 +247,119 @@ fn compio_disposes_local_tasks_before_drain() {
         assert_eq!(count.load(Ordering::SeqCst), 64);
     });
 }
+
+#[test]
+fn pool_retirement_defers_while_guard_is_active_and_keeps_polling_inner_future() {
+    let group = TaskGroup::default();
+    let defer = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = Arc::clone(&defer);
+    let inner_polls = Arc::new(AtomicUsize::new(0));
+    let polls = Arc::clone(&inner_polls);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let payload = Dropped(Arc::clone(&dropped));
+
+    let mut task = pin!(
+        group
+            .track_with_retirement_deferral(
+                move || {
+                    let polls = Arc::clone(&polls);
+                    async move {
+                        let _payload = payload;
+                        std::future::poll_fn(|_| {
+                            polls.fetch_add(1, Ordering::SeqCst);
+                            Poll::<()>::Pending
+                        })
+                        .await;
+                    }
+                },
+                move || guard.load(Ordering::Acquire),
+            )
+            .unwrap(),
+    );
+    let mut drained = pin!(group.drained());
+
+    assert!(poll_once(task.as_mut()).is_pending());
+    assert_eq!(inner_polls.load(Ordering::SeqCst), 1);
+
+    group.retire();
+    assert!(poll_once(task.as_mut()).is_pending());
+    assert_eq!(inner_polls.load(Ordering::SeqCst), 2);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    assert!(poll_once(drained.as_mut()).is_pending());
+
+    // Subsequent polls while still flushing keep polling the inner future.
+    assert!(poll_once(task.as_mut()).is_pending());
+    assert_eq!(inner_polls.load(Ordering::SeqCst), 3);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    // Once the deferral guard clears, the next poll drops and drains.
+    defer.store(false, Ordering::Release);
+    assert!(poll_once(task.as_mut()).is_ready());
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(poll_once(drained.as_mut()).is_ready());
+}
+
+#[test]
+fn close_cancels_immediately_even_when_retirement_deferral_is_active() {
+    let group = TaskGroup::default();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let payload = Dropped(Arc::clone(&dropped));
+
+    let mut task = pin!(
+        group
+            .track_with_retirement_deferral(
+                move || async move {
+                    let _payload = payload;
+                    pending::<()>().await;
+                },
+                || true,
+            )
+            .unwrap(),
+    );
+    let mut drained = pin!(group.drained());
+
+    assert!(poll_once(task.as_mut()).is_pending());
+    group.close();
+    assert!(poll_once(task.as_mut()).is_ready());
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(poll_once(drained.as_mut()).is_ready());
+}
+
+#[test]
+fn inner_future_completion_ends_deferred_retirement_immediately() {
+    let group = TaskGroup::default();
+    let finish_inner = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&finish_inner);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let payload = Dropped(Arc::clone(&dropped));
+
+    let mut task = pin!(
+        group
+            .track_with_retirement_deferral(
+                move || async move {
+                    let _payload = payload;
+                    std::future::poll_fn(|_| {
+                        if flag.load(Ordering::Acquire) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                },
+                || true,
+            )
+            .unwrap(),
+    );
+    let mut drained = pin!(group.drained());
+
+    assert!(poll_once(task.as_mut()).is_pending());
+    group.retire();
+    assert!(poll_once(task.as_mut()).is_pending());
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    finish_inner.store(true, Ordering::Release);
+    assert!(poll_once(task.as_mut()).is_ready());
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(poll_once(drained.as_mut()).is_ready());
+}

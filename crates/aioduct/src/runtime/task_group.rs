@@ -59,6 +59,36 @@ impl TaskGroup {
         &self,
         make_future: impl FnOnce() -> F,
     ) -> Option<GroupTask<F>> {
+        self.track_with_deferral(make_future, NeverDefer)
+    }
+
+    /// Register a task whose [`Self::retire`] cancellation is deferred while
+    /// `defer_retirement()` returns `true` (for example, while a transport is
+    /// actively flushing queued frames). Explicit [`Self::close`] still cancels
+    /// immediately, and the inner future keeps being polled while retirement
+    /// is deferred so peer errors and close frames are never starved.
+    #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
+    pub(crate) fn track_with_retirement_deferral<F, D>(
+        &self,
+        make_future: impl FnOnce() -> F,
+        defer_retirement: D,
+    ) -> Option<GroupTask<F, DeferWhile<D>>>
+    where
+        F: Future<Output = ()>,
+        D: FnMut() -> bool,
+    {
+        self.track_with_deferral(make_future, DeferWhile(defer_retirement))
+    }
+
+    fn track_with_deferral<F, D>(
+        &self,
+        make_future: impl FnOnce() -> F,
+        defer_retirement: D,
+    ) -> Option<GroupTask<F, D>>
+    where
+        F: Future<Output = ()>,
+        D: RetirementDeferral,
+    {
         let (cancelled, owner) = {
             let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
             if state.closing.is_some() {
@@ -82,6 +112,8 @@ impl TaskGroup {
             future: Some(future),
             cancelled,
             owner: Some(owner),
+            deferred_retirement: false,
+            defer_retirement,
         })
     }
 
@@ -240,16 +272,42 @@ impl Drop for Observer {
     }
 }
 
+pub(crate) trait RetirementDeferral {
+    fn defer_retirement(&mut self) -> bool;
+}
+
+pub(crate) struct NeverDefer;
+
+impl RetirementDeferral for NeverDefer {
+    #[inline]
+    fn defer_retirement(&mut self) -> bool {
+        false
+    }
+}
+
+#[cfg(any(test, all(feature = "http3", feature = "rustls")))]
+pub(crate) struct DeferWhile<D>(D);
+
+#[cfg(any(test, all(feature = "http3", feature = "rustls")))]
+impl<D: FnMut() -> bool> RetirementDeferral for DeferWhile<D> {
+    #[inline]
+    fn defer_retirement(&mut self) -> bool {
+        (self.0)()
+    }
+}
+
 pin_project! {
-    pub(crate) struct GroupTask<F> {
+    pub(crate) struct GroupTask<F, D = NeverDefer> {
         #[pin]
         future: Option<F>,
         #[pin]
         cancelled: oneshot::Receiver<CloseReason>,
         owner: Option<TaskOwner>,
+        deferred_retirement: bool,
+        defer_retirement: D,
     }
 
-    impl<F> PinnedDrop for GroupTask<F> {
+    impl<F, D> PinnedDrop for GroupTask<F, D> {
         fn drop(this: Pin<&mut Self>) {
             let mut this = this.project();
             if this.future.is_some() {
@@ -264,7 +322,7 @@ pin_project! {
     }
 }
 
-impl<F: Future<Output = ()>> Future for GroupTask<F> {
+impl<F: Future<Output = ()>, D: RetirementDeferral> Future for GroupTask<F, D> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
@@ -272,7 +330,23 @@ impl<F: Future<Output = ()>> Future for GroupTask<F> {
         let Some(future) = this.future.as_mut().as_pin_mut() else {
             return Poll::Ready(());
         };
-        if this.cancelled.as_mut().poll(cx).is_pending() && future.poll(cx).is_pending() {
+        if *this.deferred_retirement {
+            if !this.defer_retirement.defer_retirement() {
+                this.future.set(None);
+                this.owner.take();
+                return Poll::Ready(());
+            }
+        } else if let Poll::Ready(reason) = this.cancelled.as_mut().poll(cx) {
+            if reason == Ok(CloseReason::PoolRetirement) && this.defer_retirement.defer_retirement()
+            {
+                *this.deferred_retirement = true;
+            } else {
+                this.future.set(None);
+                this.owner.take();
+                return Poll::Ready(());
+            }
+        }
+        if future.poll(cx).is_pending() {
             return Poll::Pending;
         }
         this.future.set(None);
