@@ -1,5 +1,7 @@
 //! One invocation and one disposal authority per physical dial candidate.
 
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use std::io;
 use std::sync::Arc;
 
@@ -221,18 +223,18 @@ impl Drop for DialGuard {
     }
 }
 
-pub(crate) struct DialTicket {
+pub struct DialTicket {
     control: TransportControl,
     armed: bool,
 }
 
-pub(crate) struct DisposalReceipt {
+pub struct DisposalReceipt {
     disposal: oneshot::Receiver<io::Result<()>>,
     returned: oneshot::Receiver<()>,
 }
 
 impl DisposalReceipt {
-    pub(crate) async fn disposed(self) -> io::Result<()> {
+    pub async fn disposed(self) -> io::Result<()> {
         self.disposal
             .await
             .map_err(|_| io::Error::other("connector lost its disposal authority"))??;
@@ -243,7 +245,7 @@ impl DisposalReceipt {
 }
 
 impl DialTicket {
-    pub(crate) fn new() -> (Self, DisposalReceipt) {
+    pub fn new() -> (Self, DisposalReceipt) {
         let (finish, disposal) = oneshot::channel();
         let (returned_tx, returned) = oneshot::channel();
         let control = TransportControl {
@@ -270,7 +272,7 @@ impl DialTicket {
         )
     }
 
-    pub(crate) fn with_start(self, started: AttemptStart) -> Self {
+    pub fn with_start(self, started: AttemptStart) -> Self {
         // Revocation drops the notification even if middleware retains the
         // ticket. Once invoked, only the supervisor knows when TCP starts.
         if started.is_observed() {
@@ -451,7 +453,7 @@ pub(crate) async fn connect_unix<R: super::RuntimePoll>(
     })
 }
 
-pub(crate) async fn connect_send<R: super::RuntimePoll, C: super::ConnectorSend>(
+pub async fn connect_send<R: super::RuntimePoll, C: super::ConnectorSend>(
     connector: &C,
     addr: std::net::SocketAddr,
     local: Option<std::net::IpAddr>,

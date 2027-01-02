@@ -1,11 +1,17 @@
 #![no_main]
 
-use aioduct::__fuzz::message_signatures::{
-    FuzzAutomaticSpec, FuzzComponentSpec, FuzzMessageKind, FuzzSignerMode, FuzzVerificationSpec,
-    check_automatic_message_signature, check_raw_verification, check_structured_verification,
-};
+mod automatic;
+mod types;
+mod verification;
+
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
+
+use automatic::check_automatic_message_signature;
+use types::{
+    FuzzAutomaticSpec, FuzzComponentSpec, FuzzMessageKind, FuzzSignerMode, FuzzVerificationSpec,
+};
+use verification::{check_raw_verification, check_structured_verification};
 
 const MAX_INPUT_LEN: usize = 4096;
 const MAX_COMPONENTS: usize = 6;

@@ -1,13 +1,21 @@
 #![no_main]
 
-use aioduct::__fuzz::happy_eyeballs::{
-    FuzzAddrSpec, FuzzAdmissionSpec, FuzzAttemptOutcome, FuzzCandidateSpec, FuzzDialMode,
-    FuzzMachineAdmission, FuzzMachineOp, FuzzParallelGate, FuzzSupervisedCandidateSpec,
-    check_interleave, check_pending_tcp_and_attempt_start, run_machine_sequence,
-    run_race_candidates_scenario, run_race_supervised_scenario,
-};
+mod machine_and_interleave;
+mod race_scenarios;
+mod runtime_mock;
+
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
+
+use machine_and_interleave::{FuzzMachineAdmission, FuzzMachineOp, run_machine_sequence};
+use race_scenarios::{
+    check_interleave, check_pending_tcp_and_attempt_start, run_race_candidates_scenario,
+    run_race_supervised_scenario,
+};
+use runtime_mock::{
+    FuzzAddrSpec, FuzzAdmissionSpec, FuzzAttemptOutcome, FuzzCandidateSpec, FuzzDialMode,
+    FuzzParallelGate, FuzzSupervisedCandidateSpec,
+};
 
 const BOUNDARY_DELAYS_MS: &[u16] = &[0, 1, 5, 9, 10, 11, 50, 249, 250, 251, 300, 500];
 

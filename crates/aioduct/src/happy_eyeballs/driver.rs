@@ -42,12 +42,12 @@ enum AttemptStartState {
 
 /// The native dialing task reports the first poll that actually invoked its
 /// connector. A singleton or the last candidate has no successor to wake.
-pub(crate) struct AttemptStart(AttemptStartState);
+pub struct AttemptStart(AttemptStartState);
 
 /// Only managed TCP attempts need to distinguish a pending socket from
 /// middleware waiting before invocation or after the socket has connected.
 #[derive(Clone, Default)]
-pub(crate) struct PendingTcp(Arc<TcpInterval>);
+pub struct PendingTcp(Arc<TcpInterval>);
 
 #[derive(Default)]
 struct TcpInterval {
@@ -58,7 +58,7 @@ struct TcpInterval {
 impl PendingTcp {
     /// The supervisor can finish cancellation on another thread before the
     /// losing attempt drops. Classify at selection time, not at drop time.
-    pub(crate) fn stalled_at(&self, selected: MonoTime) -> bool {
+    pub fn stalled_at(&self, selected: MonoTime) -> bool {
         self.pending_at(selected)
             && self
                 .0
@@ -67,14 +67,14 @@ impl PendingTcp {
                 .is_some_and(|&at| selected.saturating_duration_since(at) >= HAPPY_EYEBALLS_DELAY)
     }
 
-    pub(crate) fn pending_at(&self, at: MonoTime) -> bool {
+    pub fn pending_at(&self, at: MonoTime) -> bool {
         self.0.start.get().is_some_and(|start| *start <= at)
             && self.0.end.get().is_none_or(|&end| end > at)
     }
 }
 
 impl AttemptStart {
-    pub(crate) const fn unobserved() -> Self {
+    pub const fn unobserved() -> Self {
         Self(AttemptStartState::Unobserved)
     }
 
@@ -87,7 +87,7 @@ impl AttemptStart {
         })
     }
 
-    pub(crate) fn track_tcp(&mut self) -> Option<PendingTcp> {
+    pub fn track_tcp(&mut self) -> Option<PendingTcp> {
         match &mut self.0 {
             AttemptStartState::Unobserved => None,
             AttemptStartState::Clocked { tcp, .. } => Some(tcp.get_or_insert_default().clone()),
@@ -107,7 +107,7 @@ impl AttemptStart {
         )
     }
 
-    pub(crate) fn is_observed(&self) -> bool {
+    pub fn is_observed(&self) -> bool {
         match &self.0 {
             AttemptStartState::Unobserved => false,
             AttemptStartState::Clocked {
@@ -175,10 +175,7 @@ impl AttemptStart {
         }
     }
 
-    pub(crate) async fn observe_with<F: Future>(
-        start: impl FnOnce() -> Self,
-        future: F,
-    ) -> F::Output {
+    pub async fn observe_with<F: Future>(start: impl FnOnce() -> Self, future: F) -> F::Output {
         let mut start = Some(start);
         let mut tcp = None;
         let mut future = pin!(future);
@@ -199,7 +196,7 @@ impl AttemptStart {
 
 /// Withdrawal of one address does not invalidate its siblings. Only the
 /// transport adapter knows whether an error permits another attempt.
-pub(crate) enum Attempt<T> {
+pub enum Attempt<T> {
     Connected(T),
     SkipMember,
     Reroute,
@@ -209,7 +206,7 @@ pub(crate) enum Attempt<T> {
 
 /// Capacity can become available after a candidate or its entire route
 /// has disappeared. Only a single-member skip preserves previous failures.
-pub(crate) enum Admission<A> {
+pub enum Admission<A> {
     Ready(A),
     SkipMember,
     Reroute,
@@ -222,7 +219,7 @@ fn always_current() -> bool {
 /// An address waiting for a physical slot must never stall a viable dial.
 /// Only one admission can be pending per race. Start the stagger for the
 /// following address when the preceding address actually gets a slot.
-pub(crate) async fn race<R, A, T, Reserve, Dial>(
+pub async fn race<R, A, T, Reserve, Dial>(
     addrs: &[SocketAddr],
     kind: TransportKind,
     observer: Option<&dyn ConnectAttemptObserver>,
@@ -266,7 +263,7 @@ where
 
 /// Recheck an advertised route after capacity admission, immediately before
 /// starting each candidate. A withdrawn route returns the request to dispatch.
-pub(crate) async fn race_while<R, A, T, Reserve, Dial>(
+pub async fn race_while<R, A, T, Reserve, Dial>(
     addrs: &[SocketAddr],
     kind: TransportKind,
     observer: Option<&dyn ConnectAttemptObserver>,

@@ -266,7 +266,7 @@ fn is_excluded_from_storage(name: &HeaderName, connection_tokens: &[String]) -> 
 }
 
 /// Remove RFC 9111 §3.1 hop-by-hop and proxy-specific header fields before storage.
-pub(super) fn sanitize_stored_headers(headers: &HeaderMap) -> HeaderMap {
+pub fn sanitize_stored_headers(headers: &HeaderMap) -> HeaderMap {
     let connection_tokens = connection_nominated_headers(headers);
     let mut sanitized = HeaderMap::with_capacity(headers.len());
     //= references/rfc/rfc9111.txt#section-3.1
@@ -292,7 +292,7 @@ fn is_excluded_from_revalidation_update(name: &HeaderName, connection_tokens: &[
 }
 
 /// Merge 304 (Not Modified) response headers into stored headers per RFC 9111 §3.2.
-pub(super) fn merge_revalidation_headers(stored: &HeaderMap, update: &HeaderMap) -> HeaderMap {
+pub fn merge_revalidation_headers(stored: &HeaderMap, update: &HeaderMap) -> HeaderMap {
     let mut merged = sanitize_stored_headers(stored);
     // Clear any stale Age from the prior response so a 304 without Age does
     // not inherit an outdated Age header.
@@ -345,7 +345,7 @@ pub(super) fn trim_ows(bytes: &[u8]) -> &[u8] {
 }
 
 /// Check RFC 9111 §4.3.4 validator correspondence before freshening a stored response.
-pub(super) fn validators_match_for_freshen(stored: &HeaderMap, update: &HeaderMap) -> bool {
+pub fn validators_match_for_freshen(stored: &HeaderMap, update: &HeaderMap) -> bool {
     if update.contains_key(ETAG) {
         let Some((update_weak, update_tag)) = update
             .get(ETAG)

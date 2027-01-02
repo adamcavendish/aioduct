@@ -22,14 +22,14 @@ pub mod body {
 }
 
 pub mod cache_control {
-    pub use crate::cache::fuzz_harness::{
+    pub use crate::cache::fuzz_shim::{
         CacheDirectives, cache_timing, can_store_request, is_response_cacheable,
         parse_cache_control, sanitize_stored_headers, validators_match_for_freshen,
     };
 }
 
 pub mod cache_policy {
-    pub use crate::cache::fuzz_harness::{
+    pub use crate::cache::fuzz_shim::{
         FuzzCacheLookup, FuzzCachedResponse, FuzzHttpCache, FuzzValidators, can_store_request,
         can_store_response, has_conditional_headers, is_cacheable_method, is_cacheable_status,
         is_response_cacheable, is_unsafe_method, merge_revalidation_headers,
@@ -118,10 +118,7 @@ pub mod decompress {
 }
 
 pub mod digest_auth {
-    pub use crate::digest_auth::fuzz_harness::{
-        StructuredChallengeSpec, StructuredDigestInput, check_raw_digest_auth,
-        check_structured_digest_auth,
-    };
+    pub use crate::digest_auth::fuzz_shim::*;
 }
 
 pub mod digest_fields {
@@ -129,6 +126,7 @@ pub mod digest_fields {
         check_byte_sequence_member, check_dictionary_roundtrip, compute_sha256, encode_base64,
         has_content_digest, verify_sha256_content_digest,
     };
+    pub use crate::digest_fields::{CONTENT_DIGEST, insert_sha256_content_digest};
 }
 
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
@@ -340,12 +338,7 @@ pub mod h3_transport {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod happy_eyeballs {
-    pub use crate::happy_eyeballs::fuzz_harness::{
-        FuzzAddrSpec, FuzzAdmissionSpec, FuzzAttemptOutcome, FuzzCandidateSpec, FuzzDialMode,
-        FuzzMachineAdmission, FuzzMachineOp, FuzzParallelGate, FuzzSupervisedCandidateSpec,
-        check_interleave, check_pending_tcp_and_attempt_start, run_machine_sequence,
-        run_race_candidates_scenario, run_race_supervised_scenario,
-    };
+    pub use crate::happy_eyeballs::fuzz_shim::*;
 }
 
 pub mod http_date {
@@ -372,14 +365,7 @@ pub mod message_framing {
 }
 
 pub mod message_signatures {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub use crate::message_signatures::fuzz_harness::{
-        FuzzAutomaticSpec, FuzzSignerMode, check_automatic_message_signature,
-    };
-    pub use crate::message_signatures::fuzz_harness::{
-        FuzzComponentSpec, FuzzMessageKind, FuzzVerificationSpec, check_raw_verification,
-        check_structured_verification,
-    };
+    pub use crate::message_signatures::fuzz_shim::*;
 }
 
 pub mod multipart {
@@ -397,6 +383,7 @@ pub mod observer {
         check_observer_value_helpers, run_connection_owner_sequence, run_continuation_sequence,
         run_host_observation_sequence,
     };
+    pub use crate::observer::fuzz_shim::{ConnectAttemptObserver, ConnectAttemptScope};
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -495,7 +482,7 @@ pub mod retry_machine {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runtime {
-    pub use crate::runtime::fuzz_shim::FuzzTaskGroup;
+    pub use crate::runtime::fuzz_shim::{DialTicket, DisposalReceipt, FuzzTaskGroup, connect_send};
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -549,6 +536,7 @@ pub mod timeout {
         FuzzUploadOp, run_first_byte_sequence, run_stall_timeout_body_sequence,
         run_timeout_future_sequence, run_upload_progress_sequence,
     };
+    pub use crate::timeout::race_deadline;
 }
 
 #[cfg(not(target_arch = "wasm32"))]

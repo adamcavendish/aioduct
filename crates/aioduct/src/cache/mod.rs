@@ -20,7 +20,7 @@ use crate::runtime::RuntimeCompletion;
 
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
-pub(crate) mod fuzz_harness;
+pub(crate) mod fuzz_shim;
 pub(crate) mod headers;
 mod policy;
 mod store;

@@ -60,7 +60,7 @@ impl SplitMix64 {
     }
 
     /// Generate a fixed-size array of deterministic bytes.
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(test)]
     #[inline]
     pub(crate) fn next_array<const N: usize>(&mut self) -> [u8; N] {
         let mut out = [0u8; N];

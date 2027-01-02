@@ -20,16 +20,17 @@
 //! stays supervised until the connector returns and unclaimed I/O is disposed.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 mod driver;
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
-pub(crate) mod fuzz_harness;
+pub(crate) mod fuzz_shim;
 mod machine;
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(test, feature = "__fuzz"))]
+#[cfg(test)]
 pub(crate) use driver::race_while;
 pub(crate) use driver::{
     Admission, Attempt, AttemptStart, PendingTcp, observed, race, race_candidates,

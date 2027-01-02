@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -9,7 +11,7 @@ use crate::redirect::Origin;
 
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
-pub(crate) mod fuzz_harness;
+pub(crate) mod fuzz_shim;
 
 #[cfg(test)]
 mod tests;
@@ -23,14 +25,14 @@ struct NonceCountKey {
     nonce: String,
 }
 
-pub(crate) struct DigestAuth {
+pub struct DigestAuth {
     username: String,
     password: String,
     nonce_counts: Mutex<HashMap<NonceCountKey, u32>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DigestAlgorithm {
+pub enum DigestAlgorithm {
     Md5,
     Md5Sess,
     Sha256,
@@ -38,7 +40,7 @@ enum DigestAlgorithm {
 }
 
 impl DigestAlgorithm {
-    fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         if value.eq_ignore_ascii_case("MD5") {
             Some(Self::Md5)
         } else if value.eq_ignore_ascii_case("MD5-sess") {
@@ -52,7 +54,7 @@ impl DigestAlgorithm {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Md5 => "MD5",
             Self::Md5Sess => "MD5-sess",
@@ -61,18 +63,18 @@ impl DigestAlgorithm {
         }
     }
 
-    fn is_sess(self) -> bool {
+    pub fn is_sess(self) -> bool {
         matches!(self, Self::Md5Sess | Self::Sha256Sess)
     }
 
-    fn strength_rank(self) -> u8 {
+    pub fn strength_rank(self) -> u8 {
         match self {
             Self::Sha256 | Self::Sha256Sess => 2,
             Self::Md5 | Self::Md5Sess => 1,
         }
     }
 
-    fn hash_hex(self, input: &str) -> String {
+    pub fn hash_hex(self, input: &str) -> String {
         match self {
             Self::Md5 | Self::Md5Sess => md5_hex(input),
             Self::Sha256 | Self::Sha256Sess => sha256_hex(input),
@@ -81,22 +83,22 @@ impl DigestAlgorithm {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DigestQop {
+pub enum DigestQop {
     None,
     Auth,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PreparedDigestChallenge {
-    realm: String,
-    nonce: String,
-    opaque: Option<String>,
-    algorithm: DigestAlgorithm,
-    algorithm_specified: bool,
-    qop: DigestQop,
-    userhash: bool,
+pub struct PreparedDigestChallenge {
+    pub realm: String,
+    pub nonce: String,
+    pub opaque: Option<String>,
+    pub algorithm: DigestAlgorithm,
+    pub algorithm_specified: bool,
+    pub qop: DigestQop,
+    pub userhash: bool,
     #[cfg_attr(not(test), allow(dead_code))]
-    stale: bool,
+    pub stale: bool,
 }
 
 impl PreparedDigestChallenge {
@@ -180,13 +182,13 @@ impl PreparedDigestChallenge {
         })
     }
 
-    fn preference_rank(&self) -> (u8, bool) {
+    pub fn preference_rank(&self) -> (u8, bool) {
         (self.algorithm.strength_rank(), self.qop == DigestQop::Auth)
     }
 }
 
 impl DigestAuth {
-    pub(crate) fn new(username: String, password: String) -> Self {
+    pub fn new(username: String, password: String) -> Self {
         Self {
             username,
             password,
@@ -224,7 +226,7 @@ impl DigestAuth {
         self.authorize_prepared_with_cnonce(method, uri, challenge, cnonce_bytes)
     }
 
-    pub(crate) fn prepare(&self, headers: &HeaderMap) -> Option<PreparedDigestChallenge> {
+    pub fn prepare(&self, headers: &HeaderMap) -> Option<PreparedDigestChallenge> {
         let mut best: Option<PreparedDigestChallenge> = None;
 
         for header in headers.get_all(WWW_AUTHENTICATE) {
@@ -281,7 +283,7 @@ impl DigestAuth {
     /// Pure deterministic Digest authorization using explicit 64-bit `cnonce`
     /// bytes.
     #[cfg(any(test, feature = "__fuzz"))]
-    fn authorize_prepared_with_cnonce(
+    pub fn authorize_prepared_with_cnonce(
         &self,
         method: &Method,
         uri: &Uri,
@@ -343,7 +345,7 @@ impl DigestAuth {
         Some(value)
     }
 
-    pub(crate) fn can_authorize_prepared(
+    pub fn can_authorize_prepared(
         &self,
         method: &Method,
         uri: &Uri,
@@ -355,7 +357,7 @@ impl DigestAuth {
                 .is_some()
     }
 
-    fn authorization_value(
+    pub fn authorization_value(
         &self,
         method: &Method,
         uri: &Uri,
@@ -470,10 +472,10 @@ impl DigestAuth {
 }
 
 #[derive(Debug)]
-struct RawChallenge {
-    scheme: String,
-    params: HashMap<String, String>,
-    has_duplicate_param: bool,
+pub struct RawChallenge {
+    pub scheme: String,
+    pub params: HashMap<String, String>,
+    pub has_duplicate_param: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -629,7 +631,7 @@ impl<'a> Parser<'a> {
 
 /// Parses an RFC 9110 §11.6.1 `WWW-Authenticate = #challenge` field value into
 /// individual challenges. Returns `None` if the header value is syntactically malformed.
-fn parse_challenges(input: &str) -> Option<Vec<RawChallenge>> {
+pub fn parse_challenges(input: &str) -> Option<Vec<RawChallenge>> {
     let mut parser = Parser::new(input);
     let mut challenges = Vec::new();
 
@@ -708,7 +710,7 @@ fn parse_challenges(input: &str) -> Option<Vec<RawChallenge>> {
     Some(challenges)
 }
 
-fn is_tchar(byte: u8) -> bool {
+pub fn is_tchar(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,
@@ -745,7 +747,7 @@ fn is_valid_header_byte(byte: u8) -> bool {
     byte == b'\t' || (byte >= 0x20 && byte != 0x7f)
 }
 
-fn is_valid_header_text(s: &str) -> bool {
+pub fn is_valid_header_text(s: &str) -> bool {
     s.bytes().all(is_valid_header_byte)
 }
 
@@ -767,7 +769,7 @@ fn is_valid_quoted_pair_char(ch: char) -> bool {
     }
 }
 
-fn push_escaped_quoted_string(out: &mut String, s: &str) {
+pub fn push_escaped_quoted_string(out: &mut String, s: &str) {
     for ch in s.chars() {
         if ch == '\\' || ch == '"' {
             out.push('\\');
@@ -776,7 +778,7 @@ fn push_escaped_quoted_string(out: &mut String, s: &str) {
     }
 }
 
-fn push_rfc5987_value(out: &mut String, s: &str) {
+pub fn push_rfc5987_value(out: &mut String, s: &str) {
     for &byte in s.as_bytes() {
         if is_rfc5987_attr_char(byte) {
             out.push(char::from(byte));
@@ -794,7 +796,7 @@ fn push_rfc5987_value(out: &mut String, s: &str) {
 //# authentication with integrity protection.  See the descriptions
 //# below for calculating the response parameter value for the
 //# application of this choice.  Unrecognized options MUST be ignored.
-fn has_qop_auth(qop: &str) -> bool {
+pub fn has_qop_auth(qop: &str) -> bool {
     qop.split(',')
         .map(|item| item.trim_matches([' ', '\t']))
         .any(|token| token.eq_ignore_ascii_case("auth"))

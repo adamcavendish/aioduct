@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use http::header::{
     ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, COOKIE, HOST, HeaderName, HeaderValue, IF_MATCH,
@@ -68,13 +69,13 @@ pub(crate) fn allows_stale_on_error(error: &AioductError) -> bool {
     }
 }
 
-pub(crate) fn is_cacheable_method(method: &Method) -> bool {
+pub fn is_cacheable_method(method: &Method) -> bool {
     //= references/rfc/rfc9111.txt#section-3
     //# *  the request method is understood by the cache;
     *method == Method::GET || *method == Method::HEAD
 }
 
-pub(super) fn is_cacheable_status(status: StatusCode) -> bool {
+pub fn is_cacheable_status(status: StatusCode) -> bool {
     //= references/rfc/rfc9111.txt#section-3
     //# *  the response status code is final (see Section 15 of [HTTP]);
     //
@@ -89,14 +90,14 @@ pub(super) fn is_cacheable_status(status: StatusCode) -> bool {
     )
 }
 
-pub(super) fn is_unsafe_method(method: &Method) -> bool {
+pub fn is_unsafe_method(method: &Method) -> bool {
     !matches!(
         *method,
         Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
     )
 }
 
-pub(super) fn has_conditional_headers(headers: &HeaderMap) -> bool {
+pub fn has_conditional_headers(headers: &HeaderMap) -> bool {
     headers.contains_key(IF_MATCH)
         || headers.contains_key(IF_NONE_MATCH)
         || headers.contains_key(IF_MODIFIED_SINCE)
@@ -110,7 +111,7 @@ pub(super) fn unresolved_host(name: &HeaderName, headers: &HeaderMap) -> bool {
     name == HOST && !headers.contains_key(HOST)
 }
 
-pub(super) fn vary_contains_star(headers: &HeaderMap) -> bool {
+pub fn vary_contains_star(headers: &HeaderMap) -> bool {
     for value in headers.get_all(VARY) {
         let Ok(raw) = value.to_str() else {
             return true;
@@ -244,7 +245,7 @@ fn effective_port(uri: &Uri) -> Option<u16> {
     }
 }
 
-pub(super) fn same_origin(a: &Uri, b: &Uri) -> bool {
+pub fn same_origin(a: &Uri, b: &Uri) -> bool {
     let (Some(sa), Some(sb)) = (a.scheme_str(), b.scheme_str()) else {
         return false;
     };
@@ -259,7 +260,7 @@ pub(super) fn same_origin(a: &Uri, b: &Uri) -> bool {
 
 /// Resolve a `Location` or `Content-Location` URI reference against the request
 /// target URI and return it only if its RFC 9110 §4.3.1 origin matches `base`.
-pub(super) fn resolve_same_origin_invalidation_uri(base: &Uri, reference: &str) -> Option<Uri> {
+pub fn resolve_same_origin_invalidation_uri(base: &Uri, reference: &str) -> Option<Uri> {
     let reference = reference.trim_matches([' ', '\t']);
     if reference.is_empty() {
         return None;
@@ -280,7 +281,7 @@ pub(super) fn resolve_same_origin_invalidation_uri(base: &Uri, reference: &str) 
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test, feature = "__fuzz"))]
-pub(crate) fn is_response_cacheable(status: StatusCode, headers: &HeaderMap) -> bool {
+pub fn is_response_cacheable(status: StatusCode, headers: &HeaderMap) -> bool {
     if !is_cacheable_status(status) || vary_contains_star(headers) {
         return false;
     }
@@ -304,7 +305,7 @@ pub(crate) fn is_response_cacheable(status: StatusCode, headers: &HeaderMap) -> 
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test, feature = "__fuzz"))]
-pub(crate) fn can_store_response(
+pub fn can_store_response(
     status: StatusCode,
     response_headers: &HeaderMap,
     request_headers: &HeaderMap,

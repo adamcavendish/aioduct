@@ -1,5 +1,7 @@
 //! Private connection callback admission and terminal responsibility.
 
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -46,7 +48,7 @@ impl Drop for EstablishmentScope {
 }
 
 /// Candidate events shared by the TCP and QUIC transport races.
-pub(crate) trait ConnectAttemptObserver: Sync {
+pub trait ConnectAttemptObserver: Sync {
     fn connect_attempts_enabled(&self) -> bool {
         true
     }
@@ -119,7 +121,7 @@ impl ConnectAttemptObserver for ConnectionObservationOwner {
 
 /// A connection-local candidate scope whose drop means that the candidate was
 /// cancelled before its underlying connect completed.
-pub(crate) struct ConnectAttemptScope<'a> {
+pub struct ConnectAttemptScope<'a> {
     observer: &'a dyn ConnectAttemptObserver,
     attempt: ConnectAttempt,
     completed: bool,
