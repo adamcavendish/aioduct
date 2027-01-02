@@ -65,7 +65,7 @@ static NEXT_PROXY_ROUTE_DIAGNOSTIC_SCOPE: AtomicU64 = AtomicU64::new(1);
 
 /// Protocol version hint for pool key segregation.
 #[derive(Clone, Copy, Debug, Default, Hash, Eq, PartialEq)]
-pub(crate) enum ProtocolHint {
+pub enum ProtocolHint {
     /// No preference — use whatever the connection negotiates.
     #[default]
     Auto,

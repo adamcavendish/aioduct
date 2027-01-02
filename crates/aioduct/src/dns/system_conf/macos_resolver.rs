@@ -13,43 +13,43 @@ use crate::dns::config::{
 
 /// Parsed content of a single macOS `/etc/resolver/<domain>` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ParsedMacOsResolverFile {
+pub struct ParsedMacOsResolverFile {
     /// Split-DNS routing rule produced from this file.
-    pub(crate) route: DomainRoute,
+    pub route: DomainRoute,
     /// Optional `search` list declared in the file.
-    pub(crate) search: Vec<String>,
+    pub search: Vec<String>,
     /// Cumulative `options` declared in the file.
-    pub(crate) options: LookupOptions,
+    pub options: LookupOptions,
     /// Whether `options mdns` was specified (non-unicast mDNS client).
-    pub(crate) is_mdns: bool,
+    pub is_mdns: bool,
 }
 
 /// Raw string/number values extracted from macOS `SCDynamicStore`
 /// (`State:/Network/Global/DNS`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RawScDynamicStoreDns {
+pub struct RawScDynamicStoreDns {
     /// Raw IP strings from `ServerAddresses` (may contain `%zone` suffixes).
-    pub(crate) server_addresses: Vec<String>,
+    pub server_addresses: Vec<String>,
     /// Optional custom port from `ServerPort`.
-    pub(crate) server_port: Option<u16>,
+    pub server_port: Option<u16>,
     /// Raw domain strings from `SearchDomains`.
-    pub(crate) search_domains: Vec<String>,
+    pub search_domains: Vec<String>,
     /// Optional primary domain from `DomainName`.
-    pub(crate) domain_name: Option<String>,
+    pub domain_name: Option<String>,
 }
 
 /// Normalized DNS settings parsed from [`RawScDynamicStoreDns`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ParsedScDynamicStoreDns {
+pub struct ParsedScDynamicStoreDns {
     /// Deduplicated global upstream name servers in declaration order.
-    pub(crate) name_servers: Vec<NameServer>,
+    pub name_servers: Vec<NameServer>,
     /// Deduplicated canonical search domains.
-    pub(crate) search: Vec<String>,
+    pub search: Vec<String>,
 }
 
 /// Parses and normalizes raw `SCDynamicStore` DNS fields into name servers and
 /// search domains.
-pub(crate) fn parse_sc_dynamic_store_dns(raw: &RawScDynamicStoreDns) -> ParsedScDynamicStoreDns {
+pub fn parse_sc_dynamic_store_dns(raw: &RawScDynamicStoreDns) -> ParsedScDynamicStoreDns {
     let port = raw
         .server_port
         .filter(|&p| p != 0)
@@ -97,10 +97,7 @@ pub(crate) fn parse_sc_dynamic_store_dns(raw: &RawScDynamicStoreDns) -> ParsedSc
 /// - Top-level `timeout <secs>` overrides `options timeout:<secs>` per
 ///   `resolver(5)`.
 /// - Returns `None` if neither `domain` nor `filename` yields a valid domain.
-pub(crate) fn parse_macos_resolver_file(
-    filename: &str,
-    input: &str,
-) -> Option<ParsedMacOsResolverFile> {
+pub fn parse_macos_resolver_file(filename: &str, input: &str) -> Option<ParsedMacOsResolverFile> {
     let mut explicit_domain: Option<String> = None;
     let mut raw_servers: Vec<(IpAddr, Option<u16>)> = Vec::new();
     let mut default_port: u16 = DEFAULT_DNS_PORT;
@@ -215,7 +212,7 @@ pub(crate) fn parse_macos_resolver_file(
 
 /// Sorts split-DNS domain routes deterministically by ascending `search_order`
 /// (explicit values before `None`), then ascending canonical domain name.
-pub(crate) fn sort_domain_routes(routes: &mut [DomainRoute]) {
+pub fn sort_domain_routes(routes: &mut [DomainRoute]) {
     routes.sort_by(|left, right| {
         left.search_order
             .unwrap_or(u32::MAX)

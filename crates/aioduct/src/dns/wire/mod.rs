@@ -11,7 +11,7 @@ mod dnssec;
 mod framing;
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
-pub(crate) mod fuzz_harness;
+pub(crate) mod fuzz_shim;
 mod header;
 mod message;
 mod name;

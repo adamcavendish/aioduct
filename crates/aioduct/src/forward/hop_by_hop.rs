@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use base64::Engine as _;
 use http::header::{
@@ -26,7 +27,7 @@ const HOP_BY_HOP: &[&str] = &[
 const HTTP2_SETTINGS: &str = "http2-settings";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HeaderProtocol {
+pub enum HeaderProtocol {
     Negotiated,
     Http10,
     Http11,
@@ -35,7 +36,7 @@ pub(crate) enum HeaderProtocol {
 }
 
 #[derive(Clone)]
-pub(crate) struct ResponseHeaderPolicy {
+pub struct ResponseHeaderPolicy {
     protocol: HeaderProtocol,
     request_method: http::Method,
     downstream_accepts_trailers: bool,
@@ -43,7 +44,7 @@ pub(crate) struct ResponseHeaderPolicy {
 }
 
 #[derive(Clone)]
-pub(crate) struct ResponseBodyPolicy {
+pub struct ResponseBodyPolicy {
     trailers: TrailerPolicy,
     allow_body: bool,
     eager_validate_before_handoff: bool,
@@ -51,7 +52,7 @@ pub(crate) struct ResponseBodyPolicy {
 }
 
 impl ResponseBodyPolicy {
-    pub(crate) fn sanitize_frame<D>(
+    pub fn sanitize_frame<D>(
         &mut self,
         frame: http_body::Frame<D>,
     ) -> Result<Option<http_body::Frame<D>>, AioductError>
@@ -86,11 +87,11 @@ impl ResponseBodyPolicy {
         self.trailers.sanitize_frame(frame)
     }
 
-    pub(crate) fn finish(&mut self) -> Result<(), AioductError> {
+    pub fn finish(&mut self) -> Result<(), AioductError> {
         self.body_length.finish("forwarded response")
     }
 
-    pub(crate) fn is_end_stream(&self, inner_is_end_stream: bool) -> bool {
+    pub fn is_end_stream(&self, inner_is_end_stream: bool) -> bool {
         self.body_length.is_end_stream(inner_is_end_stream)
     }
 
@@ -99,7 +100,7 @@ impl ResponseBodyPolicy {
         self.allow_body
     }
 
-    pub(crate) fn size_hint(&self, inner: http_body::SizeHint) -> http_body::SizeHint {
+    pub fn size_hint(&self, inner: http_body::SizeHint) -> http_body::SizeHint {
         if self.allow_body {
             self.body_length.size_hint(inner)
         } else {
@@ -107,18 +108,18 @@ impl ResponseBodyPolicy {
         }
     }
 
-    pub(crate) fn eager_validate_before_handoff(&self) -> bool {
+    pub fn eager_validate_before_handoff(&self) -> bool {
         self.eager_validate_before_handoff
     }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct H1UpgradeOffer {
+pub struct H1UpgradeOffer {
     protocols: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct H1UpgradeSelection {
+pub struct H1UpgradeSelection {
     protocols: Vec<String>,
 }
 
@@ -154,7 +155,7 @@ impl H1UpgradeOffer {
 }
 
 impl ResponseHeaderPolicy {
-    pub(crate) fn new(
+    pub fn new(
         protocol: HeaderProtocol,
         request_method: http::Method,
         downstream_accepts_trailers: bool,
@@ -168,7 +169,7 @@ impl ResponseHeaderPolicy {
         }
     }
 
-    pub(crate) fn downstream_version(&self) -> http::Version {
+    pub fn downstream_version(&self) -> http::Version {
         match self.protocol {
             HeaderProtocol::Http10 => http::Version::HTTP_10,
             HeaderProtocol::Http11 | HeaderProtocol::Negotiated => http::Version::HTTP_11,
@@ -177,7 +178,7 @@ impl ResponseHeaderPolicy {
         }
     }
 
-    pub(crate) fn sanitize(
+    pub fn sanitize(
         &self,
         status: http::StatusCode,
         headers: &mut HeaderMap,
@@ -297,7 +298,7 @@ impl ResponseHeaderPolicy {
         })
     }
 
-    pub(crate) fn upgrade_selection(
+    pub fn upgrade_selection(
         &self,
         status: http::StatusCode,
         headers: &HeaderMap,
@@ -316,7 +317,7 @@ impl ResponseHeaderPolicy {
         }))
     }
 
-    pub(crate) fn validate_preserved_upgrade_selection(
+    pub fn validate_preserved_upgrade_selection(
         &self,
         status: http::StatusCode,
         headers: &HeaderMap,
@@ -331,7 +332,7 @@ impl ResponseHeaderPolicy {
         Ok(())
     }
 
-    pub(crate) fn validate_response_hook_status(
+    pub fn validate_response_hook_status(
         &self,
         upstream_status: http::StatusCode,
         forwarded_status: http::StatusCode,
@@ -455,10 +456,7 @@ fn sanitize_bodyless_framing(
 //# A sender of TE MUST also send a "TE" connection option within the
 //# Connection header field (Section 7.6.1) to inform intermediaries not
 //# to forward this field.
-pub(crate) fn downstream_accepts_response_trailers(
-    version: http::Version,
-    headers: &HeaderMap,
-) -> bool {
+pub fn downstream_accepts_response_trailers(version: http::Version, headers: &HeaderMap) -> bool {
     match version {
         http::Version::HTTP_10 => false,
         http::Version::HTTP_11 => {
@@ -503,11 +501,11 @@ fn split_quoted_comma_list(bytes: &[u8]) -> Vec<&[u8]> {
     members
 }
 
-pub(crate) fn is_h1_upgrade(headers: &HeaderMap) -> bool {
+pub fn is_h1_upgrade(headers: &HeaderMap) -> bool {
     h1_upgrade_offer(headers).is_some()
 }
 
-pub(crate) fn h1_upgrade_offer(headers: &HeaderMap) -> Option<H1UpgradeOffer> {
+pub fn h1_upgrade_offer(headers: &HeaderMap) -> Option<H1UpgradeOffer> {
     if !connection_options(headers).contains(&UPGRADE) {
         return None;
     }
@@ -517,11 +515,11 @@ pub(crate) fn h1_upgrade_offer(headers: &HeaderMap) -> Option<H1UpgradeOffer> {
     })
 }
 
-pub(crate) fn is_h2c_upgrade(headers: &HeaderMap) -> bool {
+pub fn is_h2c_upgrade(headers: &HeaderMap) -> bool {
     collect_upgrade_values(headers).is_some_and(|values| contains_h2c(&values))
 }
 
-pub(crate) fn sanitize_request(
+pub fn sanitize_request(
     headers: &mut HeaderMap,
     protocol: HeaderProtocol,
     h1_upgrade_request: bool,
@@ -592,7 +590,7 @@ pub(crate) fn sanitize_request(
     Ok(trailer_policy)
 }
 
-pub(crate) fn validate_inbound_request_headers(
+pub fn validate_inbound_request_headers(
     version: http::Version,
     headers: &mut HeaderMap,
 ) -> Result<(), AioductError> {
@@ -605,7 +603,7 @@ pub(crate) fn validate_inbound_request_headers(
     Ok(())
 }
 
-pub(crate) fn validate_final_request_headers(
+pub fn validate_final_request_headers(
     version: http::Version,
     headers: &mut HeaderMap,
 ) -> Result<Option<u64>, AioductError> {
@@ -617,7 +615,7 @@ pub(crate) fn validate_final_request_headers(
     crate::message_framing::normalize_content_length(headers, "forwarded request")
 }
 
-pub(crate) fn validate_inbound_response_headers(
+pub fn validate_inbound_response_headers(
     version: http::Version,
     request_method: &http::Method,
     status: http::StatusCode,
@@ -887,7 +885,7 @@ fn validate_te_trailers(values: &[HeaderValue]) -> Result<(), AioductError> {
     }
 }
 
-pub(crate) fn deferred_te(
+pub fn deferred_te(
     headers: &HeaderMap,
     downstream_accepts_trailers: bool,
 ) -> Option<super::dispatch_plan::DeferredTe> {
@@ -942,7 +940,7 @@ fn restore_h1_upgrade_request(
 //# A sender of TE MUST also send a "TE" connection option within the
 //# Connection header field (Section 7.6.1) to inform intermediaries not
 //# to forward this field.
-pub(crate) fn restore_h1_te_trailers(headers: &mut HeaderMap) {
+pub fn restore_h1_te_trailers(headers: &mut HeaderMap) {
     headers.insert(CONNECTION, HeaderValue::from_static("TE"));
     headers.insert(TE, HeaderValue::from_static("trailers"));
 }

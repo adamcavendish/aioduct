@@ -7,15 +7,15 @@ use crate::dns::config::{LookupSource, push_unique};
 
 /// Parsed `hosts:` configuration extracted from `/etc/nsswitch.conf`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ParsedNsswitchHosts {
+pub struct ParsedNsswitchHosts {
     /// Ordered lookup sources extracted from `files`, `dns`, and `resolve`.
-    pub(crate) lookup_order: Vec<LookupSource>,
+    pub lookup_order: Vec<LookupSource>,
 }
 
 /// Parses the first `hosts:` database line in `/etc/nsswitch.conf`.
 ///
 /// Returns `None` if no `hosts:` entry is present.
-pub(crate) fn parse_nsswitch_hosts(input: &str) -> Option<ParsedNsswitchHosts> {
+pub fn parse_nsswitch_hosts(input: &str) -> Option<ParsedNsswitchHosts> {
     let hosts_value = find_hosts_value(input)?;
     let mut result = ParsedNsswitchHosts::default();
 

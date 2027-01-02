@@ -99,7 +99,7 @@ bench = false
 
 [[bin]]
 name = "parse_dns_wire"
-path = "fuzz_targets/parse_dns_wire.rs"
+path = "fuzz_targets/parse_dns_wire/main.rs"
 test = false
 doc = false
 bench = false
@@ -162,7 +162,7 @@ bench = false
 
 [[bin]]
 name = "parse_dns_system_conf"
-path = "fuzz_targets/parse_dns_system_conf.rs"
+path = "fuzz_targets/parse_dns_system_conf/main.rs"
 test = false
 doc = false
 bench = false
@@ -295,7 +295,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_forward_target_plan"
-path = "fuzz_targets/fuzz_forward_target_plan.rs"
+path = "fuzz_targets/fuzz_forward_target_plan/main.rs"
 test = false
 doc = false
 bench = false

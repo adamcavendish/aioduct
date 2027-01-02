@@ -1,12 +1,13 @@
 #![no_main]
 
+mod checks;
+
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use aioduct::__fuzz::dns_system_conf::{
-    StructuredSystemConfInput, check_raw_all, check_structured,
-};
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
+
+use crate::checks::{StructuredSystemConfInput, check_raw_all, check_structured};
 
 const MAX_INPUT_LEN: usize = 8192;
 const LABEL_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";

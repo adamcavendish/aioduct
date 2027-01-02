@@ -14,21 +14,21 @@ use crate::dns::config::{DEFAULT_DNS_PORT, NameServer, canonicalize_domain, push
 /// Snapshot of DNS-relevant fields extracted from one Windows
 /// `IP_ADAPTER_ADDRESSES` record.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WindowsAdapterDns {
+pub struct WindowsAdapterDns {
     /// Whether `OperStatus == IfOperStatusUp`.
-    pub(crate) is_up: bool,
+    pub is_up: bool,
     /// IPv4 interface metric (`Ipv4Metric`).
-    pub(crate) ipv4_metric: u32,
+    pub ipv4_metric: u32,
     /// IPv6 interface metric (`Ipv6Metric`).
-    pub(crate) ipv6_metric: u32,
+    pub ipv6_metric: u32,
     /// Stable OS interface index used for deterministic tie-breaking.
-    pub(crate) if_index: u32,
+    pub if_index: u32,
     /// DNS server addresses reported on this adapter, in adapter order.
-    pub(crate) dns_servers: Vec<IpAddr>,
+    pub dns_servers: Vec<IpAddr>,
     /// Primary per-adapter DNS suffix (`DnsSuffix`).
-    pub(crate) dns_suffix: Option<String>,
+    pub dns_suffix: Option<String>,
     /// Additional per-adapter DNS suffixes (`FirstDnsSuffix`).
-    pub(crate) extra_dns_suffixes: Vec<String>,
+    pub extra_dns_suffixes: Vec<String>,
 }
 
 impl WindowsAdapterDns {
@@ -53,7 +53,7 @@ fn effective_metric(metric: u32) -> u32 {
 /// (`fec0:0:0:ffff::1`, `::2`, `::3`) on interfaces without IPv6 DNS servers.
 /// Filtering the entire `fec0::/10` prefix prevents dead-server stalls while
 /// preserving link-local (`fe80::/10`) and ULA (`fc00::/7`) addresses.
-pub(crate) fn is_deprecated_site_local_ipv6(addr: IpAddr) -> bool {
+pub fn is_deprecated_site_local_ipv6(addr: IpAddr) -> bool {
     //= references/rfc/rfc3879.txt#section-4
     //# This document formally deprecates the IPv6 site-local unicast prefix
     //# defined in [RFC3513], i.e., 1111111011 binary or FEC0::/10.  The
@@ -84,7 +84,7 @@ struct ServerRank {
 ///   (`ipv4_metric` for IPv4 servers, `ipv6_metric` for IPv6 servers), breaking
 ///   ties deterministically by `min(ipv4_metric, ipv6_metric)`, `if_index`,
 ///   adapter enumeration order, and per-adapter server order.
-pub(crate) fn extract_windows_name_servers(adapters: &[WindowsAdapterDns]) -> Vec<NameServer> {
+pub fn extract_windows_name_servers(adapters: &[WindowsAdapterDns]) -> Vec<NameServer> {
     let mut ranked: Vec<(ServerRank, IpAddr)> = Vec::new();
 
     for (adapter_idx, adapter) in adapters.iter().enumerate() {
@@ -128,7 +128,7 @@ pub(crate) fn extract_windows_name_servers(adapters: &[WindowsAdapterDns]) -> Ve
 
 /// Parses a Windows registry `SearchList` string (comma-, semicolon-, or
 /// whitespace-separated) into canonicalized, deduplicated search domains.
-pub(crate) fn parse_windows_search_list(raw: &str) -> Vec<String> {
+pub fn parse_windows_search_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for token in raw.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
         if let Some(domain) = canonicalize_domain(token)
@@ -143,7 +143,7 @@ pub(crate) fn parse_windows_search_list(raw: &str) -> Vec<String> {
 /// Combines Windows Group Policy `SearchList`, TCP/IP `SearchList`, primary
 /// `Domain` / `DhcpDomain`, and active adapter `DnsSuffix` lists in priority
 /// order with RFC 4343 ASCII case-insensitive deduplication.
-pub(crate) fn build_windows_search_domains(
+pub fn build_windows_search_domains(
     gp_search_list: Option<&str>,
     tcpip_search_list: Option<&str>,
     domain: Option<&str>,
@@ -202,7 +202,7 @@ pub(crate) fn build_windows_search_domains(
 /// Decodes a NUL-terminated UTF-16 slice (such as a Win32 registry `REG_SZ`
 /// buffer or `IP_ADAPTER_DNS_SUFFIX::String`) without panicking on unpaired
 /// surrogates.
-pub(crate) fn decode_utf16_nul_terminated(units: &[u16]) -> String {
+pub fn decode_utf16_nul_terminated(units: &[u16]) -> String {
     let len = units
         .iter()
         .position(|&unit| unit == 0)

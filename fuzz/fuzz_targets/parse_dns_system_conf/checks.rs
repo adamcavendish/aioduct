@@ -1,30 +1,20 @@
-#![allow(missing_docs)]
-#![forbid(unsafe_code)]
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use super::assemble_unix_snapshot;
-use super::macos_resolver::{
-    RawScDynamicStoreDns, parse_macos_resolver_file, parse_sc_dynamic_store_dns, sort_domain_routes,
+use aioduct::__fuzz::dns_system_conf::{
+    AddressSelectionPolicy, DEFAULT_DNS_PORT, HostsTable, LookupSource, MAX_ATTEMPTS, MAX_NDOTS,
+    MAX_SCOPE_VALUE, MAX_TIMEOUT_SECS, NameServer, NameServerProtocol, RawScDynamicStoreDns,
+    SourceAddressInfo, SourceMobility, WindowsAdapterDns, assemble_unix_snapshot,
+    build_windows_search_domains, canonicalize_domain, config_lookup_order,
+    decode_utf16_nul_terminated, domain_route_domain, domain_route_name_servers, domain_route_new,
+    domain_route_search_order, domain_route_timeout, extract_windows_name_servers,
+    is_deprecated_site_local_ipv6, nameserver_addr, nameserver_protocol, normalize_probe_target,
+    parse_ip_stripping_zone, parse_macos_resolver_file, parse_nameserver_addr,
+    parse_nsswitch_hosts, parse_resolv_conf, parse_sc_dynamic_store_dns, parse_windows_search_list,
+    snapshot_topology_fingerprint_eq, snapshot_topology_matches, sort_destinations,
+    sort_domain_routes, source_info_from_probed_local,
 };
-use super::nsswitch::parse_nsswitch_hosts;
-use super::resolv_conf::parse_resolv_conf;
-use super::windows_parse::{
-    WindowsAdapterDns, build_windows_search_domains, decode_utf16_nul_terminated,
-    extract_windows_name_servers, is_deprecated_site_local_ipv6, parse_windows_search_list,
-};
-use crate::AddressFamily;
-use crate::dns::addr_select::{
-    AddressSelectionPolicy, MAX_SCOPE_VALUE, SourceAddressInfo, SourceMobility,
-    normalize_probe_target, sort_destinations, source_info_from_probed_local,
-};
-use crate::dns::config::{
-    DEFAULT_DNS_PORT, DomainRoute, LookupSource, MAX_ATTEMPTS, MAX_NDOTS, MAX_TIMEOUT_SECS,
-    NameServer, NameServerProtocol, canonicalize_domain, parse_ip_stripping_zone,
-    parse_nameserver_addr,
-};
-use crate::dns::hosts::HostsTable;
+use aioduct::AddressFamily;
 
 /// Structured fuzz input exercising all system DNS configuration parsers and
 /// their cross-module invariants.
@@ -119,8 +109,9 @@ fn check_raw_text(text: &str, hosts: HostsTable) -> Result<(), String> {
     }
     verify_unique(&resolv.name_servers, "resolv name_servers")?;
     for ns in &resolv.name_servers {
-        if ns.addr.port() == 0 || ns.addr.ip().to_canonical().is_unspecified() {
-            return Err(format!("resolv parsed invalid nameserver: {:?}", ns.addr));
+        let addr = nameserver_addr(ns);
+        if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
+            return Err(format!("resolv parsed invalid nameserver: {addr:?}"));
         }
     }
     verify_canonical_unique_domains(&resolv.search, "resolv search")?;
@@ -144,10 +135,10 @@ fn check_raw_text(text: &str, hosts: HostsTable) -> Result<(), String> {
     }
 
     let snap = assemble_unix_snapshot(text, hosts, Some(text), Some(text));
-    if !snap.topology_matches(&snap) {
+    if !snapshot_topology_matches(&snap, &snap) {
         return Err("SystemConfigSnapshot::topology_matches is not reflexive".to_owned());
     }
-    if snap.topology_fingerprint() != snap.topology_fingerprint() {
+    if !snapshot_topology_fingerprint_eq(&snap, &snap) {
         return Err("SystemConfigSnapshot::topology_fingerprint is non-deterministic".to_owned());
     }
 
@@ -291,23 +282,27 @@ fn check_raw_text(text: &str, hosts: HostsTable) -> Result<(), String> {
     let first_line = text.lines().next().unwrap_or("");
     for filename in ["corp.example", first_line] {
         if let Some(parsed) = parse_macos_resolver_file(filename, text) {
-            verify_canonical_domain(&parsed.route.domain, "macos route domain")?;
-            verify_unique(&parsed.route.name_servers, "macos name_servers")?;
-            for ns in &parsed.route.name_servers {
-                if ns.addr.port() == 0 || ns.addr.ip().to_canonical().is_unspecified() {
-                    return Err(format!("macos parsed invalid nameserver: {:?}", ns.addr));
+            verify_canonical_domain(domain_route_domain(&parsed.route), "macos route domain")?;
+            verify_unique(
+                domain_route_name_servers(&parsed.route),
+                "macos name_servers",
+            )?;
+            for ns in domain_route_name_servers(&parsed.route) {
+                let addr = nameserver_addr(ns);
+                if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
+                    return Err(format!("macos parsed invalid nameserver: {addr:?}"));
                 }
                 let expected_proto = if parsed.options.use_vc {
                     NameServerProtocol::Tcp
                 } else {
                     NameServerProtocol::Udp
                 };
-                if ns.protocol != expected_proto {
+                if nameserver_protocol(ns) != expected_proto {
                     return Err("macos nameserver protocol disagrees with use_vc".to_owned());
                 }
             }
             verify_canonical_unique_domains(&parsed.search, "macos search")?;
-            if let Some(timeout) = parsed.route.timeout
+            if let Some(timeout) = domain_route_timeout(&parsed.route)
                 && (timeout < Duration::from_secs(1)
                     || timeout > Duration::from_secs(MAX_TIMEOUT_SECS))
             {
@@ -599,10 +594,10 @@ fn check_structured_resolv_and_nss(
         } else {
             vec![LookupSource::Files, LookupSource::Dns]
         };
-        if snap.config.options.lookup_order != expected_openbsd {
+        if config_lookup_order(&snap.config) != expected_openbsd.as_slice() {
             return Err("OpenBSD lookup did not take precedence over nsswitch".to_owned());
         }
-    } else if snap.config.options.lookup_order != expected_nss_order {
+    } else if config_lookup_order(&snap.config) != expected_nss_order.as_slice() {
         return Err("assemble_unix_snapshot did not apply nsswitch lookup_order".to_owned());
     }
 
@@ -663,17 +658,17 @@ fn check_structured_macos(
         .and_then(canonicalize_domain)
         .or_else(|| canonicalize_domain(&input.macos_filename))
         .ok_or_else(|| "expected valid canonical macOS domain".to_owned())?;
-    if parsed.route.domain != expected_domain {
+    if domain_route_domain(&parsed.route) != expected_domain {
         return Err("macOS resolver domain precedence mismatch".to_owned());
     }
     if parsed.is_mdns != input.macos_mdns {
         return Err("macOS resolver mdns flag mismatch".to_owned());
     }
-    if parsed.route.search_order != input.macos_search_order {
+    if domain_route_search_order(&parsed.route) != input.macos_search_order {
         return Err("macOS resolver search_order mismatch".to_owned());
     }
     let expected_timeout = Duration::from_secs(input.timeout_secs.clamp(1, MAX_TIMEOUT_SECS));
-    if parsed.route.timeout != Some(expected_timeout) {
+    if domain_route_timeout(&parsed.route) != Some(expected_timeout) {
         return Err("macOS resolver top-level timeout did not override options timeout".to_owned());
     }
 
@@ -695,33 +690,30 @@ fn check_structured_macos(
             expected_ns.push(server);
         }
     }
-    if parsed.route.name_servers != expected_ns {
+    if domain_route_name_servers(&parsed.route) != expected_ns.as_slice() {
         return Err(format!(
             "macOS resolver nameserver mismatch: got {:?}, expected {:?}",
-            parsed.route.name_servers, expected_ns
+            domain_route_name_servers(&parsed.route),
+            expected_ns
         ));
     }
 
     // Exercise sort_domain_routes determinism.
     let mut routes = vec![
-        DomainRoute {
-            domain: "z.example".to_owned(),
-            name_servers: vec![],
-            search_order: None,
-            timeout: None,
-        },
+        domain_route_new("z.example".to_owned(), vec![], None, None),
         parsed.route.clone(),
-        DomainRoute {
-            domain: "a.example".to_owned(),
-            name_servers: vec![],
-            search_order: Some(0),
-            timeout: None,
-        },
+        domain_route_new("a.example".to_owned(), vec![], Some(0), None),
     ];
     sort_domain_routes(&mut routes);
     for pair in routes.windows(2) {
-        let left_key = (pair[0].search_order.unwrap_or(u32::MAX), &pair[0].domain);
-        let right_key = (pair[1].search_order.unwrap_or(u32::MAX), &pair[1].domain);
+        let left_key = (
+            domain_route_search_order(&pair[0]).unwrap_or(u32::MAX),
+            domain_route_domain(&pair[0]),
+        );
+        let right_key = (
+            domain_route_search_order(&pair[1]).unwrap_or(u32::MAX),
+            domain_route_domain(&pair[1]),
+        );
         if left_key > right_key {
             return Err("sort_domain_routes produced out-of-order routes".to_owned());
         }
@@ -745,7 +737,7 @@ fn check_structured_macos(
         input.custom_port
     };
     for ns in &parsed_sc.name_servers {
-        if ns.addr.port() != expected_sc_port {
+        if nameserver_addr(ns).port() != expected_sc_port {
             return Err("SCDynamicStore server_port normalization mismatch".to_owned());
         }
     }
@@ -807,14 +799,12 @@ fn check_structured_windows(input: &StructuredSystemConfInput) -> Result<(), Str
     let servers = extract_windows_name_servers(&adapters);
     verify_unique(&servers, "windows name_servers")?;
     for ns in &servers {
-        if ns.addr.ip().is_unspecified()
-            || is_deprecated_site_local_ipv6(ns.addr.ip())
-            || ns.addr.ip() == IpAddr::V4(Ipv4Addr::new(10, 255, 255, 1))
+        let addr = nameserver_addr(ns);
+        if addr.ip().is_unspecified()
+            || is_deprecated_site_local_ipv6(addr.ip())
+            || addr.ip() == IpAddr::V4(Ipv4Addr::new(10, 255, 255, 1))
         {
-            return Err(format!(
-                "windows failed to filter forbidden IP: {:?}",
-                ns.addr
-            ));
+            return Err(format!("windows failed to filter forbidden IP: {addr:?}"));
         }
     }
 
@@ -936,73 +926,4 @@ fn verify_canonical_unique_domains(domains: &[String], label: &str) -> Result<()
         verify_canonical_domain(domain, label)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_input(ipv4_a: Ipv4Addr, ipv6_a: Ipv6Addr) -> StructuredSystemConfInput {
-        StructuredSystemConfInput {
-            use_bom: true,
-            use_crlf: false,
-            ipv4_a,
-            ipv4_b: Ipv4Addr::new(198, 51, 100, 53),
-            ipv6_a,
-            ipv6_b: Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2),
-            zone_id: "eth0".to_owned(),
-            custom_port: 5353,
-            override_port: 8600,
-            ndots: 2,
-            timeout_secs: 5,
-            options_timeout_secs: 3,
-            attempts: 2,
-            rotate: false,
-            edns0: true,
-            use_vc: false,
-            trust_ad: false,
-            no_aaaa: false,
-            no_reload: false,
-            domain_wins_over_search: false,
-            search_domains: vec!["ns-0.corp.example".to_owned()],
-            single_domain: "corp.example".to_owned(),
-            lookup_bind_first: false,
-            include_openbsd_lookup: false,
-            use_stub_nameserver: false,
-            nss_files_first: true,
-            nss_has_resolve: false,
-            nss_has_non_default_action: false,
-            nss_unknown_module: "mod_custom".to_owned(),
-            macos_filename: "corp.example".to_owned(),
-            macos_explicit_domain: None,
-            macos_search_order: Some(10),
-            macos_mdns: false,
-            win_metric_a: 10,
-            win_metric_b: 20,
-            win_sep_idx: 0,
-            host_name: "service.example".to_owned(),
-            host_alias: "alias-svc".to_owned(),
-        }
-    }
-
-    #[test]
-    fn structured_harness_accepts_ipv4_mapped_ipv6_distinct_and_colliding() {
-        let distinct_mapped = sample_input(
-            Ipv4Addr::new(192, 0, 2, 1),
-            Ipv4Addr::new(255, 255, 255, 255).to_ipv6_mapped(),
-        );
-        assert_eq!(check_structured(distinct_mapped), Ok(()));
-
-        let colliding_mapped = sample_input(
-            Ipv4Addr::new(192, 0, 2, 1),
-            Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped(),
-        );
-        assert_eq!(check_structured(colliding_mapped), Ok(()));
-
-        let native_v6 = sample_input(
-            Ipv4Addr::new(192, 0, 2, 1),
-            Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
-        );
-        assert_eq!(check_structured(native_v6), Ok(()));
-    }
 }

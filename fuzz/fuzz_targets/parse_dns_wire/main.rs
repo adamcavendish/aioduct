@@ -1,11 +1,10 @@
 #![no_main]
 
+mod raw_and_rdata;
+mod structured;
+
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use aioduct::__fuzz::dns_wire::{
-    StructuredWireInput, check_dnssec_rdata, check_name_from_ascii, check_raw_packet,
-    check_structured_roundtrip, check_svcb_rdata, check_tcp_framing,
-};
 use aioduct::__fuzz::doh3_proto::{
     DohRequestPhase, FUZZ_H3_REQUEST_REJECTED_CODE, RetryDisposition, check_doh3_proto,
     classify_doh3_stream_reset_retry,
@@ -13,6 +12,12 @@ use aioduct::__fuzz::doh3_proto::{
 use aioduct::__fuzz::doq_proto::check_doq_proto;
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
+
+use crate::raw_and_rdata::{
+    check_dnssec_rdata, check_name_from_ascii, check_raw_packet, check_svcb_rdata,
+    check_tcp_framing,
+};
+use crate::structured::{StructuredWireInput, check_structured_roundtrip};
 
 const MAX_INPUT_LEN: usize = 8192;
 const LABEL_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";

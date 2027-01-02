@@ -11,15 +11,15 @@ use crate::dns::config::{
 
 /// Parsed representation of `/etc/resolv.conf`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ParsedResolvConf {
+pub struct ParsedResolvConf {
     /// Upstream name servers in declaration order (deduplicated).
-    pub(crate) name_servers: Vec<NameServer>,
+    pub name_servers: Vec<NameServer>,
     /// Search domain suffixes from the winning `search` or `domain` directive.
-    pub(crate) search: Vec<String>,
+    pub search: Vec<String>,
     /// Cumulative stub resolver options from all `options` directives.
-    pub(crate) options: LookupOptions,
+    pub options: LookupOptions,
     /// Explicit lookup order if an OpenBSD `lookup` directive was present.
-    pub(crate) explicit_lookup_order: Option<Vec<LookupSource>>,
+    pub explicit_lookup_order: Option<Vec<LookupSource>>,
 }
 
 /// Parses `/etc/resolv.conf` text without line-length truncation.
@@ -33,7 +33,7 @@ pub(crate) struct ParsedResolvConf {
 ///   out-of-range numeric values clamped safely.
 /// - OpenBSD `lookup file bind` directives populate `explicit_lookup_order` and
 ///   `options.lookup_order`.
-pub(crate) fn parse_resolv_conf(input: &str) -> ParsedResolvConf {
+pub fn parse_resolv_conf(input: &str) -> ParsedResolvConf {
     let mut parsed = ParsedResolvConf::default();
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
 
